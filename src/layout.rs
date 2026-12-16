@@ -1,0 +1,354 @@
+use taffy::prelude::*;
+
+use crate::config::{BarMode, Config};
+use crate::system_info::SystemSnapshot;
+use crate::windows_track::AppItem;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ElementKind {
+    Start,
+    App(usize),
+    Separator,
+    SystemTray,
+    Volume,
+    Network,
+    Battery,
+    Clock,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct LayoutItem {
+    pub kind: ElementKind,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct ComputedLayout {
+    pub items: Vec<LayoutItem>,
+    /// Ideal compact width in logical pixels (used in Floating mode)
+    pub content_width: f32,
+}
+
+/// Computes compact flexbox layout using Taffy.
+/// Returns hit-test rectangles for every visible element and the exact compact width.
+pub fn compute_layout(
+    cfg: &Config,
+    apps: &[AppItem],
+    sys: &SystemSnapshot,
+    container_width: f32,
+    container_height: f32,
+) -> ComputedLayout {
+    let mut tree: TaffyTree<ElementKind> = TaffyTree::new();
+    let pad_x = 10.0_f32;
+    let pad_y = 4.0_f32;
+    let item_h = (container_height - pad_y * 2.0).max(26.0);
+    let icon_btn_w = (item_h + 4.0).clamp(32.0, 38.0);
+    let gap = 4.0_f32;
+
+    let mut left_children = Vec::new();
+    let mut right_children = Vec::new();
+
+    if cfg.modules.start {
+        if let Ok(n) = tree.new_leaf_with_context(
+            Style {
+                size: Size {
+                    width: length(icon_btn_w),
+                    height: length(item_h),
+                },
+                ..Default::default()
+            },
+            ElementKind::Start,
+        ) {
+            left_children.push(n);
+        }
+    }
+
+    if cfg.modules.apps && !apps.is_empty() {
+        if !left_children.is_empty() {
+            if let Ok(sep) = tree.new_leaf_with_context(
+                Style {
+                    size: Size {
+                        width: length(7.0_f32),
+                        height: length(item_h),
+                    },
+                    ..Default::default()
+                },
+                ElementKind::Separator,
+            ) {
+                left_children.push(sep);
+            }
+        }
+        for i in 0..apps.len() {
+            if let Ok(n) = tree.new_leaf_with_context(
+                Style {
+                    size: Size {
+                        width: length(icon_btn_w),
+                        height: length(item_h),
+                    },
+                    ..Default::default()
+                },
+                ElementKind::App(i),
+            ) {
+                left_children.push(n);
+            }
+        }
+    }
+
+    // Right / Status modules
+    // Auto-hide System Tray arrow when there are no active background apps
+    if cfg.modules.system_tray && sys.tray_count > 0 {
+        if let Ok(n) = tree.new_leaf_with_context(
+            Style {
+                size: Size {
+                    width: length(26.0_f32),
+                    height: length(item_h),
+                },
+                ..Default::default()
+            },
+            ElementKind::SystemTray,
+        ) {
+            right_children.push(n);
+        }
+    }
+
+    if cfg.modules.volume && sys.volume.available {
+        if let Ok(n) = tree.new_leaf_with_context(
+            Style {
+                size: Size {
+                    width: length(30.0_f32),
+                    height: length(item_h),
+                },
+                ..Default::default()
+            },
+            ElementKind::Volume,
+        ) {
+            right_children.push(n);
+        }
+    }
+
+    if cfg.modules.network {
+        if let Ok(n) = tree.new_leaf_with_context(
+            Style {
+                size: Size {
+                    width: length(30.0_f32),
+                    height: length(item_h),
+                },
+                ..Default::default()
+            },
+            ElementKind::Network,
+        ) {
+            right_children.push(n);
+        }
+    }
+
+    if cfg.modules.battery && sys.battery.is_some() {
+        if let Ok(n) = tree.new_leaf_with_context(
+            Style {
+                size: Size {
+                    width: length(48.0_f32),
+                    height: length(item_h),
+                },
+                ..Default::default()
+            },
+            ElementKind::Battery,
+        ) {
+            right_children.push(n);
+        }
+    }
+
+    if cfg.modules.clock {
+        let clock_w = if cfg.clock_24h { 52.0_f32 } else { 68.0_f32 };
+        if let Ok(n) = tree.new_leaf_with_context(
+            Style {
+                size: Size {
+                    width: length(clock_w),
+                    height: length(item_h),
+                },
+                ..Default::default()
+            },
+            ElementKind::Clock,
+        ) {
+            right_children.push(n);
+        }
+    }
+
+    let mut root_children = Vec::new();
+
+    if !left_children.is_empty() {
+        if let Ok(left_group) = tree.new_with_children(
+            Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: Some(AlignItems::Center),
+                gap: Size {
+                    width: length(gap),
+                    height: length(0.0_f32),
+                },
+                ..Default::default()
+            },
+            &left_children,
+        ) {
+            root_children.push(left_group);
+        }
+    }
+
+    if !left_children.is_empty() && !right_children.is_empty() {
+        let sep_w = match cfg.mode {
+            BarMode::Floating => 11.0_f32,
+            BarMode::Edge => 12.0_f32,
+        };
+        if let Ok(mid_sep) = tree.new_leaf_with_context(
+            Style {
+                size: Size {
+                    width: length(sep_w),
+                    height: length(item_h),
+                },
+                ..Default::default()
+            },
+            ElementKind::Separator,
+        ) {
+            if cfg.compact_width {
+                root_children.push(mid_sep);
+            }
+        }
+    }
+
+    if !right_children.is_empty() {
+        if let Ok(right_group) = tree.new_with_children(
+            Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: Some(AlignItems::Center),
+                gap: Size {
+                    width: length(2.0_f32),
+                    height: length(0.0_f32),
+                },
+                ..Default::default()
+            },
+            &right_children,
+        ) {
+            root_children.push(right_group);
+        }
+    }
+
+    let justify = if cfg.compact_width {
+        JustifyContent::Center
+    } else {
+        JustifyContent::SpaceBetween
+    };
+
+    // First pass: measure natural compact content width
+    let Ok(measure_root) = tree.new_with_children(
+        Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: Some(AlignItems::Center),
+            justify_content: Some(justify),
+            padding: Rect {
+                left: length(pad_x),
+                right: length(pad_x),
+                top: length(pad_y),
+                bottom: length(pad_y),
+            },
+            size: Size {
+                width: auto(),
+                height: length(container_height),
+            },
+            ..Default::default()
+        },
+        &root_children,
+    ) else {
+        return ComputedLayout {
+            items: Vec::new(),
+            content_width: 240.0,
+        };
+    };
+
+    let _ = tree.compute_layout(measure_root, Size::MAX_CONTENT);
+    let content_width = tree
+        .layout(measure_root)
+        .map(|l| l.size.width.ceil())
+        .unwrap_or(240.0);
+
+    // Second pass: lay out inside actual window width
+    let _ = tree.set_style(
+        measure_root,
+        Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: Some(AlignItems::Center),
+            justify_content: Some(justify),
+            padding: Rect {
+                left: length(pad_x),
+                right: length(pad_x),
+                top: length(pad_y),
+                bottom: length(pad_y),
+            },
+            size: Size {
+                width: length(container_width.max(content_width)),
+                height: length(container_height),
+            },
+            ..Default::default()
+        },
+    );
+    let _ = tree.compute_layout(
+        measure_root,
+        Size {
+            width: AvailableSpace::Definite(container_width),
+            height: AvailableSpace::Definite(container_height),
+        },
+    );
+
+    let mut items = Vec::new();
+    collect_nodes(&tree, measure_root, 0.0, 0.0, &mut items);
+
+    ComputedLayout {
+        items,
+        content_width,
+    }
+}
+
+fn collect_nodes(
+    tree: &TaffyTree<ElementKind>,
+    node: NodeId,
+    offset_x: f32,
+    offset_y: f32,
+    out: &mut Vec<LayoutItem>,
+) {
+    let Ok(layout) = tree.layout(node) else {
+        return;
+    };
+    let x = offset_x + layout.location.x;
+    let y = offset_y + layout.location.y;
+
+    if let Some(&kind) = tree.get_node_context(node) {
+        out.push(LayoutItem {
+            kind,
+            x,
+            y,
+            width: layout.size.width,
+            height: layout.size.height,
+        });
+    }
+
+    if let Ok(children) = tree.children(node) {
+        for child in children {
+            collect_nodes(tree, child, x, y, out);
+        }
+    }
+}
+
+pub fn hit_test(layout: &ComputedLayout, x: f32, y: f32) -> Option<ElementKind> {
+    for item in &layout.items {
+        if matches!(item.kind, ElementKind::Separator) {
+            continue;
+        }
+        if x >= item.x && x <= item.x + item.width && y >= item.y && y <= item.y + item.height {
+            return Some(item.kind);
+        }
+    }
+    None
+}

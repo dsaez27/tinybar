@@ -1,0 +1,1569 @@
+use std::cell::RefCell;
+use std::mem::size_of;
+
+use windows::core::w;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
+    D2D_SIZE_U,
+};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_NONE,
+    D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
+    D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
+    D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
+    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_MEDIUM,
+    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_WORD_WRAPPING_NO_WRAP,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Gdi::{InvalidateRect, ScreenToClient, ValidateRect};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, GetSystemMetrics, IsWindowVisible, LoadCursorW, PostMessageW,
+    RegisterClassExW, SetForegroundWindow, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW,
+    HTCAPTION, HTCLIENT, HWND_TOP, IDC_ARROW, SM_CXSCREEN, SM_CYSCREEN, SWP_SHOWWINDOW, SW_HIDE,
+    SW_SHOW, WM_CLOSE, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST,
+    WM_PAINT, WNDCLASSEXW, WS_EX_APPWINDOW, WS_POPUP,
+};
+
+use crate::backdrop;
+use crate::config::{is_startup_enabled, set_startup_enabled, BackdropMaterial, BarMode, Config};
+use crate::system_info::open_uri;
+
+const WIN_W: f32 = 760.0;
+const WIN_H: f32 = 500.0;
+const TITLE_H: f32 = 42.0;
+const SIDEBAR_W: f32 = 186.0;
+const WM_MOUSELEAVE: u32 = 0x02A3;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    General,
+    Appearance,
+    Modules,
+    About,
+}
+
+impl Tab {
+    fn all() -> [Tab; 4] {
+        [Tab::General, Tab::Appearance, Tab::Modules, Tab::About]
+    }
+    fn glyph(self) -> &'static str {
+        match self {
+            Tab::General => "\u{E713}",
+            Tab::Appearance => "\u{E790}",
+            Tab::Modules => "\u{E74C}",
+            Tab::About => "\u{E946}",
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Tab::General => "General",
+            Tab::Appearance => "Apariencia",
+            Tab::Modules => "Módulos",
+            Tab::About => "Acerca de",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Action {
+    CloseWin,
+    SelectTab(Tab),
+    ToggleStartup,
+    ToggleReplaceTaskbar,
+    ToggleClock24h,
+    OpenConfigFile,
+    ResetDefaults,
+    SetMaterial(BackdropMaterial),
+    SetMode(BarMode),
+    ToggleCompactWidth,
+    ToggleAutoHide,
+    SetHeight(i32),
+    ToggleMod(&'static str),
+}
+
+struct HitZone {
+    rect: D2D_RECT_F,
+    action: Action,
+}
+
+struct SettingsState {
+    hwnd: HWND,
+    owner_hwnd: HWND,
+    notify_msg: u32,
+    dpi: f32,
+    cfg: Config,
+    dark: bool,
+    startup: bool,
+    tab: Tab,
+    hovered: Option<Action>,
+    tracking_mouse: bool,
+    zones: Vec<HitZone>,
+    _d2d: ID2D1Factory,
+    _dwrite: IDWriteFactory,
+    rt: ID2D1HwndRenderTarget,
+    h1_fmt: IDWriteTextFormat,
+    section_fmt: IDWriteTextFormat,
+    row_title_fmt: IDWriteTextFormat,
+    row_sub_fmt: IDWriteTextFormat,
+    pill_fmt: IDWriteTextFormat,
+    icon_fmt: IDWriteTextFormat,
+}
+
+thread_local! {
+    static SETTINGS_STATE: RefCell<Option<SettingsState>> = const { RefCell::new(None) };
+}
+
+impl SettingsState {
+    fn scale(&self) -> f32 {
+        (self.dpi / 96.0).max(1.0)
+    }
+
+    fn request_paint(&self) {
+        unsafe {
+            let _ = InvalidateRect(self.hwnd, None, false);
+        }
+    }
+
+    fn notify_owner(&self) {
+        let _ = self.cfg.save();
+        unsafe {
+            if !self.owner_hwnd.is_invalid() {
+                let _ = PostMessageW(self.owner_hwnd, self.notify_msg, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
+    fn apply_action(&mut self, action: Action) {
+        match action {
+            Action::CloseWin => unsafe {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+                return;
+            },
+            Action::SelectTab(t) => {
+                self.tab = t;
+                self.request_paint();
+                return;
+            }
+            Action::ToggleStartup => {
+                self.startup = !self.startup;
+                set_startup_enabled(self.startup);
+                self.request_paint();
+                return;
+            }
+            Action::ToggleReplaceTaskbar => {
+                self.cfg.replace_native_taskbar = !self.cfg.replace_native_taskbar;
+            }
+            Action::ToggleClock24h => {
+                self.cfg.clock_24h = !self.cfg.clock_24h;
+            }
+            Action::OpenConfigFile => {
+                let _ = self.cfg.save();
+                let path = Config::config_path();
+                if let Some(s) = path.to_str() {
+                    open_uri(s);
+                }
+                return;
+            }
+            Action::ResetDefaults => {
+                self.cfg = Config::default();
+                backdrop::apply_backdrop(self.hwnd, self.cfg.material, BarMode::Floating, self.dark);
+            }
+            Action::SetMaterial(m) => {
+                self.cfg.material = m;
+                backdrop::apply_backdrop(self.hwnd, m, BarMode::Floating, self.dark);
+            }
+            Action::SetMode(m) => {
+                self.cfg.mode = m;
+            }
+            Action::ToggleCompactWidth => {
+                self.cfg.compact_width = !self.cfg.compact_width;
+            }
+            Action::ToggleAutoHide => {
+                self.cfg.auto_hide = !self.cfg.auto_hide;
+            }
+            Action::SetHeight(h) => {
+                self.cfg.height = h;
+            }
+            Action::ToggleMod(name) => match name {
+                "start" => self.cfg.modules.start = !self.cfg.modules.start,
+                "apps" => self.cfg.modules.apps = !self.cfg.modules.apps,
+                "system_tray" => self.cfg.modules.system_tray = !self.cfg.modules.system_tray,
+                "volume" => self.cfg.modules.volume = !self.cfg.modules.volume,
+                "network" => self.cfg.modules.network = !self.cfg.modules.network,
+                "battery" => self.cfg.modules.battery = !self.cfg.modules.battery,
+                "clock" => self.cfg.modules.clock = !self.cfg.modules.clock,
+                _ => {}
+            },
+        }
+        self.notify_owner();
+        self.request_paint();
+    }
+
+    fn hit_test(&self, dip_x: f32, dip_y: f32) -> Option<Action> {
+        for z in self.zones.iter().rev() {
+            if dip_x >= z.rect.left
+                && dip_x <= z.rect.right
+                && dip_y >= z.rect.top
+                && dip_y <= z.rect.bottom
+            {
+                return Some(z.action);
+            }
+        }
+        None
+    }
+
+    fn paint(&mut self) {
+        self.zones.clear();
+        let dark = self.dark;
+        let w = WIN_W;
+        let h = WIN_H;
+
+        unsafe {
+            self.rt.BeginDraw();
+
+            // Arke-inspired deep translucent dark glass surface
+            match self.cfg.material {
+                BackdropMaterial::Solid => {
+                    let bg = if dark {
+                        rgba(0.105, 0.108, 0.12, 0.99)
+                    } else {
+                        rgba(0.955, 0.96, 0.97, 0.99)
+                    };
+                    self.rt.Clear(Some(&bg));
+                }
+                _ => {
+                    let tint = if dark {
+                        rgba(0.06, 0.065, 0.08, 0.62)
+                    } else {
+                        rgba(0.97, 0.97, 0.99, 0.55)
+                    };
+                    self.rt.Clear(Some(&tint));
+                }
+            }
+
+            let fg = if dark {
+                rgba(0.95, 0.96, 0.98, 1.0)
+            } else {
+                rgba(0.10, 0.11, 0.13, 1.0)
+            };
+            let muted = if dark {
+                rgba(0.62, 0.64, 0.70, 1.0)
+            } else {
+                rgba(0.40, 0.42, 0.47, 1.0)
+            };
+            let card_bg = if dark {
+                rgba(1.0, 1.0, 1.0, 0.045)
+            } else {
+                rgba(1.0, 1.0, 1.0, 0.65)
+            };
+            let hover_bg = if dark {
+                rgba(1.0, 1.0, 1.0, 0.085)
+            } else {
+                rgba(0.0, 0.0, 0.0, 0.06)
+            };
+            let border_col = if dark {
+                rgba(1.0, 1.0, 1.0, 0.09)
+            } else {
+                rgba(0.0, 0.0, 0.0, 0.10)
+            };
+            let green = rgba(0.16, 0.76, 0.42, 1.0); // Arke-style emerald green toggle
+            let switch_off = if dark {
+                rgba(1.0, 1.0, 1.0, 0.16)
+            } else {
+                rgba(0.0, 0.0, 0.0, 0.18)
+            };
+            let white = rgba(1.0, 1.0, 1.0, 1.0);
+            let danger_hover = rgba(0.85, 0.22, 0.25, 0.85);
+
+            let Ok(fg_b) = self.rt.CreateSolidColorBrush(&fg, None) else {
+                let _ = self.rt.EndDraw(None, None);
+                return;
+            };
+            let Ok(muted_b) = self.rt.CreateSolidColorBrush(&muted, None) else {
+                let _ = self.rt.EndDraw(None, None);
+                return;
+            };
+            let Ok(card_b) = self.rt.CreateSolidColorBrush(&card_bg, None) else {
+                let _ = self.rt.EndDraw(None, None);
+                return;
+            };
+            let Ok(hover_b) = self.rt.CreateSolidColorBrush(&hover_bg, None) else {
+                let _ = self.rt.EndDraw(None, None);
+                return;
+            };
+            let Ok(border_b) = self.rt.CreateSolidColorBrush(&border_col, None) else {
+                let _ = self.rt.EndDraw(None, None);
+                return;
+            };
+            let Ok(green_b) = self.rt.CreateSolidColorBrush(&green, None) else {
+                let _ = self.rt.EndDraw(None, None);
+                return;
+            };
+            let Ok(sw_off_b) = self.rt.CreateSolidColorBrush(&switch_off, None) else {
+                let _ = self.rt.EndDraw(None, None);
+                return;
+            };
+            let Ok(white_b) = self.rt.CreateSolidColorBrush(&white, None) else {
+                let _ = self.rt.EndDraw(None, None);
+                return;
+            };
+            let Ok(danger_b) = self.rt.CreateSolidColorBrush(&danger_hover, None) else {
+                let _ = self.rt.EndDraw(None, None);
+                return;
+            };
+
+            // Titlebar
+            draw_text(
+                &self.rt,
+                &self.icon_fmt,
+                "\u{E713}",
+                D2D_RECT_F {
+                    left: 14.0,
+                    top: 0.0,
+                    right: 34.0,
+                    bottom: TITLE_H,
+                },
+                &muted_b,
+            );
+            draw_text(
+                &self.rt,
+                &self.row_title_fmt,
+                "Configuración",
+                D2D_RECT_F {
+                    left: 38.0,
+                    top: 0.0,
+                    right: 220.0,
+                    bottom: TITLE_H,
+                },
+                &fg_b,
+            );
+
+            // Close button (top-right)
+            let close_r = D2D_RECT_F {
+                left: w - 42.0,
+                top: 6.0,
+                right: w - 10.0,
+                bottom: TITLE_H - 6.0,
+            };
+            self.zones.push(HitZone {
+                rect: close_r,
+                action: Action::CloseWin,
+            });
+            if self.hovered == Some(Action::CloseWin) {
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: close_r,
+                    radiusX: 6.0,
+                    radiusY: 6.0,
+                };
+                self.rt.FillRoundedRectangle(&rr, &danger_b);
+            }
+            draw_text(&self.rt, &self.icon_fmt, "\u{E8BB}", close_r, &fg_b);
+
+            // Sidebar vertical divider
+            self.rt.DrawLine(
+                D2D_POINT_2F {
+                    x: SIDEBAR_W,
+                    y: TITLE_H,
+                },
+                D2D_POINT_2F { x: SIDEBAR_W, y: h },
+                &border_b,
+                1.0,
+                None,
+            );
+
+            // Sidebar nav items
+            for (i, tab) in Tab::all().iter().enumerate() {
+                let y = TITLE_H + 10.0 + i as f32 * 38.0;
+                let r = D2D_RECT_F {
+                    left: 12.0,
+                    top: y,
+                    right: SIDEBAR_W - 12.0,
+                    bottom: y + 32.0,
+                };
+                let act = Action::SelectTab(*tab);
+                self.zones.push(HitZone {
+                    rect: r,
+                    action: act,
+                });
+                let is_sel = self.tab == *tab;
+                let is_hov = self.hovered == Some(act);
+                if is_sel || is_hov {
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect: r,
+                        radiusX: 7.0,
+                        radiusY: 7.0,
+                    };
+                    self.rt.FillRoundedRectangle(&rr, if is_sel { &hover_b } else { &card_b });
+                    if is_sel {
+                        let bar = D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: r.left + 2.0,
+                                top: r.top + 7.0,
+                                right: r.left + 5.0,
+                                bottom: r.bottom - 7.0,
+                            },
+                            radiusX: 1.5,
+                            radiusY: 1.5,
+                        };
+                        self.rt.FillRoundedRectangle(&bar, &green_b);
+                    }
+                }
+                draw_text(
+                    &self.rt,
+                    &self.icon_fmt,
+                    tab.glyph(),
+                    D2D_RECT_F {
+                        left: r.left + 12.0,
+                        top: r.top,
+                        right: r.left + 32.0,
+                        bottom: r.bottom,
+                    },
+                    if is_sel { &fg_b } else { &muted_b },
+                );
+                draw_text(
+                    &self.rt,
+                    &self.row_title_fmt,
+                    tab.label(),
+                    D2D_RECT_F {
+                        left: r.left + 38.0,
+                        top: r.top,
+                        right: r.right - 8.0,
+                        bottom: r.bottom,
+                    },
+                    if is_sel { &fg_b } else { &muted_b },
+                );
+            }
+
+            // Content area
+            let cx = SIDEBAR_W + 28.0;
+            let cw = w - cx - 28.0;
+
+            // Page heading
+            draw_text(
+                &self.rt,
+                &self.h1_fmt,
+                self.tab.label(),
+                D2D_RECT_F {
+                    left: cx,
+                    top: TITLE_H + 8.0,
+                    right: cx + cw,
+                    bottom: TITLE_H + 40.0,
+                },
+                &fg_b,
+            );
+
+            let mut y = TITLE_H + 54.0;
+
+            match self.tab {
+                Tab::General => {
+                    // Section: Inicio y sistema
+                    draw_text(
+                        &self.rt,
+                        &self.section_fmt,
+                        "Inicio y sistema",
+                        D2D_RECT_F {
+                            left: cx + 2.0,
+                            top: y,
+                            right: cx + cw,
+                            bottom: y + 20.0,
+                        },
+                        &muted_b,
+                    );
+                    y += 26.0;
+
+                    let card_rows = [
+                        (
+                            "\u{E945}",
+                            "Iniciar al iniciar sesión en Windows",
+                            "Abre TinyBar automáticamente al encender el equipo",
+                            self.startup,
+                            Action::ToggleStartup,
+                        ),
+                        (
+                            "\u{E7F4}",
+                            "Reemplazar barra de tareas de Windows",
+                            "Oculta la barra nativa mientras TinyBar está activo",
+                            self.cfg.replace_native_taskbar,
+                            Action::ToggleReplaceTaskbar,
+                        ),
+                        (
+                            "\u{E823}",
+                            "Reloj en formato 24 horas",
+                            "Muestra 15:30 en lugar de 3:30 PM",
+                            self.cfg.clock_24h,
+                            Action::ToggleClock24h,
+                        ),
+                    ];
+                    let row_h = 54.0_f32;
+                    let card_h = row_h * card_rows.len() as f32;
+                    draw_card(&self.rt, cx, y, cw, card_h, &card_b, &border_b);
+
+                    for (idx, (glyph, title, sub, val, act)) in card_rows.iter().enumerate() {
+                        let ry = y + idx as f32 * row_h;
+                        if idx > 0 {
+                            self.rt.DrawLine(
+                                D2D_POINT_2F { x: cx + 14.0, y: ry },
+                                D2D_POINT_2F {
+                                    x: cx + cw - 14.0,
+                                    y: ry,
+                                },
+                                &border_b,
+                                1.0,
+                                None,
+                            );
+                        }
+                        let row_r = D2D_RECT_F {
+                            left: cx,
+                            top: ry,
+                            right: cx + cw,
+                            bottom: ry + row_h,
+                        };
+                        self.zones.push(HitZone {
+                            rect: row_r,
+                            action: *act,
+                        });
+                        if self.hovered == Some(*act) {
+                            let rr = D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F {
+                                    left: cx + 2.0,
+                                    top: ry + 2.0,
+                                    right: cx + cw - 2.0,
+                                    bottom: ry + row_h - 2.0,
+                                },
+                                radiusX: 8.0,
+                                radiusY: 8.0,
+                            };
+                            self.rt.FillRoundedRectangle(&rr, &hover_b);
+                        }
+                        draw_text(
+                            &self.rt,
+                            &self.icon_fmt,
+                            glyph,
+                            D2D_RECT_F {
+                                left: cx + 14.0,
+                                top: ry,
+                                right: cx + 38.0,
+                                bottom: ry + row_h,
+                            },
+                            &muted_b,
+                        );
+                        draw_text(
+                            &self.rt,
+                            &self.row_title_fmt,
+                            title,
+                            D2D_RECT_F {
+                                left: cx + 46.0,
+                                top: ry + 8.0,
+                                right: cx + cw - 66.0,
+                                bottom: ry + 28.0,
+                            },
+                            &fg_b,
+                        );
+                        draw_text(
+                            &self.rt,
+                            &self.row_sub_fmt,
+                            sub,
+                            D2D_RECT_F {
+                                left: cx + 46.0,
+                                top: ry + 28.0,
+                                right: cx + cw - 66.0,
+                                bottom: ry + 46.0,
+                            },
+                            &muted_b,
+                        );
+                        draw_switch(
+                            &self.rt,
+                            cx + cw - 52.0,
+                            ry + (row_h - 20.0) * 0.5,
+                            *val,
+                            &green_b,
+                            &sw_off_b,
+                            &white_b,
+                        );
+                    }
+
+                    y += card_h + 22.0;
+
+                    // Section: Datos de configuración
+                    draw_text(
+                        &self.rt,
+                        &self.section_fmt,
+                        "Datos de configuración",
+                        D2D_RECT_F {
+                            left: cx + 2.0,
+                            top: y,
+                            right: cx + cw,
+                            bottom: y + 20.0,
+                        },
+                        &muted_b,
+                    );
+                    y += 26.0;
+
+                    let btn_rows = [
+                        (
+                            "\u{E8E5}",
+                            "Archivo de configuración (config.toml)",
+                            "Abre o respalda tu configuración manualmente",
+                            "Abrir...",
+                            Action::OpenConfigFile,
+                        ),
+                        (
+                            "\u{E777}",
+                            "Restablecer valores predeterminados",
+                            "Vuelve a Acrylic, modo flotante y módulos por defecto",
+                            "Restablecer",
+                            Action::ResetDefaults,
+                        ),
+                    ];
+                    let bh = 54.0 * btn_rows.len() as f32;
+                    draw_card(&self.rt, cx, y, cw, bh, &card_b, &border_b);
+                    for (idx, (glyph, title, sub, btn_lbl, act)) in btn_rows.iter().enumerate() {
+                        let ry = y + idx as f32 * 54.0;
+                        if idx > 0 {
+                            self.rt.DrawLine(
+                                D2D_POINT_2F { x: cx + 14.0, y: ry },
+                                D2D_POINT_2F {
+                                    x: cx + cw - 14.0,
+                                    y: ry,
+                                },
+                                &border_b,
+                                1.0,
+                                None,
+                            );
+                        }
+                        draw_text(
+                            &self.rt,
+                            &self.icon_fmt,
+                            glyph,
+                            D2D_RECT_F {
+                                left: cx + 14.0,
+                                top: ry,
+                                right: cx + 38.0,
+                                bottom: ry + 54.0,
+                            },
+                            &muted_b,
+                        );
+                        draw_text(
+                            &self.rt,
+                            &self.row_title_fmt,
+                            title,
+                            D2D_RECT_F {
+                                left: cx + 46.0,
+                                top: ry + 8.0,
+                                right: cx + cw - 110.0,
+                                bottom: ry + 28.0,
+                            },
+                            &fg_b,
+                        );
+                        draw_text(
+                            &self.rt,
+                            &self.row_sub_fmt,
+                            sub,
+                            D2D_RECT_F {
+                                left: cx + 46.0,
+                                top: ry + 28.0,
+                                right: cx + cw - 110.0,
+                                bottom: ry + 46.0,
+                            },
+                            &muted_b,
+                        );
+                        let br = D2D_RECT_F {
+                            left: cx + cw - 104.0,
+                            top: ry + 13.0,
+                            right: cx + cw - 14.0,
+                            bottom: ry + 41.0,
+                        };
+                        self.zones.push(HitZone {
+                            rect: br,
+                            action: *act,
+                        });
+                        let rr = D2D1_ROUNDED_RECT {
+                            rect: br,
+                            radiusX: 6.0,
+                            radiusY: 6.0,
+                        };
+                        self.rt.FillRoundedRectangle(
+                            &rr,
+                            if self.hovered == Some(*act) {
+                                &hover_b
+                            } else {
+                                &card_b
+                            },
+                        );
+                        self.rt.DrawRoundedRectangle(&rr, &border_b, 1.0, None);
+                        draw_text(&self.rt, &self.pill_fmt, btn_lbl, br, &fg_b);
+                    }
+                }
+                Tab::Appearance => {
+                    // Material selector card
+                    draw_text(
+                        &self.rt,
+                        &self.section_fmt,
+                        "Material DWM nativo",
+                        D2D_RECT_F {
+                            left: cx + 2.0,
+                            top: y,
+                            right: cx + cw,
+                            bottom: y + 20.0,
+                        },
+                        &muted_b,
+                    );
+                    y += 26.0;
+                    draw_card(&self.rt, cx, y, cw, 62.0, &card_b, &border_b);
+                    let mats = [
+                        BackdropMaterial::Acrylic,
+                        BackdropMaterial::Mica,
+                        BackdropMaterial::MicaAlt,
+                        BackdropMaterial::Solid,
+                    ];
+                    let pill_w = (cw - 28.0 - 24.0) / 4.0;
+                    for (i, mat) in mats.iter().enumerate() {
+                        let px = cx + 14.0 + i as f32 * (pill_w + 8.0);
+                        let pr = D2D_RECT_F {
+                            left: px,
+                            top: y + 14.0,
+                            right: px + pill_w,
+                            bottom: y + 48.0,
+                        };
+                        let act = Action::SetMaterial(*mat);
+                        self.zones.push(HitZone {
+                            rect: pr,
+                            action: act,
+                        });
+                        let active = self.cfg.material == *mat;
+                        let rr = D2D1_ROUNDED_RECT {
+                            rect: pr,
+                            radiusX: 8.0,
+                            radiusY: 8.0,
+                        };
+                        self.rt.FillRoundedRectangle(
+                            &rr,
+                            if active {
+                                &hover_b
+                            } else if self.hovered == Some(act) {
+                                &card_b
+                            } else {
+                                &card_b
+                            },
+                        );
+                        self.rt.DrawRoundedRectangle(
+                            &rr,
+                            if active { &green_b } else { &border_b },
+                            if active { 1.5 } else { 1.0 },
+                            None,
+                        );
+                        draw_text(&self.rt, &self.pill_fmt, mat.label(), pr, &fg_b);
+                    }
+                    y += 82.0;
+
+                    // Mode & Compact width
+                    draw_text(
+                        &self.rt,
+                        &self.section_fmt,
+                        "Forma y posición",
+                        D2D_RECT_F {
+                            left: cx + 2.0,
+                            top: y,
+                            right: cx + cw,
+                            bottom: y + 20.0,
+                        },
+                        &muted_b,
+                    );
+                    y += 26.0;
+                    draw_card(&self.rt, cx, y, cw, 168.0, &card_b, &border_b);
+
+                    // Row 1: Floating vs Edge
+                    let mode_w = (cw - 28.0 - 10.0) / 2.0;
+                    for (i, (mode, label)) in [
+                        (BarMode::Floating, "Flotante (bordes redondeados)"),
+                        (BarMode::Edge, "Pegada al borde"),
+                    ]
+                    .iter()
+                    .enumerate()
+                    {
+                        let px = cx + 14.0 + i as f32 * (mode_w + 10.0);
+                        let pr = D2D_RECT_F {
+                            left: px,
+                            top: y + 12.0,
+                            right: px + mode_w,
+                            bottom: y + 46.0,
+                        };
+                        let act = Action::SetMode(*mode);
+                        self.zones.push(HitZone {
+                            rect: pr,
+                            action: act,
+                        });
+                        let active = self.cfg.mode == *mode;
+                        let rr = D2D1_ROUNDED_RECT {
+                            rect: pr,
+                            radiusX: 8.0,
+                            radiusY: 8.0,
+                        };
+                        self.rt.FillRoundedRectangle(
+                            &rr,
+                            if active { &hover_b } else { &card_b },
+                        );
+                        self.rt.DrawRoundedRectangle(
+                            &rr,
+                            if active { &green_b } else { &border_b },
+                            if active { 1.5 } else { 1.0 },
+                            None,
+                        );
+                        draw_text(&self.rt, &self.pill_fmt, label, pr, &fg_b);
+                    }
+
+                    // Divider + compact width toggle
+                    let ry2 = y + 58.0;
+                    self.rt.DrawLine(
+                        D2D_POINT_2F { x: cx + 14.0, y: ry2 },
+                        D2D_POINT_2F {
+                            x: cx + cw - 14.0,
+                            y: ry2,
+                        },
+                        &border_b,
+                        1.0,
+                        None,
+                    );
+                    self.zones.push(HitZone {
+                        rect: D2D_RECT_F {
+                            left: cx,
+                            top: ry2,
+                            right: cx + cw,
+                            bottom: y + 114.0,
+                        },
+                        action: Action::ToggleCompactWidth,
+                    });
+                    draw_text(
+                        &self.rt,
+                        &self.row_title_fmt,
+                        "Ancho corto (ajustado al contenido)",
+                        D2D_RECT_F {
+                            left: cx + 16.0,
+                            top: ry2 + 8.0,
+                            right: cx + cw - 70.0,
+                            bottom: ry2 + 28.0,
+                        },
+                        &fg_b,
+                    );
+                    draw_text(
+                        &self.rt,
+                        &self.row_sub_fmt,
+                        "Acorta la barra al contenido tanto en modo flotante como pegada al borde",
+                        D2D_RECT_F {
+                            left: cx + 16.0,
+                            top: ry2 + 28.0,
+                            right: cx + cw - 70.0,
+                            bottom: ry2 + 46.0,
+                        },
+                        &muted_b,
+                    );
+                    draw_switch(
+                        &self.rt,
+                        cx + cw - 52.0,
+                        ry2 + 18.0,
+                        self.cfg.compact_width,
+                        &green_b,
+                        &sw_off_b,
+                        &white_b,
+                    );
+
+                    // Divider + auto-hide toggle
+                    let ry3 = y + 114.0;
+                    self.rt.DrawLine(
+                        D2D_POINT_2F { x: cx + 14.0, y: ry3 },
+                        D2D_POINT_2F {
+                            x: cx + cw - 14.0,
+                            y: ry3,
+                        },
+                        &border_b,
+                        1.0,
+                        None,
+                    );
+                    self.zones.push(HitZone {
+                        rect: D2D_RECT_F {
+                            left: cx,
+                            top: ry3,
+                            right: cx + cw,
+                            bottom: y + 168.0,
+                        },
+                        action: Action::ToggleAutoHide,
+                    });
+                    draw_text(
+                        &self.rt,
+                        &self.row_title_fmt,
+                        "Ocultar automáticamente",
+                        D2D_RECT_F {
+                            left: cx + 16.0,
+                            top: ry3 + 8.0,
+                            right: cx + cw - 70.0,
+                            bottom: ry3 + 28.0,
+                        },
+                        &fg_b,
+                    );
+                    draw_text(
+                        &self.rt,
+                        &self.row_sub_fmt,
+                        "Las ventanas usan pantalla completa detrás y la barra aparece al tocar el borde",
+                        D2D_RECT_F {
+                            left: cx + 16.0,
+                            top: ry3 + 28.0,
+                            right: cx + cw - 70.0,
+                            bottom: ry3 + 46.0,
+                        },
+                        &muted_b,
+                    );
+                    draw_switch(
+                        &self.rt,
+                        cx + cw - 52.0,
+                        ry3 + 18.0,
+                        self.cfg.auto_hide,
+                        &green_b,
+                        &sw_off_b,
+                        &white_b,
+                    );
+                    y += 184.0;
+
+                    // Height selector
+                    draw_text(
+                        &self.rt,
+                        &self.section_fmt,
+                        "Altura de la barra",
+                        D2D_RECT_F {
+                            left: cx + 2.0,
+                            top: y,
+                            right: cx + cw,
+                            bottom: y + 20.0,
+                        },
+                        &muted_b,
+                    );
+                    y += 26.0;
+                    draw_card(&self.rt, cx, y, cw, 62.0, &card_b, &border_b);
+                    let heights = [
+                        (36, "Compacta (36 px)"),
+                        (42, "Equilibrada (42 px)"),
+                        (46, "Cómoda (46 px)"),
+                    ];
+                    let hw = (cw - 28.0 - 16.0) / 3.0;
+                    for (i, (hv, label)) in heights.iter().enumerate() {
+                        let px = cx + 14.0 + i as f32 * (hw + 8.0);
+                        let pr = D2D_RECT_F {
+                            left: px,
+                            top: y + 14.0,
+                            right: px + hw,
+                            bottom: y + 48.0,
+                        };
+                        let act = Action::SetHeight(*hv);
+                        self.zones.push(HitZone {
+                            rect: pr,
+                            action: act,
+                        });
+                        let active = self.cfg.height == *hv;
+                        let rr = D2D1_ROUNDED_RECT {
+                            rect: pr,
+                            radiusX: 8.0,
+                            radiusY: 8.0,
+                        };
+                        self.rt.FillRoundedRectangle(
+                            &rr,
+                            if active { &hover_b } else { &card_b },
+                        );
+                        self.rt.DrawRoundedRectangle(
+                            &rr,
+                            if active { &green_b } else { &border_b },
+                            if active { 1.5 } else { 1.0 },
+                            None,
+                        );
+                        draw_text(&self.rt, &self.pill_fmt, label, pr, &fg_b);
+                    }
+                }
+                Tab::Modules => {
+                    let mods = [
+                        ("start", "Botón Inicio (TinyStart)", self.cfg.modules.start),
+                        ("apps", "Apps abiertas y fijadas", self.cfg.modules.apps),
+                        (
+                            "system_tray",
+                            "System Tray (se oculta si no hay apps)",
+                            self.cfg.modules.system_tray,
+                        ),
+                        ("volume", "Control de Volumen", self.cfg.modules.volume),
+                        ("network", "Estado de Red", self.cfg.modules.network),
+                        (
+                            "battery",
+                            "Batería (solo en laptops)",
+                            self.cfg.modules.battery,
+                        ),
+                        ("clock", "Reloj", self.cfg.modules.clock),
+                    ];
+                    let row_h = 48.0_f32;
+                    let card_h = row_h * mods.len() as f32;
+                    draw_card(&self.rt, cx, y, cw, card_h, &card_b, &border_b);
+                    for (idx, (key, label, val)) in mods.iter().enumerate() {
+                        let ry = y + idx as f32 * row_h;
+                        if idx > 0 {
+                            self.rt.DrawLine(
+                                D2D_POINT_2F { x: cx + 14.0, y: ry },
+                                D2D_POINT_2F {
+                                    x: cx + cw - 14.0,
+                                    y: ry,
+                                },
+                                &border_b,
+                                1.0,
+                                None,
+                            );
+                        }
+                        let act = Action::ToggleMod(key);
+                        self.zones.push(HitZone {
+                            rect: D2D_RECT_F {
+                                left: cx,
+                                top: ry,
+                                right: cx + cw,
+                                bottom: ry + row_h,
+                            },
+                            action: act,
+                        });
+                        if self.hovered == Some(act) {
+                            let rr = D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F {
+                                    left: cx + 2.0,
+                                    top: ry + 2.0,
+                                    right: cx + cw - 2.0,
+                                    bottom: ry + row_h - 2.0,
+                                },
+                                radiusX: 8.0,
+                                radiusY: 8.0,
+                            };
+                            self.rt.FillRoundedRectangle(&rr, &hover_b);
+                        }
+                        draw_text(
+                            &self.rt,
+                            &self.row_title_fmt,
+                            label,
+                            D2D_RECT_F {
+                                left: cx + 18.0,
+                                top: ry,
+                                right: cx + cw - 66.0,
+                                bottom: ry + row_h,
+                            },
+                            &fg_b,
+                        );
+                        draw_switch(
+                            &self.rt,
+                            cx + cw - 52.0,
+                            ry + (row_h - 20.0) * 0.5,
+                            *val,
+                            &green_b,
+                            &sw_off_b,
+                            &white_b,
+                        );
+                    }
+                }
+                Tab::About => {
+                    draw_card(&self.rt, cx, y, cw, 168.0, &card_b, &border_b);
+                    draw_text(
+                        &self.rt,
+                        &self.h1_fmt,
+                        "TinyBar v0.2.0",
+                        D2D_RECT_F {
+                            left: cx + 20.0,
+                            top: y + 18.0,
+                            right: cx + cw - 20.0,
+                            bottom: y + 48.0,
+                        },
+                        &fg_b,
+                    );
+                    draw_text(
+                        &self.rt,
+                        &self.row_sub_fmt,
+                        "Barra de tareas ultra liviana para Windows 11 · Rust + Win32 + Direct2D + Taffy",
+                        D2D_RECT_F {
+                            left: cx + 20.0,
+                            top: y + 52.0,
+                            right: cx + cw - 20.0,
+                            bottom: y + 72.0,
+                        },
+                        &muted_b,
+                    );
+                    draw_text(
+                        &self.rt,
+                        &self.row_sub_fmt,
+                        "• Tecla Windows: abre TinyStart (apps + UWP + calculadora + comandos)",
+                        D2D_RECT_F {
+                            left: cx + 20.0,
+                            top: y + 86.0,
+                            right: cx + cw - 20.0,
+                            bottom: y + 106.0,
+                        },
+                        &fg_b,
+                    );
+                    draw_text(
+                        &self.rt,
+                        &self.row_sub_fmt,
+                        "• Rueda sobre Volumen: sube y baja el sonido al instante",
+                        D2D_RECT_F {
+                            left: cx + 20.0,
+                            top: y + 110.0,
+                            right: cx + cw - 20.0,
+                            bottom: y + 130.0,
+                        },
+                        &fg_b,
+                    );
+                    draw_text(
+                        &self.rt,
+                        &self.row_sub_fmt,
+                        "• Recuperación de emergencia: tinybar.exe --restore",
+                        D2D_RECT_F {
+                            left: cx + 20.0,
+                            top: y + 134.0,
+                            right: cx + cw - 20.0,
+                            bottom: y + 154.0,
+                        },
+                        &muted_b,
+                    );
+                }
+            }
+
+            let _ = self.rt.EndDraw(None, None);
+        }
+    }
+}
+
+unsafe fn draw_card(
+    rt: &ID2D1HwndRenderTarget,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    fill: &ID2D1SolidColorBrush,
+    border: &ID2D1SolidColorBrush,
+) {
+    let rr = D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F {
+            left: x,
+            top: y,
+            right: x + w,
+            bottom: y + h,
+        },
+        radiusX: 10.0,
+        radiusY: 10.0,
+    };
+    rt.FillRoundedRectangle(&rr, fill);
+    rt.DrawRoundedRectangle(&rr, border, 1.0, None);
+}
+
+unsafe fn draw_switch(
+    rt: &ID2D1HwndRenderTarget,
+    x: f32,
+    y: f32,
+    on: bool,
+    on_b: &ID2D1SolidColorBrush,
+    off_b: &ID2D1SolidColorBrush,
+    thumb_b: &ID2D1SolidColorBrush,
+) {
+    let rr = D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F {
+            left: x,
+            top: y,
+            right: x + 36.0,
+            bottom: y + 20.0,
+        },
+        radiusX: 10.0,
+        radiusY: 10.0,
+    };
+    rt.FillRoundedRectangle(&rr, if on { on_b } else { off_b });
+    let cx = if on { x + 26.0 } else { x + 10.0 };
+    rt.FillEllipse(
+        &D2D1_ELLIPSE {
+            point: D2D_POINT_2F { x: cx, y: y + 10.0 },
+            radiusX: 7.0,
+            radiusY: 7.0,
+        },
+        thumb_b,
+    );
+}
+
+unsafe fn draw_text(
+    rt: &ID2D1HwndRenderTarget,
+    fmt: &IDWriteTextFormat,
+    text: &str,
+    rect: D2D_RECT_F,
+    brush: &ID2D1SolidColorBrush,
+) {
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    rt.DrawText(
+        &wide,
+        fmt,
+        &rect,
+        brush,
+        D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_NONE,
+        DWRITE_MEASURING_MODE_NATURAL,
+    );
+}
+
+fn rgba(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
+    D2D1_COLOR_F { r, g, b, a }
+}
+
+fn loword(val: usize) -> i16 {
+    (val & 0xFFFF) as i16
+}
+
+fn hiword(val: usize) -> i16 {
+    ((val >> 16) & 0xFFFF) as i16
+}
+
+unsafe extern "system" fn settings_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_CLOSE => {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            return LRESULT(0);
+        }
+        WM_KEYDOWN => {
+            if wparam.0 as u16 == VK_ESCAPE.0 {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+            return LRESULT(0);
+        }
+        WM_NCHITTEST => {
+            let mut pt = POINT {
+                x: loword(lparam.0 as usize) as i32,
+                y: hiword(lparam.0 as usize) as i32,
+            };
+            let _ = ScreenToClient(hwnd, &mut pt);
+            let is_caption = SETTINGS_STATE.with(|cell| {
+                if let Some(st) = cell.borrow().as_ref() {
+                    let sc = st.scale();
+                    let dx = pt.x as f32 / sc;
+                    let dy = pt.y as f32 / sc;
+                    return dy <= TITLE_H && dx < (WIN_W - 48.0);
+                }
+                false
+            });
+            return LRESULT(if is_caption {
+                HTCAPTION as isize
+            } else {
+                HTCLIENT as isize
+            });
+        }
+        WM_PAINT => {
+            SETTINGS_STATE.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(st) = b.as_mut() {
+                        st.paint();
+                    }
+                }
+            });
+            let _ = ValidateRect(hwnd, None);
+            return LRESULT(0);
+        }
+        WM_MOUSEMOVE => {
+            let px = loword(lparam.0 as usize) as f32;
+            let py = hiword(lparam.0 as usize) as f32;
+            SETTINGS_STATE.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(st) = b.as_mut() {
+                        if !st.tracking_mouse {
+                            let mut tme = TRACKMOUSEEVENT {
+                                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                                dwFlags: TME_LEAVE,
+                                hwndTrack: hwnd,
+                                dwHoverTime: 0,
+                            };
+                            let _ = TrackMouseEvent(&mut tme);
+                            st.tracking_mouse = true;
+                        }
+                        let sc = st.scale();
+                        let next = st.hit_test(px / sc, py / sc);
+                        if next != st.hovered {
+                            st.hovered = next;
+                            st.request_paint();
+                        }
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_MOUSELEAVE => {
+            SETTINGS_STATE.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(st) = b.as_mut() {
+                        st.tracking_mouse = false;
+                        if st.hovered.is_some() {
+                            st.hovered = None;
+                            st.request_paint();
+                        }
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_LBUTTONUP => {
+            let px = loword(lparam.0 as usize) as f32;
+            let py = hiword(lparam.0 as usize) as f32;
+            SETTINGS_STATE.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(st) = b.as_mut() {
+                        let sc = st.scale();
+                        if let Some(act) = st.hit_test(px / sc, py / sc) {
+                            st.apply_action(act);
+                        }
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+fn ensure_init(owner_hwnd: HWND, notify_msg: u32, cfg: &Config, dark: bool) {
+    if SETTINGS_STATE.with(|c| c.borrow().is_some()) {
+        return;
+    }
+    unsafe {
+        let hinstance = GetModuleHandleW(None).unwrap_or_default();
+        let class_name = w!("TinySettingsWindowClass");
+        let wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(settings_wndproc),
+            hInstance: hinstance.into(),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            lpszClassName: class_name,
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+
+        let Ok(hwnd) = CreateWindowExW(
+            WS_EX_APPWINDOW,
+            class_name,
+            w!("Configuración — TinyBar"),
+            WS_POPUP,
+            0,
+            0,
+            WIN_W as i32,
+            WIN_H as i32,
+            None,
+            None,
+            hinstance,
+            None,
+        ) else {
+            return;
+        };
+
+        let dpi = (GetDpiForWindow(hwnd) as f32).max(96.0);
+        let scale = dpi / 96.0;
+        let px_w = (WIN_W * scale).round() as u32;
+        let px_h = (WIN_H * scale).round() as u32;
+
+        backdrop::apply_backdrop(hwnd, cfg.material, BarMode::Floating, dark);
+
+        let Ok(d2d): windows::core::Result<ID2D1Factory> =
+            D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
+        else {
+            return;
+        };
+        let Ok(dwrite): windows::core::Result<IDWriteFactory> =
+            DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
+        else {
+            return;
+        };
+
+        let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+            r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: dpi,
+            dpiY: dpi,
+            ..Default::default()
+        };
+        let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+            hwnd,
+            pixelSize: D2D_SIZE_U {
+                width: px_w,
+                height: px_h,
+            },
+            presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+        };
+        let Ok(rt) = d2d.CreateHwndRenderTarget(&rt_props, &hwnd_props) else {
+            return;
+        };
+        rt.SetDpi(dpi, dpi);
+        rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+
+        let Ok(h1_fmt) = dwrite.CreateTextFormat(
+            w!("Segoe UI Variable Display"),
+            None,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            20.0,
+            w!(""),
+        ) else {
+            return;
+        };
+        let _ = h1_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        let _ = h1_fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+        let Ok(section_fmt) = dwrite.CreateTextFormat(
+            w!("Segoe UI Variable Text"),
+            None,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            11.5,
+            w!(""),
+        ) else {
+            return;
+        };
+        let _ = section_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        let _ = section_fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+        let Ok(row_title_fmt) = dwrite.CreateTextFormat(
+            w!("Segoe UI Variable Text"),
+            None,
+            DWRITE_FONT_WEIGHT_MEDIUM,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            13.0,
+            w!(""),
+        ) else {
+            return;
+        };
+        let _ = row_title_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        let _ = row_title_fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        let _ = row_title_fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+
+        let Ok(row_sub_fmt) = dwrite.CreateTextFormat(
+            w!("Segoe UI Variable Text"),
+            None,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            11.5,
+            w!(""),
+        ) else {
+            return;
+        };
+        let _ = row_sub_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        let _ = row_sub_fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        let _ = row_sub_fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+
+        let Ok(pill_fmt) = dwrite.CreateTextFormat(
+            w!("Segoe UI Variable Text"),
+            None,
+            DWRITE_FONT_WEIGHT_MEDIUM,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            12.0,
+            w!(""),
+        ) else {
+            return;
+        };
+        let _ = pill_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        let _ = pill_fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        let _ = pill_fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+
+        let Ok(icon_fmt) = dwrite.CreateTextFormat(
+            w!("Segoe Fluent Icons"),
+            None,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            14.0,
+            w!(""),
+        ) else {
+            return;
+        };
+        let _ = icon_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        let _ = icon_fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+        SETTINGS_STATE.with(|cell| {
+            *cell.borrow_mut() = Some(SettingsState {
+                hwnd,
+                owner_hwnd,
+                notify_msg,
+                dpi,
+                cfg: cfg.clone(),
+                dark,
+                startup: is_startup_enabled(),
+                tab: Tab::General,
+                hovered: None,
+                tracking_mouse: false,
+                zones: Vec::new(),
+                _d2d: d2d,
+                _dwrite: dwrite,
+                rt,
+                h1_fmt,
+                section_fmt,
+                row_title_fmt,
+                row_sub_fmt,
+                pill_fmt,
+                icon_fmt,
+            });
+        });
+    }
+}
+
+pub fn open(owner_hwnd: HWND, notify_msg: u32, cfg: &Config, dark: bool) {
+    ensure_init(owner_hwnd, notify_msg, cfg, dark);
+    let show_params: Option<(HWND, i32, i32)> = SETTINGS_STATE.with(|cell| {
+        let Ok(mut b) = cell.try_borrow_mut() else {
+            return None;
+        };
+        let st = b.as_mut()?;
+        st.cfg = cfg.clone();
+        st.dark = dark;
+        st.startup = is_startup_enabled();
+        unsafe {
+            let dpi = (GetDpiForWindow(st.hwnd) as f32).max(96.0);
+            let scale = dpi / 96.0;
+            let px_w = (WIN_W * scale).round() as i32;
+            let px_h = (WIN_H * scale).round() as i32;
+            st.dpi = dpi;
+            st.rt.SetDpi(dpi, dpi);
+            let _ = st.rt.Resize(&D2D_SIZE_U {
+                width: px_w as u32,
+                height: px_h as u32,
+            });
+            backdrop::apply_backdrop(st.hwnd, st.cfg.material, BarMode::Floating, dark);
+            Some((st.hwnd, px_w, px_h))
+        }
+    });
+
+    if let Some((hwnd, px_w, px_h)) = show_params {
+        unsafe {
+            if !IsWindowVisible(hwnd).as_bool() {
+                let screen_w = GetSystemMetrics(SM_CXSCREEN);
+                let screen_h = GetSystemMetrics(SM_CYSCREEN);
+                let x = (screen_w - px_w) / 2;
+                let y = (screen_h - px_h) / 2;
+                let _ = SetWindowPos(hwnd, HWND_TOP, x, y, px_w, px_h, SWP_SHOWWINDOW);
+            }
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(hwnd);
+            let _ = InvalidateRect(hwnd, None, false);
+        }
+    }
+}

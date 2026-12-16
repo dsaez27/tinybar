@@ -1,0 +1,590 @@
+use std::collections::HashMap;
+
+use windows::core::{w, Result};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
+    D2D_SIZE_U,
+};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+    D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
+    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_MEDIUM,
+    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+
+use crate::config::{BackdropMaterial, BarMode, Config};
+use crate::icons::IconRgba;
+use crate::layout::{ComputedLayout, ElementKind};
+use crate::system_info::{NetworkState, SystemSnapshot};
+use crate::windows_track::{get_or_extract_icon, AppItem};
+
+#[derive(Default)]
+pub struct BarAnimState {
+    pub hover_x: f32,
+    pub hover_y: f32,
+    pub hover_w: f32,
+    pub hover_h: f32,
+    pub hover_alpha: f32,
+    pub hover_initialized: bool,
+    pub start_lift: f32,
+    pub app_lifts: HashMap<usize, f32>,
+}
+
+impl BarAnimState {
+    /// Advances smooth exponential animations. Returns `true` if another frame is needed.
+    pub fn step(&mut self, dt: f32, layout: &ComputedLayout, hovered: Option<ElementKind>) -> bool {
+        let dt = dt.clamp(0.001, 0.05);
+        let speed = 1.0 - (-20.0 * dt).exp();
+        let fade_speed = 1.0 - (-16.0 * dt).exp();
+        let mut active = false;
+
+        let hovered_item = hovered.and_then(|k| {
+            if matches!(k, ElementKind::Separator) {
+                None
+            } else {
+                layout.items.iter().find(|i| i.kind == k)
+            }
+        });
+
+        if let Some(it) = hovered_item {
+            if !self.hover_initialized || self.hover_alpha < 0.02 {
+                self.hover_x = it.x;
+                self.hover_y = it.y;
+                self.hover_w = it.width;
+                self.hover_h = it.height;
+                self.hover_initialized = true;
+            } else {
+                self.hover_x += (it.x - self.hover_x) * speed;
+                self.hover_y += (it.y - self.hover_y) * speed;
+                self.hover_w += (it.width - self.hover_w) * speed;
+                self.hover_h += (it.height - self.hover_h) * speed;
+            }
+            self.hover_alpha += (1.0 - self.hover_alpha) * fade_speed;
+            if (it.x - self.hover_x).abs() > 0.15
+                || (it.width - self.hover_w).abs() > 0.15
+                || (1.0 - self.hover_alpha).abs() > 0.008
+            {
+                active = true;
+            } else {
+                self.hover_x = it.x;
+                self.hover_y = it.y;
+                self.hover_w = it.width;
+                self.hover_h = it.height;
+                self.hover_alpha = 1.0;
+            }
+        } else {
+            self.hover_alpha += (0.0 - self.hover_alpha) * fade_speed;
+            if self.hover_alpha > 0.008 {
+                active = true;
+            } else {
+                self.hover_alpha = 0.0;
+            }
+        }
+
+        // Start icon micro-lift
+        let target_start = if hovered == Some(ElementKind::Start) {
+            1.0
+        } else {
+            0.0
+        };
+        self.start_lift += (target_start - self.start_lift) * speed;
+        if (target_start - self.start_lift).abs() > 0.005 {
+            active = true;
+        } else {
+            self.start_lift = target_start;
+        }
+
+        // Per-app smooth macOS-style lift & micro-scale
+        let hovered_app = match hovered {
+            Some(ElementKind::App(i)) => Some(i),
+            _ => None,
+        };
+        if let Some(i) = hovered_app {
+            self.app_lifts.entry(i).or_insert(0.0);
+        }
+        self.app_lifts.retain(|&idx, val| {
+            let target = if hovered_app == Some(idx) { 1.0 } else { 0.0 };
+            *val += (target - *val) * speed;
+            if (target - *val).abs() > 0.005 {
+                active = true;
+                true
+            } else {
+                *val = target;
+                target > 0.0
+            }
+        });
+
+        active
+    }
+}
+
+pub struct Renderer {
+    _d2d_factory: ID2D1Factory,
+    _dwrite_factory: IDWriteFactory,
+    rt: ID2D1HwndRenderTarget,
+    text_fmt: IDWriteTextFormat,
+    icon_fmt: IDWriteTextFormat,
+    small_fmt: IDWriteTextFormat,
+    icon_pixels: HashMap<String, Option<IconRgba>>,
+    bitmap_cache: HashMap<String, ID2D1Bitmap>,
+}
+
+impl Renderer {
+    pub fn new(hwnd: HWND, width_px: u32, height_px: u32, dpi: f32) -> Result<Self> {
+        unsafe {
+            let d2d_factory: ID2D1Factory =
+                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let dwrite_factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+
+            let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: dpi,
+                dpiY: dpi,
+                ..Default::default()
+            };
+
+            let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+                hwnd,
+                pixelSize: D2D_SIZE_U {
+                    width: width_px.max(1),
+                    height: height_px.max(1),
+                },
+                presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+            };
+
+            let rt = d2d_factory.CreateHwndRenderTarget(&rt_props, &hwnd_props)?;
+            rt.SetDpi(dpi, dpi);
+            // Critical on transparent DWM Acrylic/Mica surfaces: grayscale AA prevents jagged ClearType edges
+            rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+
+            let text_fmt = dwrite_factory.CreateTextFormat(
+                w!("Segoe UI Variable Text"),
+                None,
+                DWRITE_FONT_WEIGHT_MEDIUM,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                13.0,
+                w!(""),
+            )?;
+            let _ = text_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            let _ = text_fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+            let icon_fmt = dwrite_factory.CreateTextFormat(
+                w!("Segoe Fluent Icons"),
+                None,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                15.0,
+                w!(""),
+            )?;
+            let _ = icon_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            let _ = icon_fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+            let small_fmt = dwrite_factory.CreateTextFormat(
+                w!("Segoe UI Variable Text"),
+                None,
+                DWRITE_FONT_WEIGHT_MEDIUM,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                11.5,
+                w!(""),
+            )?;
+            let _ = small_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            let _ = small_fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+            Ok(Self {
+                _d2d_factory: d2d_factory,
+                _dwrite_factory: dwrite_factory,
+                rt,
+                text_fmt,
+                icon_fmt,
+                small_fmt,
+                icon_pixels: HashMap::new(),
+                bitmap_cache: HashMap::new(),
+            })
+        }
+    }
+
+    pub fn resize(&mut self, width_px: u32, height_px: u32, dpi: f32) {
+        unsafe {
+            self.rt.SetDpi(dpi, dpi);
+            let _ = self.rt.Resize(&D2D_SIZE_U {
+                width: width_px.max(1),
+                height: height_px.max(1),
+            });
+        }
+    }
+
+    pub fn clear_stale_icons(&mut self, apps: &[AppItem]) {
+        let valid: std::collections::HashSet<&str> =
+            apps.iter().map(|a| a.icon_key.as_str()).collect();
+        self.bitmap_cache.retain(|k, _| valid.contains(k.as_str()));
+        self.icon_pixels.retain(|k, _| valid.contains(k.as_str()));
+    }
+
+    pub fn render(
+        &mut self,
+        cfg: &Config,
+        dark: bool,
+        width: f32,
+        height: f32,
+        layout: &ComputedLayout,
+        apps: &[AppItem],
+        sys: &SystemSnapshot,
+        anim: &BarAnimState,
+    ) {
+        unsafe {
+            self.rt.BeginDraw();
+
+            // Clear background: unified Arke-inspired glass tint over Acrylic/Mica/MicaAlt, or Solid
+            match cfg.material {
+                BackdropMaterial::Solid => {
+                    let bg = if dark {
+                        rgba(0.105, 0.108, 0.12, 0.99)
+                    } else {
+                        rgba(0.955, 0.96, 0.97, 0.99)
+                    };
+                    self.rt.Clear(Some(&bg));
+                }
+                _ => {
+                    let tint = if dark {
+                        rgba(0.055, 0.06, 0.075, 0.30)
+                    } else {
+                        rgba(1.0, 1.0, 1.0, 0.14)
+                    };
+                    self.rt.Clear(Some(&tint));
+                }
+            }
+
+            let fg = if dark {
+                rgba(1.0, 1.0, 1.0, 1.0)
+            } else {
+                rgba(0.08, 0.08, 0.10, 1.0)
+            };
+            let muted_fg = if dark {
+                rgba(0.88, 0.89, 0.92, 0.95)
+            } else {
+                rgba(0.24, 0.25, 0.28, 0.92)
+            };
+            let hover_base_a = if dark { 0.11 } else { 0.075 };
+            let hover_bg = if dark {
+                rgba(1.0, 1.0, 1.0, hover_base_a * anim.hover_alpha)
+            } else {
+                rgba(0.0, 0.0, 0.0, hover_base_a * anim.hover_alpha)
+            };
+            let active_bg = if dark {
+                rgba(1.0, 1.0, 1.0, 0.13)
+            } else {
+                rgba(0.0, 0.0, 0.0, 0.09)
+            };
+            let accent = if dark {
+                rgba(0.38, 0.72, 1.0, 1.0)
+            } else {
+                rgba(0.0, 0.42, 0.84, 1.0)
+            };
+            let sep_color = if dark {
+                rgba(1.0, 1.0, 1.0, 0.14)
+            } else {
+                rgba(0.0, 0.0, 0.0, 0.14)
+            };
+
+            let Ok(fg_brush) = self.rt.CreateSolidColorBrush(&fg, None) else {
+                let _ = self.rt.EndDraw(None, None);
+                return;
+            };
+            let Ok(muted_brush) = self.rt.CreateSolidColorBrush(&muted_fg, None) else {
+                let _ = self.rt.EndDraw(None, None);
+                return;
+            };
+            let Ok(hover_brush) = self.rt.CreateSolidColorBrush(&hover_bg, None) else {
+                let _ = self.rt.EndDraw(None, None);
+                return;
+            };
+            let Ok(active_brush) = self.rt.CreateSolidColorBrush(&active_bg, None) else {
+                let _ = self.rt.EndDraw(None, None);
+                return;
+            };
+            let Ok(accent_brush) = self.rt.CreateSolidColorBrush(&accent, None) else {
+                let _ = self.rt.EndDraw(None, None);
+                return;
+            };
+            let Ok(sep_brush) = self.rt.CreateSolidColorBrush(&sep_color, None) else {
+                let _ = self.rt.EndDraw(None, None);
+                return;
+            };
+
+            // Subtle inner hairline border for floating rounded pill or solid mode
+            if cfg.mode == BarMode::Floating || cfg.material == BackdropMaterial::Solid {
+                let border_col = if dark {
+                    rgba(1.0, 1.0, 1.0, 0.11)
+                } else {
+                    rgba(0.0, 0.0, 0.0, 0.11)
+                };
+                if let Ok(border_brush) = self.rt.CreateSolidColorBrush(&border_col, None) {
+                    let r = match cfg.mode {
+                        BarMode::Floating => cfg.corner_radius.min(height * 0.45),
+                        BarMode::Edge => 4.0,
+                    };
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: 0.5,
+                            top: 0.5,
+                            right: width - 0.5,
+                            bottom: height - 0.5,
+                        },
+                        radiusX: r,
+                        radiusY: r,
+                    };
+                    self.rt.DrawRoundedRectangle(&rr, &border_brush, 1.0, None);
+                }
+            }
+
+            // Smooth gliding hover pill background (macOS / Fluent feel)
+            if anim.hover_alpha > 0.01 {
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: anim.hover_x,
+                        top: anim.hover_y,
+                        right: anim.hover_x + anim.hover_w,
+                        bottom: anim.hover_y + anim.hover_h,
+                    },
+                    radiusX: 7.0,
+                    radiusY: 7.0,
+                };
+                self.rt.FillRoundedRectangle(&rr, &hover_brush);
+            }
+
+            // Draw each element from Taffy layout
+            for item in &layout.items {
+                let rect = D2D_RECT_F {
+                    left: item.x,
+                    top: item.y,
+                    right: item.x + item.width,
+                    bottom: item.y + item.height,
+                };
+
+                match item.kind {
+                    ElementKind::Separator => {
+                        let cx = item.x + item.width * 0.5;
+                        self.rt.DrawLine(
+                            D2D_POINT_2F {
+                                x: cx,
+                                y: item.y + 5.0,
+                            },
+                            D2D_POINT_2F {
+                                x: cx,
+                                y: item.y + item.height - 5.0,
+                            },
+                            &sep_brush,
+                            1.0,
+                            None,
+                        );
+                    }
+                    ElementKind::Start => {
+                        // Crisp vector 2x2 Windows 11 grid icon with smooth micro-scale on hover
+                        let lift = anim.start_lift;
+                        let cx = item.x + item.width * 0.5;
+                        let cy = item.y + item.height * 0.5 - lift * 1.2;
+                        let sq = 6.5_f32 * (1.0 + lift * 0.10);
+                        let g = 2.0_f32 * (1.0 + lift * 0.10);
+                        let start_brush = &accent_brush;
+                        let cells = [
+                            (cx - g * 0.5 - sq, cy - g * 0.5 - sq),
+                            (cx + g * 0.5, cy - g * 0.5 - sq),
+                            (cx - g * 0.5 - sq, cy + g * 0.5),
+                            (cx + g * 0.5, cy + g * 0.5),
+                        ];
+                        for (qx, qy) in cells {
+                            let rr = D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F {
+                                    left: qx,
+                                    top: qy,
+                                    right: qx + sq,
+                                    bottom: qy + sq,
+                                },
+                                radiusX: 1.4,
+                                radiusY: 1.4,
+                            };
+                            self.rt.FillRoundedRectangle(&rr, start_brush);
+                        }
+                    }
+                    ElementKind::App(idx) => {
+                        if let Some(app) = apps.get(idx) {
+                            let lift = anim.app_lifts.get(&idx).copied().unwrap_or(0.0);
+                            if app.is_active {
+                                let rr = D2D1_ROUNDED_RECT {
+                                    rect,
+                                    radiusX: 7.0,
+                                    radiusY: 7.0,
+                                };
+                                self.rt.FillRoundedRectangle(&rr, &active_brush);
+                            }
+
+                            // Crisp high-res downsampled app icon with smooth macOS-style lift & scale
+                            let base_sz = (item.height - 10.0).clamp(20.0, 24.0);
+                            let icon_sz = base_sz * (1.0 + lift * 0.12);
+                            let ix = item.x + (item.width - icon_sz) * 0.5;
+                            let iy = item.y + (item.height - icon_sz) * 0.5 - 1.5 - lift * 1.8;
+
+                            let bmp = self.get_or_create_bitmap(app);
+                            if let Some(bitmap) = bmp {
+                                let dst = D2D_RECT_F {
+                                    left: ix,
+                                    top: iy,
+                                    right: ix + icon_sz,
+                                    bottom: iy + icon_sz,
+                                };
+                                self.rt.DrawBitmap(
+                                    &bitmap,
+                                    Some(&dst),
+                                    1.0,
+                                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                                    None,
+                                );
+                            } else {
+                                let ch = app
+                                    .title
+                                    .chars()
+                                    .next()
+                                    .unwrap_or('?')
+                                    .to_uppercase()
+                                    .to_string();
+                                draw_text(&self.rt, &self.text_fmt, &ch, rect, &fg_brush);
+                            }
+
+                            // Running / Active indicator: accent pill if active, 1-3 dots if grouped
+                            let win_count = app.all_hwnds.len();
+                            if win_count > 0 {
+                                let ind_y = item.y + item.height - 3.0;
+                                if app.is_active {
+                                    let ind_w = 14.0_f32;
+                                    let ind_x = item.x + (item.width - ind_w) * 0.5;
+                                    let ind_rr = D2D1_ROUNDED_RECT {
+                                        rect: D2D_RECT_F {
+                                            left: ind_x,
+                                            top: ind_y,
+                                            right: ind_x + ind_w,
+                                            bottom: ind_y + 2.5,
+                                        },
+                                        radiusX: 1.25,
+                                        radiusY: 1.25,
+                                    };
+                                    self.rt.FillRoundedRectangle(&ind_rr, &accent_brush);
+                                } else {
+                                    let dots = win_count.min(3);
+                                    let dot_w = if dots == 1 { 5.5_f32 } else { 3.2_f32 };
+                                    let gap = 2.4_f32;
+                                    let total_w =
+                                        dots as f32 * dot_w + (dots - 1) as f32 * gap;
+                                    let start_x = item.x + (item.width - total_w) * 0.5;
+                                    for d in 0..dots {
+                                        let dx = start_x + d as f32 * (dot_w + gap);
+                                        let ind_rr = D2D1_ROUNDED_RECT {
+                                            rect: D2D_RECT_F {
+                                                left: dx,
+                                                top: ind_y,
+                                                right: dx + dot_w,
+                                                bottom: ind_y + 2.5,
+                                            },
+                                            radiusX: 1.25,
+                                            radiusY: 1.25,
+                                        };
+                                        self.rt.FillRoundedRectangle(&ind_rr, &muted_brush);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ElementKind::SystemTray => {
+                        // Segoe Fluent Icons: ChevronUpSmall
+                        draw_text(&self.rt, &self.icon_fmt, "\u{E70E}", rect, &fg_brush);
+                    }
+                    ElementKind::Volume => {
+                        let glyph = if sys.volume.muted || sys.volume.percent == 0 {
+                            "\u{E74F}" // Mute
+                        } else if sys.volume.percent < 33 {
+                            "\u{E993}" // Volume1
+                        } else if sys.volume.percent < 66 {
+                            "\u{E994}" // Volume2
+                        } else {
+                            "\u{E995}" // Volume3
+                        };
+                        draw_text(&self.rt, &self.icon_fmt, glyph, rect, &fg_brush);
+                    }
+                    ElementKind::Network => {
+                        let glyph = match sys.network {
+                            NetworkState::Connected => "\u{E701}",    // Wifi / Connected
+                            NetworkState::Disconnected => "\u{EB55}", // Disconnected
+                        };
+                        let brush = match sys.network {
+                            NetworkState::Connected => &fg_brush,
+                            NetworkState::Disconnected => &muted_brush,
+                        };
+                        draw_text(&self.rt, &self.icon_fmt, glyph, rect, brush);
+                    }
+                    ElementKind::Battery => {
+                        if let Some(bat) = sys.battery {
+                            let label = if bat.charging {
+                                format!("⚡{}%", bat.percent)
+                            } else {
+                                format!("{}%", bat.percent)
+                            };
+                            draw_text(&self.rt, &self.small_fmt, &label, rect, &fg_brush);
+                        }
+                    }
+                    ElementKind::Clock => {
+                        draw_text(&self.rt, &self.text_fmt, &sys.time_str, rect, &fg_brush);
+                    }
+                }
+            }
+
+            let _ = self.rt.EndDraw(None, None);
+        }
+    }
+
+    fn get_or_create_bitmap(&mut self, app: &AppItem) -> Option<ID2D1Bitmap> {
+        if let Some(bmp) = self.bitmap_cache.get(&app.icon_key) {
+            return Some(bmp.clone());
+        }
+        let rgba = get_or_extract_icon(&mut self.icon_pixels, app)?.clone();
+        let bmp = rgba.to_d2d_bitmap(&self.rt)?;
+        self.bitmap_cache.insert(app.icon_key.clone(), bmp.clone());
+        Some(bmp)
+    }
+}
+
+unsafe fn draw_text(
+    rt: &ID2D1HwndRenderTarget,
+    fmt: &IDWriteTextFormat,
+    text: &str,
+    rect: D2D_RECT_F,
+    brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+) {
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    rt.DrawText(
+        &wide,
+        fmt,
+        &rect,
+        brush,
+        D2D1_DRAW_TEXT_OPTIONS_NONE,
+        windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+    );
+}
+
+fn rgba(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
+    D2D1_COLOR_F { r, g, b, a }
+}

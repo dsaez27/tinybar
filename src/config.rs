@@ -1,0 +1,207 @@
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::os::windows::ffi::OsStrExt;
+use std::path::PathBuf;
+
+use windows::core::w;
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
+    HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_SZ,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BackdropMaterial {
+    Acrylic,
+    Mica,
+    MicaAlt,
+    Solid,
+}
+
+impl BackdropMaterial {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Acrylic => "Acrylic",
+            Self::Mica => "Mica",
+            Self::MicaAlt => "Mica Alt",
+            Self::Solid => "Sólido",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BarMode {
+    Floating,
+    Edge,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModulesConfig {
+    pub start: bool,
+    pub apps: bool,
+    pub system_tray: bool,
+    pub volume: bool,
+    pub network: bool,
+    pub battery: bool,
+    pub clock: bool,
+}
+
+impl Default for ModulesConfig {
+    fn default() -> Self {
+        Self {
+            start: true,
+            apps: true,
+            system_tray: true,
+            volume: true,
+            network: true,
+            battery: true,
+            clock: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PinnedApp {
+    pub name: String,
+    pub exe_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub material: BackdropMaterial,
+    pub mode: BarMode,
+    /// Height in logical pixels (compact by default: 36px)
+    pub height: i32,
+    /// Bottom margin in logical pixels when in Floating mode
+    pub floating_margin: i32,
+    /// Corner radius in logical pixels (rounded corners)
+    pub corner_radius: f32,
+    /// Keep bar short (auto-fit width to content) in Floating or Edge mode
+    pub compact_width: bool,
+    /// Auto-hide bar so windows can use 100% full screen height behind it
+    pub auto_hide: bool,
+    /// Hide native Windows taskbar while TinyBar is running
+    pub replace_native_taskbar: bool,
+    /// Show 24h clock format
+    pub clock_24h: bool,
+    pub modules: ModulesConfig,
+    pub pinned: Vec<PinnedApp>,
+}
+
+impl Default for PinnedApp {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            exe_path: String::new(),
+        }
+    }
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            material: BackdropMaterial::Acrylic,
+            mode: BarMode::Floating,
+            height: 42,
+            floating_margin: 10,
+            corner_radius: 12.0,
+            compact_width: true,
+            auto_hide: false,
+            replace_native_taskbar: true,
+            clock_24h: true,
+            modules: ModulesConfig::default(),
+            pinned: Vec::new(),
+        }
+    }
+}
+
+impl Config {
+    pub fn config_path() -> PathBuf {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            let dir = PathBuf::from(appdata).join("tinybar");
+            let _ = fs::create_dir_all(&dir);
+            return dir.join("config.toml");
+        }
+        PathBuf::from("tinybar.toml")
+    }
+
+    pub fn load() -> Self {
+        let path = Self::config_path();
+        if let Ok(content) = fs::read_to_string(&path) {
+            if let Ok(cfg) = toml::from_str::<Config>(&content) {
+                return cfg;
+            }
+        }
+        let cfg = Self::default();
+        let _ = cfg.save();
+        cfg
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        let path = Self::config_path();
+        let text = toml::to_string_pretty(self).map_err(|e| e.to_string())?;
+        fs::write(&path, text).map_err(|e| e.to_string())
+    }
+}
+
+/// Checks if TinyBar is registered to start with Windows (`HKCU\...\Run\TinyBar`).
+pub fn is_startup_enabled() -> bool {
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run"),
+            0,
+            KEY_READ,
+            &mut hkey,
+        )
+        .is_ok()
+        {
+            let mut size = 0u32;
+            let exists = RegQueryValueExW(hkey, w!("TinyBar"), None, None, None, Some(&mut size))
+                .is_ok();
+            let _ = RegCloseKey(hkey);
+            return exists;
+        }
+    }
+    false
+}
+
+/// Enables or disables starting TinyBar automatically when signing in to Windows.
+pub fn set_startup_enabled(enable: bool) {
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run"),
+            0,
+            KEY_SET_VALUE,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return;
+        }
+        if enable {
+            if let Ok(exe) = std::env::current_exe() {
+                let quoted = format!("\"{}\"", exe.to_string_lossy());
+                let wide: Vec<u16> = std::ffi::OsStr::new(&quoted)
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let bytes = std::slice::from_raw_parts(
+                    wide.as_ptr() as *const u8,
+                    wide.len() * std::mem::size_of::<u16>(),
+                );
+                let _ = RegSetValueExW(hkey, w!("TinyBar"), 0, REG_SZ, Some(bytes));
+            }
+        } else {
+            let _ = RegDeleteValueW(hkey, w!("TinyBar"));
+        }
+        let _ = RegCloseKey(hkey);
+    }
+}

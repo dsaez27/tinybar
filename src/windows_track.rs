@@ -1,0 +1,352 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::mem::size_of;
+use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
+
+use windows::core::{PCWSTR, PWSTR};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, WPARAM};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetAncestor, GetClassNameW, GetForegroundWindow, GetLastActivePopup, GetWindow,
+    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+    IsWindow, IsWindowVisible, PostMessageW, SetForegroundWindow, ShowWindow, GA_ROOTOWNER,
+    GWL_EXSTYLE, GW_OWNER, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WM_CLOSE, WS_EX_APPWINDOW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+};
+
+use crate::config::PinnedApp;
+use crate::icons::{extract_icon_for_window, IconRgba};
+
+#[derive(Debug, Clone)]
+pub struct AppItem {
+    pub hwnd: Option<HWND>,
+    pub all_hwnds: Vec<HWND>,
+    pub title: String,
+    pub exe_path: String,
+    pub is_active: bool,
+    pub is_pinned: bool,
+    pub icon_key: String,
+}
+
+fn is_taskbar_window(hwnd: HWND, own_hwnd: HWND) -> bool {
+    unsafe {
+        if hwnd == own_hwnd || !IsWindowVisible(hwnd).as_bool() {
+            return false;
+        }
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
+            return false;
+        }
+        if (ex_style & WS_EX_NOACTIVATE.0) != 0 && (ex_style & WS_EX_APPWINDOW.0) == 0 {
+            return false;
+        }
+
+        // Skip owned windows unless explicitly marked as WS_EX_APPWINDOW
+        if (ex_style & WS_EX_APPWINDOW.0) == 0 {
+            if let Ok(owner) = GetWindow(hwnd, GW_OWNER) {
+                if !owner.is_invalid() {
+                    return false;
+                }
+            }
+            let root = GetAncestor(hwnd, GA_ROOTOWNER);
+            if root != hwnd {
+                let last_popup = GetLastActivePopup(root);
+                if last_popup != hwnd {
+                    return false;
+                }
+            }
+        }
+
+        // Skip UWP / Windows 11 cloaked (suspended or other-desktop) windows
+        let mut cloaked: u32 = 0;
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut c_void,
+            size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && cloaked != 0
+        {
+            return false;
+        }
+
+        // Skip windows with empty title
+        if GetWindowTextLengthW(hwnd) == 0 {
+            return false;
+        }
+
+        // Skip Program Manager / Shell windows
+        let mut class_buf = [0u16; 64];
+        let len = GetClassNameW(hwnd, &mut class_buf);
+        if len > 0 {
+            let class_name = String::from_utf16_lossy(&class_buf[..len as usize]);
+            if matches!(
+                class_name.as_str(),
+                "Progman"
+                    | "WorkerW"
+                    | "Shell_TrayWnd"
+                    | "Shell_SecondaryTrayWnd"
+                    | "Windows.UI.Core.CoreWindow"
+            ) {
+                return false;
+            }
+        }
+
+        true
+    }
+}
+
+pub fn get_window_title(hwnd: HWND) -> String {
+    unsafe {
+        let len = GetWindowTextLengthW(hwnd);
+        if len <= 0 {
+            return String::new();
+        }
+        let mut buf = vec![0u16; (len + 1) as usize];
+        let copied = GetWindowTextW(hwnd, &mut buf);
+        String::from_utf16_lossy(&buf[..copied as usize])
+    }
+}
+
+pub fn get_window_exe_path(hwnd: HWND) -> String {
+    unsafe {
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return String::new();
+        }
+        let Ok(proc_handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return String::new();
+        };
+        let mut buf = [0u16; 1024];
+        let mut size = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            proc_handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut size,
+        )
+        .is_ok();
+        let _ = windows::Win32::Foundation::CloseHandle(proc_handle);
+        if ok && size > 0 {
+            String::from_utf16_lossy(&buf[..size as usize])
+        } else {
+            String::new()
+        }
+    }
+}
+
+struct EnumCtx {
+    own_hwnd: HWND,
+    foreground: HWND,
+    windows: Vec<(HWND, String, String, bool)>,
+}
+
+unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let ctx = &mut *(lparam.0 as *mut EnumCtx);
+    if is_taskbar_window(hwnd, ctx.own_hwnd) {
+        let title = get_window_title(hwnd);
+        let exe = get_window_exe_path(hwnd);
+        let active = hwnd == ctx.foreground;
+        ctx.windows.push((hwnd, title, exe, active));
+    }
+    BOOL(1)
+}
+
+thread_local! {
+    /// Preserves stable icon ordering across Z-order changes when switching windows.
+    static STABLE_ORDER: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Collects pinned apps + open top-level windows, grouping multiple windows of the same app
+/// into a single clean icon (macOS / GNOME style) with stable icon ordering.
+pub fn collect_app_items(own_hwnd: HWND, pinned: &[PinnedApp]) -> Vec<AppItem> {
+    let foreground = unsafe { GetForegroundWindow() };
+    let mut ctx = EnumCtx {
+        own_hwnd,
+        foreground,
+        windows: Vec::new(),
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut EnumCtx as isize));
+    }
+
+    // Group open windows by lowercase exe_path (or HWND if exe_path is empty)
+    let mut groups: Vec<(String, Vec<(HWND, String, String, bool)>)> = Vec::new();
+    for win in ctx.windows {
+        let key = if !win.2.is_empty() {
+            win.2.to_lowercase()
+        } else {
+            format!("hwnd:{}", win.0 .0 as isize)
+        };
+        if let Some((_, list)) = groups.iter_mut().find(|(k, _)| k == &key) {
+            list.push(win);
+        } else {
+            groups.push((key, vec![win]));
+        }
+    }
+
+    let mut items = Vec::new();
+    let mut consumed_keys: Vec<String> = Vec::new();
+
+    // 1. Pinned apps first (always in pinned config order)
+    for pin in pinned {
+        let pin_lower = pin.exe_path.to_lowercase();
+        if let Some((_, list)) = groups.iter().find(|(k, _)| k == &pin_lower) {
+            consumed_keys.push(pin_lower.clone());
+            let active_win = list.iter().find(|w| w.3).unwrap_or(&list[0]);
+            let all_hwnds: Vec<HWND> = list.iter().map(|w| w.0).collect();
+            items.push(AppItem {
+                hwnd: Some(active_win.0),
+                all_hwnds,
+                title: active_win.1.clone(),
+                exe_path: active_win.2.clone(),
+                is_active: list.iter().any(|w| w.3),
+                is_pinned: true,
+                icon_key: format!("path:{}", pin_lower),
+            });
+        } else {
+            items.push(AppItem {
+                hwnd: None,
+                all_hwnds: Vec::new(),
+                title: pin.name.clone(),
+                exe_path: pin.exe_path.clone(),
+                is_active: false,
+                is_pinned: true,
+                icon_key: format!("path:{}", pin_lower),
+            });
+        }
+    }
+
+    // 2. Remaining open unpinned app groups in STABLE first-seen order (never jumps on focus!)
+    let mut unpinned_map: HashMap<String, Vec<(HWND, String, String, bool)>> = HashMap::new();
+    for (key, list) in groups {
+        if !consumed_keys.contains(&key) {
+            unpinned_map.insert(key, list);
+        }
+    }
+
+    let ordered_keys: Vec<String> = STABLE_ORDER.with(|cell| {
+        let mut order = cell.borrow_mut();
+        // Remove closed apps
+        order.retain(|k| unpinned_map.contains_key(k));
+        // Append newly opened apps at the end in deterministic order
+        let mut new_keys: Vec<String> = unpinned_map
+            .keys()
+            .filter(|k| !order.contains(k))
+            .cloned()
+            .collect();
+        new_keys.sort();
+        order.extend(new_keys);
+        order.clone()
+    });
+
+    for key in ordered_keys {
+        if let Some(list) = unpinned_map.remove(&key) {
+            let active_win = list.iter().find(|w| w.3).unwrap_or(&list[0]);
+            let all_hwnds: Vec<HWND> = list.iter().map(|w| w.0).collect();
+            let icon_key = if !active_win.2.is_empty() {
+                format!("path:{}", active_win.2.to_lowercase())
+            } else {
+                format!("hwnd:{}", active_win.0 .0 as isize)
+            };
+            items.push(AppItem {
+                hwnd: Some(active_win.0),
+                all_hwnds,
+                title: active_win.1.clone(),
+                exe_path: active_win.2.clone(),
+                is_active: list.iter().any(|w| w.3),
+                is_pinned: false,
+                icon_key,
+            });
+        }
+    }
+
+    items
+}
+
+/// Focuses an open window, cycles through grouped windows if multiple are open,
+/// minimizes if single & already active, or launches a pinned app.
+pub fn activate_app_item(item: &AppItem) {
+    if item.all_hwnds.len() > 1 {
+        unsafe {
+            let fg = GetForegroundWindow();
+            let next_hwnd = if let Some(pos) = item.all_hwnds.iter().position(|&h| h == fg) {
+                item.all_hwnds[(pos + 1) % item.all_hwnds.len()]
+            } else {
+                item.all_hwnds[0]
+            };
+            if IsWindow(next_hwnd).as_bool() {
+                if IsIconic(next_hwnd).as_bool() {
+                    let _ = ShowWindow(next_hwnd, SW_RESTORE);
+                } else {
+                    let _ = ShowWindow(next_hwnd, SW_SHOW);
+                }
+                let _ = SetForegroundWindow(next_hwnd);
+            }
+        }
+        return;
+    }
+
+    if let Some(hwnd) = item.hwnd {
+        unsafe {
+            if !IsWindow(hwnd).as_bool() {
+                return;
+            }
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = SetForegroundWindow(hwnd);
+            } else if GetForegroundWindow() == hwnd {
+                let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            } else {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+                let _ = SetForegroundWindow(hwnd);
+            }
+        }
+    } else if !item.exe_path.is_empty() {
+        launch_exe(&item.exe_path);
+    }
+}
+
+pub fn close_window(hwnd: HWND) {
+    unsafe {
+        let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+    }
+}
+
+pub fn launch_exe(path: &str) {
+    let wide_path: Vec<u16> = Path::new(path)
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        ShellExecuteW(
+            HWND::default(),
+            PCWSTR::null(),
+            PCWSTR(wide_path.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOW,
+        );
+    }
+}
+
+/// Extracts high-res premultiplied BGRA pixels from an HWND or exe path and caches them.
+pub fn get_or_extract_icon<'a>(
+    cache: &'a mut HashMap<String, Option<IconRgba>>,
+    item: &AppItem,
+) -> Option<&'a IconRgba> {
+    if !cache.contains_key(&item.icon_key) {
+        let extracted = extract_icon_for_window(item.hwnd, &item.exe_path);
+        cache.insert(item.icon_key.clone(), extracted);
+    }
+    cache.get(&item.icon_key).and_then(|v| v.as_ref())
+}
