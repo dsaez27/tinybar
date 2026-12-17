@@ -6,7 +6,7 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget,
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
     D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
     D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES,
@@ -138,6 +138,17 @@ impl BarAnimState {
     }
 }
 
+struct BarBrushes {
+    fg: ID2D1SolidColorBrush,
+    muted: ID2D1SolidColorBrush,
+    hover: ID2D1SolidColorBrush,
+    active: ID2D1SolidColorBrush,
+    accent: ID2D1SolidColorBrush,
+    sep: ID2D1SolidColorBrush,
+    border: ID2D1SolidColorBrush,
+    top_hl: ID2D1SolidColorBrush,
+}
+
 pub struct Renderer {
     _d2d_factory: ID2D1Factory,
     _dwrite_factory: IDWriteFactory,
@@ -145,6 +156,7 @@ pub struct Renderer {
     text_fmt: IDWriteTextFormat,
     icon_fmt: IDWriteTextFormat,
     small_fmt: IDWriteTextFormat,
+    brushes: BarBrushes,
     icon_pixels: HashMap<String, Option<IconRgba>>,
     bitmap_cache: HashMap<String, ID2D1Bitmap>,
 }
@@ -218,6 +230,18 @@ impl Renderer {
             let _ = small_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
             let _ = small_fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
+            let zero = rgba(0.0, 0.0, 0.0, 0.0);
+            let brushes = BarBrushes {
+                fg: rt.CreateSolidColorBrush(&zero, None)?,
+                muted: rt.CreateSolidColorBrush(&zero, None)?,
+                hover: rt.CreateSolidColorBrush(&zero, None)?,
+                active: rt.CreateSolidColorBrush(&zero, None)?,
+                accent: rt.CreateSolidColorBrush(&zero, None)?,
+                sep: rt.CreateSolidColorBrush(&zero, None)?,
+                border: rt.CreateSolidColorBrush(&zero, None)?,
+                top_hl: rt.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 0.14), None)?,
+            };
+
             Ok(Self {
                 _d2d_factory: d2d_factory,
                 _dwrite_factory: dwrite_factory,
@@ -225,6 +249,7 @@ impl Renderer {
                 text_fmt,
                 icon_fmt,
                 small_fmt,
+                brushes,
                 icon_pixels: HashMap::new(),
                 bitmap_cache: HashMap::new(),
             })
@@ -277,50 +302,36 @@ impl Renderer {
                 }
             }
 
-            let fg = pal.fg;
-            let muted_fg = pal.muted;
             let hover_bg = rgba(
                 pal.hover_bg.r,
                 pal.hover_bg.g,
                 pal.hover_bg.b,
                 pal.hover_bg.a * anim.hover_alpha,
             );
-            let active_bg = pal.active_bg;
-            let accent = pal.accent;
-            let sep_color = pal.border;
-
-            let Ok(fg_brush) = self.rt.CreateSolidColorBrush(&fg, None) else {
-                let _ = self.rt.EndDraw(None, None);
-                return;
-            };
-            let Ok(muted_brush) = self.rt.CreateSolidColorBrush(&muted_fg, None) else {
-                let _ = self.rt.EndDraw(None, None);
-                return;
-            };
-            let Ok(hover_brush) = self.rt.CreateSolidColorBrush(&hover_bg, None) else {
-                let _ = self.rt.EndDraw(None, None);
-                return;
-            };
-            let Ok(active_brush) = self.rt.CreateSolidColorBrush(&active_bg, None) else {
-                let _ = self.rt.EndDraw(None, None);
-                return;
-            };
-            let Ok(accent_brush) = self.rt.CreateSolidColorBrush(&accent, None) else {
-                let _ = self.rt.EndDraw(None, None);
-                return;
-            };
-            let Ok(sep_brush) = self.rt.CreateSolidColorBrush(&sep_color, None) else {
-                let _ = self.rt.EndDraw(None, None);
-                return;
-            };
-
-            // Fluent 2 / Liquid Glass 1px specular glass rim (replaces heavy DWM border/shadow)
             let border_col = if dark {
                 rgba(1.0, 1.0, 1.0, 0.12)
             } else {
                 rgba(0.0, 0.0, 0.0, 0.09)
             };
-            if let Ok(border_brush) = self.rt.CreateSolidColorBrush(&border_col, None) {
+
+            // Update cached Direct2D brushes in-place (zero COM allocations per frame)
+            self.brushes.fg.SetColor(&pal.fg);
+            self.brushes.muted.SetColor(&pal.muted);
+            self.brushes.hover.SetColor(&hover_bg);
+            self.brushes.active.SetColor(&pal.active_bg);
+            self.brushes.accent.SetColor(&pal.accent);
+            self.brushes.sep.SetColor(&pal.border);
+            self.brushes.border.SetColor(&border_col);
+
+            let fg_brush = self.brushes.fg.clone();
+            let muted_brush = self.brushes.muted.clone();
+            let hover_brush = self.brushes.hover.clone();
+            let active_brush = self.brushes.active.clone();
+            let accent_brush = self.brushes.accent.clone();
+            let sep_brush = self.brushes.sep.clone();
+
+            // Fluent 2 / Liquid Glass 1px specular glass rim (replaces heavy DWM border/shadow)
+            {
                 let r = match cfg.mode {
                     BarMode::Floating => 8.0_f32,
                     BarMode::Edge => 4.0_f32,
@@ -335,25 +346,21 @@ impl Renderer {
                     radiusX: r,
                     radiusY: r,
                 };
-                self.rt.DrawRoundedRectangle(&rr, &border_brush, 1.0, None);
+                self.rt
+                    .DrawRoundedRectangle(&rr, &self.brushes.border, 1.0, None);
             }
             // Subtle top specular highlight in dark mode
             if dark {
-                if let Ok(top_hl) = self
-                    .rt
-                    .CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 0.14), None)
-                {
-                    self.rt.DrawLine(
-                        D2D_POINT_2F { x: 10.0, y: 0.5 },
-                        D2D_POINT_2F {
-                            x: width - 10.0,
-                            y: 0.5,
-                        },
-                        &top_hl,
-                        1.0,
-                        None,
-                    );
-                }
+                self.rt.DrawLine(
+                    D2D_POINT_2F { x: 10.0, y: 0.5 },
+                    D2D_POINT_2F {
+                        x: width - 10.0,
+                        y: 0.5,
+                    },
+                    &self.brushes.top_hl,
+                    1.0,
+                    None,
+                );
             }
 
             // Smooth gliding hover pill background (macOS / Fluent feel)

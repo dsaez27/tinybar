@@ -280,3 +280,41 @@ pub fn set_startup_enabled(enable: bool) {
         let _ = RegCloseKey(hkey);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_config_toml_roundtrip() {
+        let mut cfg = Config::default();
+        cfg.material = BackdropMaterial::MicaAlt;
+        cfg.accent = AccentPreset::Emerald;
+        cfg.glass_opacity = 40;
+        cfg.palette_position = PalettePosition::TopCenter;
+        cfg.height = 36;
+        cfg.compact_width = true;
+        cfg.auto_hide = true;
+
+        let serialized = toml::to_string_pretty(&cfg).expect("serialize");
+        let parsed: Config = toml::from_str(&serialized).expect("deserialize");
+
+        assert_eq!(parsed.material, BackdropMaterial::MicaAlt);
+        assert_eq!(parsed.accent, AccentPreset::Emerald);
+        assert_eq!(parsed.glass_opacity, 40);
+        assert_eq!(parsed.palette_position, PalettePosition::TopCenter);
+        assert_eq!(parsed.height, 36);
+        assert!(parsed.compact_width);
+        assert!(parsed.auto_hide);
+    }
+
+    #[test]
+    fn test_partial_toml_uses_defaults() {
+        let parsed: Config = toml::from_str("glass_opacity = 10\n").expect("partial toml");
+        assert_eq!(parsed.glass_opacity, 10);
+        assert_eq!(parsed.material, BackdropMaterial::Acrylic);
+        assert_eq!(parsed.accent, AccentPreset::Windows);
+        assert_eq!(parsed.palette_position, PalettePosition::Centered);
+        assert!(parsed.modules.show_desktop);
+    }
+}

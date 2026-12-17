@@ -92,6 +92,7 @@ const ACTION_ROW_H: f32 = 40.0;
 const ACTION_STEP: f32 = 44.0;
 const MAX_SCAN_DEPTH: usize = 5;
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_DPICHANGED: u32 = 0x02E0;
 const TIMER_START_ANIM: usize = 10;
 
 #[derive(Clone)]
@@ -124,7 +125,7 @@ impl FooterBtn {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Settings => "Configuración",
+            Self::Settings => "Configuración de TinyBar",
             Self::Lock => "Bloquear",
             Self::Sleep => "Suspender",
             Self::Restart => "Reiniciar",
@@ -134,7 +135,7 @@ impl FooterBtn {
 
     fn subtitle(self) -> &'static str {
         match self {
-            Self::Settings => "Abrir Configuración de Windows",
+            Self::Settings => "Apariencia, transparencia, acento y paleta",
             Self::Lock => "Bloquear la sesión (Win+L)",
             Self::Sleep => "Suspender el equipo",
             Self::Restart => "Reiniciar el equipo",
@@ -604,7 +605,8 @@ fn match_quick_command(q: &str) -> Option<FooterBtn> {
         "reiniciar" | "restart" | "reboot" => Some(FooterBtn::Restart),
         "suspender" | "sleep" => Some(FooterBtn::Sleep),
         "bloquear" | "lock" => Some(FooterBtn::Lock),
-        "config" | "configuracion" | "configuración" | "settings" => Some(FooterBtn::Settings),
+        "config" | "configuracion" | "configuración" | "settings" | "tema" | "apariencia"
+        | "tinybar" | "paleta" => Some(FooterBtn::Settings),
         _ => None,
     }
 }
@@ -791,7 +793,7 @@ fn open_containing_folder(entry: &StartEntry) {
 
 fn run_power_action(btn: FooterBtn) {
     match btn {
-        FooterBtn::Settings => open_uri("ms-settings:"),
+        FooterBtn::Settings => crate::request_open_settings(),
         FooterBtn::Lock => {
             let _ = std::process::Command::new("rundll32.exe")
                 .args(["user32.dll,LockWorkStation"])
@@ -2034,6 +2036,33 @@ unsafe extern "system" fn start_wndproc(
             }
             return LRESULT(0);
         }
+        WM_DPICHANGED => {
+            let new_dpi = (wparam.0 & 0xFFFF) as u32;
+            let mut resize_dims: Option<(i32, i32, i32, i32)> = None;
+            START_STATE.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(st) = b.as_mut() {
+                        if new_dpi >= 96 {
+                            st.dpi = new_dpi as f32;
+                            let sc = st.scale();
+                            let px_w = (MENU_W * sc).round() as u32;
+                            let px_h = (MENU_H * sc).round() as u32;
+                            st.rt.SetDpi(new_dpi as f32, new_dpi as f32);
+                            let _ = st.rt.Resize(&D2D_SIZE_U {
+                                width: px_w,
+                                height: px_h,
+                            });
+                            resize_dims = Some((st.target_x, st.target_y, px_w as i32, px_h as i32));
+                        }
+                    }
+                }
+            });
+            if let Some((tx, ty, pw, ph)) = resize_dims {
+                let _ = SetWindowPos(hwnd, HWND_TOPMOST, tx, ty, pw, ph, SWP_NOACTIVATE);
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            return LRESULT(0);
+        }
         WM_MOUSEMOVE => {
             let px = loword(lparam.0 as usize) as f32;
             let py = hiword(lparam.0 as usize) as f32;
@@ -2886,5 +2915,31 @@ pub fn toggle(
             SetTimer(hwnd, TIMER_START_ANIM, 8, None);
             let _ = InvalidateRect(hwnd, None, false);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_eval_math_expr() {
+        assert_eq!(eval_math_expr("2 + 3 * 4").as_deref(), Some("14"));
+        assert_eq!(eval_math_expr("(2 + 3) * 4").as_deref(), Some("20"));
+        assert_eq!(eval_math_expr("250 * 1.19").as_deref(), Some("297.5"));
+        assert_eq!(eval_math_expr("-10 + 25").as_deref(), Some("15"));
+        assert_eq!(eval_math_expr("10 / 0"), None);
+        assert_eq!(eval_math_expr("notepad"), None);
+        assert_eq!(eval_math_expr("42"), None);
+    }
+
+    #[test]
+    fn test_match_quick_command() {
+        assert!(match_quick_command("config") == Some(FooterBtn::Settings));
+        assert!(match_quick_command("TinyBar") == Some(FooterBtn::Settings));
+        assert!(match_quick_command("apariencia") == Some(FooterBtn::Settings));
+        assert!(match_quick_command("reiniciar") == Some(FooterBtn::Restart));
+        assert!(match_quick_command("apagar") == Some(FooterBtn::Shutdown));
+        assert!(match_quick_command("chrome").is_none());
     }
 }

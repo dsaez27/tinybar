@@ -37,8 +37,9 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, TrackMouseEvent, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
-    TME_LEAVE, TRACKMOUSEEVENT, VIRTUAL_KEY, VK_LWIN, VK_RWIN,
+    GetAsyncKeyState, SendInput, TrackMouseEvent, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
+    KEYEVENTF_KEYUP, TME_LEAVE, TRACKMOUSEEVENT, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_RWIN,
+    VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
@@ -89,10 +90,13 @@ type CalToggleInfo = (
 );
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_DWMCOLORIZATIONCOLORCHANGED: u32 = 0x0320;
 const WM_APPBAR_CALLBACK: u32 = WM_APP + 1;
 const WM_REFRESH_WINDOWS: u32 = WM_APP + 2;
 const WM_TOGGLE_START: u32 = WM_APP + 3;
 const WM_CONFIG_UPDATED: u32 = WM_APP + 4;
+const WM_OPEN_SETTINGS: u32 = WM_APP + 5;
+const LLKHF_ALTDOWN_BIT: u32 = 0x20;
 const TIMER_STATUS_ID: usize = 1;
 const TIMER_ANIM_ID: usize = 2;
 const TIMER_AUTOHIDE_ID: usize = 3;
@@ -626,6 +630,16 @@ unsafe extern "system" fn win_event_proc(
     }
 }
 
+pub fn request_open_settings() {
+    let main_raw = MAIN_HWND.load(Ordering::Relaxed);
+    if main_raw != 0 {
+        let main_hwnd = HWND(main_raw as *mut std::ffi::c_void);
+        unsafe {
+            let _ = PostMessageW(main_hwnd, WM_OPEN_SETTINGS, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
 unsafe extern "system" fn keyboard_hook_proc(
     code: i32,
     wparam: WPARAM,
@@ -640,6 +654,20 @@ unsafe extern "system" fn keyboard_hook_proc(
             let msg = wparam.0 as u32;
 
             if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
+                // Alt+Space toggles the Command Palette (TinyStart) like Raycast/Spotlight
+                let alt_down = (kb.flags.0 & LLKHF_ALTDOWN_BIT) != 0;
+                if vk == VK_SPACE.0
+                    && alt_down
+                    && !WIN_DOWN.load(Ordering::SeqCst)
+                    && GetAsyncKeyState(VK_CONTROL.0 as i32) >= 0
+                {
+                    let main_raw = MAIN_HWND.load(Ordering::Relaxed);
+                    if main_raw != 0 {
+                        let main_hwnd = HWND(main_raw as *mut std::ffi::c_void);
+                        let _ = PostMessageW(main_hwnd, WM_TOGGLE_START, WPARAM(0), LPARAM(0));
+                        return LRESULT(1);
+                    }
+                }
                 if is_win {
                     if !WIN_DOWN.swap(true, Ordering::SeqCst) {
                         WIN_COMBO_USED.store(false, Ordering::SeqCst);
@@ -819,6 +847,20 @@ unsafe extern "system" fn wndproc(
             });
             if let Some((ax, bar_y, bar_h, mat, acc, op, dark, pinned, pos)) = start_info {
                 start_menu::toggle(ax, bar_y, bar_h, mat, acc, op, dark, &pinned, pos);
+            }
+            return LRESULT(0);
+        }
+        WM_OPEN_SETTINGS => {
+            let mut open_info: Option<(Config, bool)> = None;
+            STATE.with(|cell| {
+                if let Ok(b) = cell.try_borrow() {
+                    if let Some(st) = b.as_ref() {
+                        open_info = Some((st.cfg.clone(), st.dark));
+                    }
+                }
+            });
+            if let Some((cfg, dark)) = open_info {
+                settings_ui::open(hwnd, WM_CONFIG_UPDATED, &cfg, dark);
             }
             return LRESULT(0);
         }
@@ -1084,7 +1126,10 @@ unsafe extern "system" fn wndproc(
             }
             return LRESULT(0);
         }
-        WM_SETTINGCHANGE | WM_DISPLAYCHANGE | WM_APPBAR_CALLBACK => {
+        WM_SETTINGCHANGE
+        | WM_DWMCOLORIZATIONCOLORCHANGED
+        | WM_DISPLAYCHANGE
+        | WM_APPBAR_CALLBACK => {
             STATE.with(|cell| {
                 if let Ok(mut b) = cell.try_borrow_mut() {
                     if let Some(st) = b.as_mut() {

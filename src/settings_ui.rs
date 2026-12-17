@@ -32,8 +32,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostMessageW, RegisterClassExW, SetForegroundWindow, SetWindowPos, ShowWindow, CS_HREDRAW,
     CS_VREDRAW, HTCAPTION, HTCLIENT, HWND_TOP, IDC_ARROW, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE,
     SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND,
-    WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WNDCLASSEXW, WS_EX_APPWINDOW,
-    WS_POPUP,
+    WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WNDCLASSEXW,
+    WS_EX_APPWINDOW, WS_POPUP,
 };
 
 use crate::backdrop;
@@ -114,6 +114,8 @@ struct SettingsState {
     dark: bool,
     startup: bool,
     tab: Tab,
+    scroll_y: f32,
+    max_scroll: f32,
     hovered: Option<Action>,
     tracking_mouse: bool,
     zones: Vec<HitZone>,
@@ -160,6 +162,7 @@ impl SettingsState {
             },
             Action::SelectTab(t) => {
                 self.tab = t;
+                self.scroll_y = 0.0;
                 self.request_paint();
                 return;
             }
@@ -242,7 +245,11 @@ impl SettingsState {
     }
 
     fn hit_test(&self, dip_x: f32, dip_y: f32) -> Option<Action> {
+        let in_content_header = dip_x > SIDEBAR_W && dip_y > TITLE_H && dip_y < TITLE_H + 46.0;
         for z in self.zones.iter().rev() {
+            if in_content_header && z.rect.left >= SIDEBAR_W && z.action != Action::CloseWin {
+                continue;
+            }
             if dip_x >= z.rect.left
                 && dip_x <= z.rect.right
                 && dip_y >= z.rect.top
@@ -476,7 +483,19 @@ impl SettingsState {
                 &fg_b,
             );
 
-            let mut y = TITLE_H + 54.0;
+            let content_top = TITLE_H + 54.0;
+            let clip_top = TITLE_H + 46.0;
+            let clip_bottom = h - 10.0;
+            self.rt.PushAxisAlignedClip(
+                &D2D_RECT_F {
+                    left: SIDEBAR_W + 1.0,
+                    top: clip_top,
+                    right: w - 4.0,
+                    bottom: clip_bottom,
+                },
+                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            );
+            let mut y = content_top - self.scroll_y;
 
             match self.tab {
                 Tab::General => {
@@ -782,6 +801,7 @@ impl SettingsState {
                         },
                         &muted_b,
                     );
+                    y += 90.0;
                 }
                 Tab::Appearance => {
                     // Material selector card
@@ -910,10 +930,14 @@ impl SettingsState {
                     y += 64.0;
 
                     // Accent color selector (Arke-style: compact row of pure color circles, ring on selected)
+                    let preview_accent = match self.hovered {
+                        Some(Action::SetAccent(p)) => p,
+                        _ => self.cfg.accent,
+                    };
                     draw_text(
                         &self.rt,
                         &self.section_fmt,
-                        &format!("Color de acento · {}", self.cfg.accent.label()),
+                        &format!("Color de acento · {}", preview_accent.label()),
                         D2D_RECT_F {
                             left: cx + 2.0,
                             top: y,
@@ -1208,6 +1232,7 @@ impl SettingsState {
                         );
                         draw_text(&self.rt, &self.pill_fmt, label, pr, &fg_b);
                     }
+                    y += 66.0;
                 }
                 Tab::Modules => {
                     let mods = [
@@ -1357,7 +1382,33 @@ impl SettingsState {
                         },
                         &muted_b,
                     );
+                    y += 164.0;
                 }
+            }
+            self.rt.PopAxisAlignedClip();
+
+            let content_h = (y + self.scroll_y) - content_top + 12.0;
+            let view_h = clip_bottom - content_top;
+            self.max_scroll = (content_h - view_h).max(0.0);
+            if self.scroll_y > self.max_scroll {
+                self.scroll_y = self.max_scroll;
+            }
+            if self.max_scroll > 1.0 {
+                let track_h = clip_bottom - clip_top - 8.0;
+                let thumb_h = (track_h * (view_h / content_h)).clamp(28.0, track_h);
+                let ratio = self.scroll_y / self.max_scroll;
+                let ty = clip_top + 4.0 + ratio * (track_h - thumb_h);
+                let sb_rr = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: w - 9.0,
+                        top: ty,
+                        right: w - 5.0,
+                        bottom: ty + thumb_h,
+                    },
+                    radiusX: 2.0,
+                    radiusY: 2.0,
+                };
+                self.rt.FillRoundedRectangle(&sb_rr, &border_b);
             }
 
             let _ = self.rt.EndDraw(None, None);
@@ -1522,6 +1573,24 @@ unsafe extern "system" fn settings_wndproc(
                 }
             });
             let _ = ValidateRect(hwnd, None);
+            return LRESULT(0);
+        }
+        WM_MOUSEWHEEL => {
+            let delta = hiword(wparam.0);
+            SETTINGS_STATE.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(st) = b.as_mut() {
+                        if st.max_scroll > 0.0 {
+                            let step = -(delta as f32 / 120.0) * 44.0;
+                            let next = (st.scroll_y + step).clamp(0.0, st.max_scroll);
+                            if (next - st.scroll_y).abs() > 0.5 {
+                                st.scroll_y = next;
+                                st.request_paint();
+                            }
+                        }
+                    }
+                }
+            });
             return LRESULT(0);
         }
         WM_MOUSEMOVE => {
@@ -1773,6 +1842,8 @@ fn ensure_init(owner_hwnd: HWND, notify_msg: u32, cfg: &Config, dark: bool) {
                 dark,
                 startup: is_startup_enabled(),
                 tab: Tab::General,
+                scroll_y: 0.0,
+                max_scroll: 0.0,
                 hovered: None,
                 tracking_mouse: false,
                 zones: Vec::new(),
