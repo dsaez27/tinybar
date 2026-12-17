@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{GlobalFree, HANDLE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
 };
@@ -27,7 +27,10 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::Win32::Graphics::Gdi::{InvalidateRect, ValidateRect};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, InvalidateRect, MonitorFromPoint, ValidateRect, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST,
+};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
@@ -36,7 +39,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_CONTROL, VK_DOWN,
+    GetAsyncKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    VK_BACK, VK_CONTROL, VK_DOWN,
     VK_END, VK_ESCAPE, VK_HOME, VK_NEXT, VK_PRIOR, VK_RETURN, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{
@@ -45,15 +49,17 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetSystemMetrics, IsWindowVisible, KillTimer,
-    LoadCursorW, RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow,
-    CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW,
-    SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, WA_INACTIVE, WM_ACTIVATE, WM_CHAR,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP,
+    GetCursorPos, LoadCursorW, RegisterClassExW, SetCursor,
+    SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST,
+    IDC_ARROW, IDC_SIZEALL, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_SHOW, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW,
+    SW_HIDE, WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP,
     WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::backdrop;
-use crate::config::{AccentPreset, BackdropMaterial, BarMode, PinnedApp};
+use crate::config::{AccentPreset, BackdropMaterial, BarMode, PalettePosition, PinnedApp};
 use crate::icons::extract_icon_from_path;
 use crate::system_info::open_uri;
 use crate::theme::palette;
@@ -276,6 +282,11 @@ struct StartMenuState {
     target_x: i32,
     target_y: i32,
     slide_px: i32,
+    palette_position: PalettePosition,
+    custom_pos: Option<(i32, i32)>,
+    dragging: bool,
+    drag_off_x: i32,
+    drag_off_y: i32,
 }
 
 thread_local! {
@@ -618,6 +629,28 @@ fn load_usage() -> HashMap<String, u32> {
         }
     }
     map
+}
+
+fn palette_pos_path() -> PathBuf {
+    usage_path().with_file_name("palette_pos.txt")
+}
+
+fn load_palette_pos() -> Option<(i32, i32)> {
+    let text = fs::read_to_string(palette_pos_path()).ok()?;
+    let (x, y) = text.trim().split_once(',')?;
+    Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
+}
+
+fn save_palette_pos(pos: (i32, i32)) {
+    let path = palette_pos_path();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(path, format!("{},{}", pos.0, pos.1));
+}
+
+fn clear_palette_pos() {
+    let _ = fs::remove_file(palette_pos_path());
 }
 
 fn save_usage(usage: &HashMap<String, u32>) {
@@ -1867,6 +1900,8 @@ unsafe extern "system" fn start_wndproc(
         }
         WM_TIMER => {
             if wparam.0 == TIMER_START_ANIM {
+                // Invariant 1 (AGENTS.md): extract params, drop borrow, then Win32
+                let mut pending: Option<(i32, i32, bool)> = None;
                 START_STATE.with(|cell| {
                     if let Ok(mut b) = cell.try_borrow_mut() {
                         if let Some(st) = b.as_mut() {
@@ -1875,28 +1910,36 @@ unsafe extern "system" fn start_wndproc(
                             let eased = 1.0 - (1.0 - t).powi(3);
                             let cur_y = st.target_y
                                 + ((1.0 - eased) * st.slide_px as f32).round() as i32;
-                            let _ = SetWindowPos(
-                                hwnd,
-                                HWND_TOPMOST,
-                                st.target_x,
-                                cur_y,
-                                0,
-                                0,
-                                SWP_NOSIZE | SWP_NOACTIVATE,
-                            );
-                            if t >= 1.0 {
+                            let done = t >= 1.0;
+                            if done {
                                 st.anim_running = false;
-                                let _ = KillTimer(hwnd, TIMER_START_ANIM);
                             }
+                            pending = Some((st.target_x, cur_y, done));
                         }
                     }
                 });
+                if let Some((tx, cy, done)) = pending {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        HWND_TOPMOST,
+                        tx,
+                        cy,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                    if done {
+                        let _ = KillTimer(hwnd, TIMER_START_ANIM);
+                    }
+                }
             }
             return LRESULT(0);
         }
         WM_MOUSEMOVE => {
             let px = loword(lparam.0 as usize) as f32;
             let py = hiword(lparam.0 as usize) as f32;
+            // Invariant 1 (AGENTS.md): SetWindowPos only after dropping the borrow
+            let mut pending_move: Option<(i32, i32)> = None;
             START_STATE.with(|cell| {
                 if let Ok(mut b) = cell.try_borrow_mut() {
                     if let Some(st) = b.as_mut() {
@@ -1910,22 +1953,48 @@ unsafe extern "system" fn start_wndproc(
                             let _ = TrackMouseEvent(&mut tme);
                             st.tracking_mouse = true;
                         }
-                        let sc = st.scale();
-                        let next = st.hit_test(px / sc, py / sc);
-                        if next != st.hovered {
-                            st.hovered = next;
-                            st.keyboard_nav = false;
-                            if let Some(HitTarget::PaletteItem(idx)) = next {
-                                st.selected_idx = idx;
-                                if st.actions_open {
-                                    st.refresh_actions();
+                        if st.dragging {
+                            let mut cur = POINT::default();
+                            let _ = GetCursorPos(&mut cur);
+                            let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+                            let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+                            let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+                            let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+                            let nx = (cur.x - st.drag_off_x)
+                                .clamp(vx - (MENU_W as i32 - 160), vx + vw - 160);
+                            let ny = (cur.y - st.drag_off_y).clamp(vy - 20, vy + vh - 60);
+                            st.target_x = nx;
+                            st.target_y = ny;
+                            pending_move = Some((nx, ny));
+                        } else {
+                            let sc = st.scale();
+                            let next = st.hit_test(px / sc, py / sc);
+                            if next != st.hovered {
+                                st.hovered = next;
+                                st.keyboard_nav = false;
+                                if let Some(HitTarget::PaletteItem(idx)) = next {
+                                    st.selected_idx = idx;
+                                    if st.actions_open {
+                                        st.refresh_actions();
+                                    }
                                 }
+                                st.request_paint();
                             }
-                            st.request_paint();
                         }
                     }
                 }
             });
+            if let Some((nx, ny)) = pending_move {
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    nx,
+                    ny,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
             return LRESULT(0);
         }
         WM_MOUSELEAVE => {
@@ -1960,16 +2029,55 @@ unsafe extern "system" fn start_wndproc(
             });
             return LRESULT(0);
         }
+        WM_LBUTTONDOWN => {
+            let px = loword(lparam.0 as usize) as f32;
+            let py = hiword(lparam.0 as usize) as f32;
+            let mut start_drag = false;
+            START_STATE.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(st) = b.as_mut() {
+                        let sc = st.scale();
+                        let dip_x = px / sc;
+                        let dip_y = py / sc;
+                        // Drag the palette by its search bar (header area)
+                        if (14.0..=MENU_W - 14.0).contains(&dip_x)
+                            && (SEARCH_TOP..=SEARCH_TOP + SEARCH_H).contains(&dip_y)
+                        {
+                            let mut cur = POINT::default();
+                            let _ = GetCursorPos(&mut cur);
+                            st.drag_off_x = cur.x - st.target_x;
+                            st.drag_off_y = cur.y - st.target_y;
+                            st.dragging = true;
+                            st.anim_running = false;
+                            start_drag = true;
+                        }
+                    }
+                }
+            });
+            if start_drag {
+                let _ = SetCapture(hwnd);
+                let _ = KillTimer(hwnd, TIMER_START_ANIM);
+                let _ = SetCursor(LoadCursorW(None, IDC_SIZEALL).unwrap_or_default());
+            }
+            return LRESULT(0);
+        }
         WM_LBUTTONUP => {
             let px = loword(lparam.0 as usize) as f32;
             let py = hiword(lparam.0 as usize) as f32;
             let mut footer_act: Option<FooterBtn> = None;
             let mut launch: Option<usize> = None;
             let mut run_action_idx: Option<usize> = None;
+            let mut was_dragging = false;
             START_STATE.with(|cell| {
                 if let Ok(mut b) = cell.try_borrow_mut() {
                     if let Some(st) = b.as_mut() {
                         let sc = st.scale();
+                        if st.dragging {
+                            st.dragging = false;
+                            st.custom_pos = Some((st.target_x, st.target_y));
+                            save_palette_pos((st.target_x, st.target_y));
+                            was_dragging = true;
+                        }
                         match st.hit_test(px / sc, py / sc) {
                             Some(HitTarget::PaletteItem(idx)) => {
                                 st.selected_idx = idx;
@@ -2002,6 +2110,11 @@ unsafe extern "system" fn start_wndproc(
                     }
                 }
             });
+            if was_dragging {
+                let _ = ReleaseCapture();
+                let _ = SetCursor(LoadCursorW(None, IDC_ARROW).unwrap_or_default());
+                return LRESULT(0);
+            }
             if let Some(idx) = launch {
                 let should_close = START_STATE.with(|cell| {
                     if let Ok(mut b) = cell.try_borrow_mut() {
@@ -2474,11 +2587,17 @@ fn ensure_initialized(
                 target_x: 0,
                 target_y: 0,
                 slide_px: 14,
+                palette_position: PalettePosition::Centered,
+                custom_pos: load_palette_pos(),
+                dragging: false,
+                drag_off_x: 0,
+                drag_off_y: 0,
             });
         });
     }
 }
 
+#[allow(dead_code)]
 pub fn is_open() -> bool {
     START_STATE.with(|cell| {
         if let Ok(b) = cell.try_borrow() {
@@ -2514,12 +2633,13 @@ pub fn sync_theme(
 pub fn toggle(
     anchor_center_x: i32,
     bar_top_y: i32,
-    bar_height_dip: i32,
+    _bar_height_dip: i32,
     material: BackdropMaterial,
     accent: AccentPreset,
     glass_opacity: u8,
     dark: bool,
     pinned: &[PinnedApp],
+    palette_position: PalettePosition,
 ) {
     ensure_initialized(material, accent, glass_opacity, dark, pinned);
 
@@ -2535,7 +2655,8 @@ pub fn toggle(
             }
 
             let dpi = (GetDpiForWindow(st.hwnd) as f32).max(96.0);
-            let ui_scale = (bar_height_dip as f32 / 40.0).clamp(0.80, 1.12);
+            // Independent overlay: scale comes from DPI only, never from bar height
+            let ui_scale = 1.0_f32;
             let scale = (dpi / 96.0) * ui_scale;
             let px_w = (MENU_W * scale).round() as i32;
             let px_h = (MENU_H * scale).round() as i32;
@@ -2561,12 +2682,73 @@ pub fn toggle(
             st.actions_open = false;
             st.rebuild_items();
 
-            let screen_w = GetSystemMetrics(SM_CXSCREEN);
-            let screen_h = GetSystemMetrics(SM_CYSCREEN);
-            let gap = (10.0 * scale).round() as i32;
-            let slide_px = (14.0 * scale).round() as i32;
-            let x = (anchor_center_x - px_w / 2).clamp(10, (screen_w - px_w - 10).max(10));
-            let y = (bar_top_y - px_h - gap).clamp(10, (screen_h - px_h - 10).max(10));
+            // Independent centered overlay (Command Palette style), NOT anchored
+            // to the bar: the anchor point only selects which monitor to center on.
+            let slide_px = (10.0 * scale).round() as i32;
+            let pt = POINT {
+                x: anchor_center_x,
+                y: bar_top_y,
+            };
+            let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let (mx, my, mw, mh) =
+                if !mon.0.is_null() && GetMonitorInfoW(mon, &mut mi).as_bool() {
+                    (
+                        mi.rcMonitor.left,
+                        mi.rcMonitor.top,
+                        mi.rcMonitor.right - mi.rcMonitor.left,
+                        mi.rcMonitor.bottom - mi.rcMonitor.top,
+                    )
+                } else {
+                    (
+                        0,
+                        0,
+                        GetSystemMetrics(SM_CXSCREEN),
+                        GetSystemMetrics(SM_CYSCREEN),
+                    )
+                };
+            if st.palette_position != palette_position {
+                // Mode changed in Settings: forget the dragged spot
+                st.custom_pos = None;
+                clear_palette_pos();
+            }
+            st.palette_position = palette_position;
+            st.dragging = false;
+
+            let lift = (24.0 * scale).round() as i32;
+            let margin = (36.0 * scale).round() as i32;
+            let (x, y) = if let Some((cx0, cy0)) = st.custom_pos {
+                // Where the user last dropped the palette (clamped to virtual screen)
+                let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+                let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+                let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+                let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+                (
+                    cx0.clamp(vx - (px_w - 160), vx + vw - 160),
+                    cy0.clamp(vy - 20, vy + vh - 60),
+                )
+            } else {
+                let cx_center = mx + (mw - px_w) / 2;
+                let cy_pos = (my + (mh - px_h) / 2 - lift).clamp(
+                    my + 10,
+                    (my + mh - px_h - 10).max(my + 10),
+                );
+                match palette_position {
+                    PalettePosition::Centered => (cx_center, cy_pos),
+                    PalettePosition::TopCenter => (
+                        cx_center,
+                        (my + margin).clamp(my + 10, (my + mh - px_h - 10).max(my + 10)),
+                    ),
+                    PalettePosition::BottomCenter => (
+                        cx_center,
+                        (my + mh - px_h - margin)
+                            .clamp(my + 10, (my + mh - px_h - 10).max(my + 10)),
+                    ),
+                }
+            };
 
             st.target_x = x;
             st.target_y = y;

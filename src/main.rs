@@ -75,6 +75,7 @@ type StartToggleInfo = (
     u8,
     bool,
     Vec<PinnedApp>,
+    config::PalettePosition,
 );
 
 type CalToggleInfo = (
@@ -388,8 +389,9 @@ impl AppState {
         if !self.cfg.auto_hide {
             return;
         }
-        // Never hide while TinyStart, System Tray, Calendar, or Context Menu is open
-        if self.menu_open || start_menu::is_open() || tray::is_open() || calendar::is_open() {
+        // Never hide while System Tray, Calendar, or Context Menu is open.
+        // (The command palette is independent: the bar may hide behind it.)
+        if self.menu_open || tray::is_open() || calendar::is_open() {
             self.mouse_away_since = None;
             if self.bar_hidden {
                 self.bar_hidden = false;
@@ -794,11 +796,8 @@ unsafe extern "system" fn wndproc(
             STATE.with(|cell| {
                 if let Ok(mut b) = cell.try_borrow_mut() {
                     if let Some(st) = b.as_mut() {
-                        if st.cfg.auto_hide && st.bar_hidden {
-                            st.bar_hidden = false;
-                            st.hide_progress = 0.0;
-                            st.relayout_and_reposition();
-                        }
+                        // The palette is an independent centered overlay: it does
+                        // not need (or wake) the bar, hidden or not.
                         let anchor_x = if st.cfg.compact_width || st.cfg.mode == config::BarMode::Floating {
                             st.win_x + st.win_w_px / 2
                         } else {
@@ -813,12 +812,13 @@ unsafe extern "system" fn wndproc(
                             st.cfg.glass_opacity,
                             st.dark,
                             st.cfg.pinned.clone(),
+                            st.cfg.palette_position,
                         ));
                     }
                 }
             });
-            if let Some((ax, bar_y, bar_h, mat, acc, op, dark, pinned)) = start_info {
-                start_menu::toggle(ax, bar_y, bar_h, mat, acc, op, dark, &pinned);
+            if let Some((ax, bar_y, bar_h, mat, acc, op, dark, pinned, pos)) = start_info {
+                start_menu::toggle(ax, bar_y, bar_h, mat, acc, op, dark, &pinned, pos);
             }
             return LRESULT(0);
         }
@@ -943,6 +943,7 @@ unsafe extern "system" fn wndproc(
                             st.cfg.glass_opacity,
                             st.dark,
                             st.cfg.pinned.clone(),
+                            st.cfg.palette_position,
                         ));
                     } else if let Some(ElementKind::App(idx)) = clicked_kind {
                         app_to_activate = st.apps.get(idx).cloned();
@@ -970,8 +971,8 @@ unsafe extern "system" fn wndproc(
 
             match clicked_kind {
                 Some(ElementKind::Start) => {
-                    if let Some((ax, bar_y, bar_h, mat, acc, op, dark, pinned)) = start_info {
-                        start_menu::toggle(ax, bar_y, bar_h, mat, acc, op, dark, &pinned);
+                    if let Some((ax, bar_y, bar_h, mat, acc, op, dark, pinned, pos)) = start_info {
+                        start_menu::toggle(ax, bar_y, bar_h, mat, acc, op, dark, &pinned, pos);
                     }
                 }
                 Some(ElementKind::App(_)) => {

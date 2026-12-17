@@ -83,6 +83,29 @@ pub enum BarMode {
     Edge,
 }
 
+/// Where the independent command palette (TinyStart) appears on screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PalettePosition {
+    Centered,
+    TopCenter,
+    BottomCenter,
+}
+
+impl PalettePosition {
+    pub fn all() -> [Self; 3] {
+        [Self::Centered, Self::TopCenter, Self::BottomCenter]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Centered => "Centrada",
+            Self::TopCenter => "Arriba",
+            Self::BottomCenter => "Abajo",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ModulesConfig {
@@ -125,6 +148,8 @@ pub struct Config {
     pub accent: AccentPreset,
     /// Glass tint opacity 0..=100 (0 = ultra-clear crystal glass, 95 = deep matte)
     pub glass_opacity: u8,
+    /// Default placement of the command palette (dragging it overrides per session)
+    pub palette_position: PalettePosition,
     pub mode: BarMode,
     /// Height in logical pixels (4px grid: 36 / 40 / 44)
     pub height: i32,
@@ -150,6 +175,7 @@ impl Default for Config {
             material: BackdropMaterial::Acrylic,
             accent: AccentPreset::Windows,
             glass_opacity: 25,
+            palette_position: PalettePosition::Centered,
             mode: BarMode::Floating,
             height: 40,
             floating_margin: 8,

@@ -39,6 +39,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::backdrop;
 use crate::config::{
     is_startup_enabled, set_startup_enabled, AccentPreset, BackdropMaterial, BarMode, Config,
+    PalettePosition,
 };
 use crate::system_info::open_uri;
 use crate::theme::{accent_color, palette};
@@ -91,6 +92,7 @@ enum Action {
     SetMaterial(BackdropMaterial),
     SetAccent(AccentPreset),
     SetOpacity(u8),
+    SetPalettePosition(PalettePosition),
     SetMode(BarMode),
     ToggleCompactWidth,
     ToggleAutoHide,
@@ -207,6 +209,9 @@ impl SettingsState {
             Action::SetOpacity(op) => {
                 self.cfg.glass_opacity = op;
                 backdrop::apply_backdrop(self.hwnd, self.cfg.material, BarMode::Floating, self.dark, op);
+            }
+            Action::SetPalettePosition(pos) => {
+                self.cfg.palette_position = pos;
             }
             Action::SetMode(m) => {
                 self.cfg.mode = m;
@@ -712,6 +717,71 @@ impl SettingsState {
                         self.rt.DrawRoundedRectangle(&rr, &border_b, 1.0, None);
                         draw_text(&self.rt, &self.pill_fmt, btn_lbl, br, &fg_b);
                     }
+                    y += bh + 22.0;
+
+                    // Command palette default position (independent overlay)
+                    draw_text(
+                        &self.rt,
+                        &self.section_fmt,
+                        "Posición de la paleta de comandos",
+                        D2D_RECT_F {
+                            left: cx + 2.0,
+                            top: y,
+                            right: cx + cw,
+                            bottom: y + 20.0,
+                        },
+                        &muted_b,
+                    );
+                    y += 26.0;
+                    draw_card(&self.rt, cx, y, cw, 62.0, &card_b, &border_b);
+                    let pos_w = (cw - 28.0 - 16.0) / 3.0;
+                    for (i, pos) in PalettePosition::all().iter().enumerate() {
+                        let px = cx + 14.0 + i as f32 * (pos_w + 8.0);
+                        let pr = D2D_RECT_F {
+                            left: px,
+                            top: y + 14.0,
+                            right: px + pos_w,
+                            bottom: y + 48.0,
+                        };
+                        let act = Action::SetPalettePosition(*pos);
+                        self.zones.push(HitZone {
+                            rect: pr,
+                            action: act,
+                        });
+                        let active = self.cfg.palette_position == *pos;
+                        let rr = D2D1_ROUNDED_RECT {
+                            rect: pr,
+                            radiusX: 8.0,
+                            radiusY: 8.0,
+                        };
+                        self.rt.FillRoundedRectangle(
+                            &rr,
+                            if active || self.hovered == Some(act) {
+                                &hover_b
+                            } else {
+                                &card_b
+                            },
+                        );
+                        self.rt.DrawRoundedRectangle(
+                            &rr,
+                            if active { &green_b } else { &border_b },
+                            if active { 1.5 } else { 1.0 },
+                            None,
+                        );
+                        draw_text(&self.rt, &self.pill_fmt, pos.label(), pr, &fg_b);
+                    }
+                    draw_text(
+                        &self.rt,
+                        &self.row_sub_fmt,
+                        "También puedes arrastrar la paleta y quedará donde la sueltes",
+                        D2D_RECT_F {
+                            left: cx + 2.0,
+                            top: y + 66.0,
+                            right: cx + cw,
+                            bottom: y + 82.0,
+                        },
+                        &muted_b,
+                    );
                 }
                 Tab::Appearance => {
                     // Material selector card
@@ -839,11 +909,11 @@ impl SettingsState {
                     }
                     y += 64.0;
 
-                    // Accent color selector (Arke-style: row of color circles, ring on selected)
+                    // Accent color selector (Arke-style: compact row of pure color circles, ring on selected)
                     draw_text(
                         &self.rt,
                         &self.section_fmt,
-                        "Color de acento",
+                        &format!("Color de acento · {}", self.cfg.accent.label()),
                         D2D_RECT_F {
                             left: cx + 2.0,
                             top: y,
@@ -853,32 +923,33 @@ impl SettingsState {
                         &muted_b,
                     );
                     y += 22.0;
-                    draw_card(&self.rt, cx, y, cw, 78.0, &card_b, &border_b);
+                    draw_card(&self.rt, cx, y, cw, 54.0, &card_b, &border_b);
                     let presets = AccentPreset::all();
                     let n = presets.len() as f32;
                     let cell_w = (cw - 28.0) / n;
-                    let cy = y + 28.0;
+                    let cy = y + 27.0;
                     for (i, preset) in presets.iter().enumerate() {
                         let ccx = cx + 14.0 + (i as f32 + 0.5) * cell_w;
                         let act = Action::SetAccent(*preset);
                         self.zones.push(HitZone {
                             rect: D2D_RECT_F {
-                                left: ccx - 18.0,
-                                top: cy - 18.0,
-                                right: ccx + 18.0,
-                                bottom: cy + 18.0,
+                                left: ccx - 16.0,
+                                top: cy - 16.0,
+                                right: ccx + 16.0,
+                                bottom: cy + 16.0,
                             },
                             action: act,
                         });
                         let active = self.cfg.accent == *preset;
                         let is_hover = self.hovered == Some(act);
                         let dot_col = accent_color(*preset, dark);
+                        let dot_r = if active || is_hover { 10.5 } else { 10.0 };
                         if let Ok(dot_b) = self.rt.CreateSolidColorBrush(&dot_col, None) {
                             self.rt.FillEllipse(
                                 &D2D1_ELLIPSE {
                                     point: D2D_POINT_2F { x: ccx, y: cy },
-                                    radiusX: 11.0,
-                                    radiusY: 11.0,
+                                    radiusX: dot_r,
+                                    radiusY: dot_r,
                                 },
                                 &dot_b,
                             );
@@ -887,39 +958,27 @@ impl SettingsState {
                             self.rt.DrawEllipse(
                                 &D2D1_ELLIPSE {
                                     point: D2D_POINT_2F { x: ccx, y: cy },
-                                    radiusX: 14.5,
-                                    radiusY: 14.5,
+                                    radiusX: 14.0,
+                                    radiusY: 14.0,
                                 },
                                 &fg_b,
-                                2.0,
+                                1.75,
                                 None,
                             );
                         } else if is_hover {
                             self.rt.DrawEllipse(
                                 &D2D1_ELLIPSE {
                                     point: D2D_POINT_2F { x: ccx, y: cy },
-                                    radiusX: 14.5,
-                                    radiusY: 14.5,
+                                    radiusX: 13.5,
+                                    radiusY: 13.5,
                                 },
                                 &muted_b,
-                                1.5,
+                                1.25,
                                 None,
                             );
                         }
                     }
-                    draw_text(
-                        &self.rt,
-                        &self.row_sub_fmt,
-                        self.cfg.accent.label(),
-                        D2D_RECT_F {
-                            left: cx,
-                            top: y + 52.0,
-                            right: cx + cw,
-                            bottom: y + 70.0,
-                        },
-                        &muted_b,
-                    );
-                    y += 92.0;
+                    y += 68.0;
 
 
                     // Mode & Compact width
