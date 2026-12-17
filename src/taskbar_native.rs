@@ -10,9 +10,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowExW, FindWindowW, GetClassNameW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
     IsWindow, IsWindowVisible, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
     ShowWindow, SystemParametersInfoW, GWL_EXSTYLE, HWND_BOTTOM, HWND_TOPMOST, LWA_ALPHA,
-    SM_CXSCREEN, SM_CYSCREEN, SPIF_SENDCHANGE, SPI_GETWORKAREA, SPI_SETWORKAREA,
-    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WS_EX_LAYERED, WS_EX_TRANSPARENT,
+    SM_CXSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPIF_SENDCHANGE,
+    SPI_GETWORKAREA, SPI_SETWORKAREA, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WS_EX_LAYERED,
+    WS_EX_TRANSPARENT,
 };
 
 use crate::config::BarMode;
@@ -134,15 +135,25 @@ unsafe fn tray_class_is_native(hwnd: HWND) -> bool {
     class == "Shell_TrayWnd" || class == "Shell_SecondaryTrayWnd"
 }
 
+unsafe fn virtual_screen_bottom() -> i32 {
+    let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    if vh > 0 {
+        vy + vh
+    } else {
+        GetSystemMetrics(SM_CYSCREEN)
+    }
+}
+
 unsafe fn tray_needs_hide(hwnd: HWND) -> bool {
     let mut rc = RECT::default();
     let _ = GetWindowRect(hwnd, &mut rc);
-    let screen_h = GetSystemMetrics(SM_CYSCREEN);
-    IsWindowVisible(hwnd).as_bool() || rc.top < screen_h
+    let bottom = virtual_screen_bottom();
+    IsWindowVisible(hwnd).as_bool() || rc.top < bottom
 }
 
 unsafe fn make_tray_invisible(hwnd: HWND) {
-    let screen_h = GetSystemMetrics(SM_CYSCREEN);
+    let bottom = virtual_screen_bottom();
     // Capture original state BEFORE first hide so restore is faithful
     save_tray_state(hwnd);
     save_workarea_once();
@@ -164,7 +175,7 @@ unsafe fn make_tray_invisible(hwnd: HWND) {
         hwnd,
         HWND_BOTTOM,
         0,
-        screen_h + 500,
+        bottom + 500,
         0,
         0,
         SWP_NOACTIVATE | SWP_NOSIZE | SWP_HIDEWINDOW,
@@ -242,12 +253,29 @@ unsafe fn make_tray_visible(hwnd: HWND) {
         );
     } else {
         // No saved state (e.g. `tinybar.exe --restore` from a fresh process):
-        // unhide in place only — never move/resize a bar we never hid.
+        // restore visibility and if still pushed off-screen, bring it back to the primary bottom.
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
         let new_ex = (ex | WS_EX_LAYERED.0) & !WS_EX_TRANSPARENT.0;
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex as isize);
         let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
         let _ = ShowWindow(hwnd, SW_SHOW);
+        let mut rc = RECT::default();
+        if GetWindowRect(hwnd, &mut rc).is_ok() {
+            let screen_h = GetSystemMetrics(SM_CYSCREEN);
+            let screen_w = GetSystemMetrics(SM_CXSCREEN);
+            let tray_h = (rc.bottom - rc.top).clamp(40, 80);
+            if rc.top >= screen_h {
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    screen_h - tray_h,
+                    screen_w,
+                    tray_h,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+            }
+        }
     }
 }
 

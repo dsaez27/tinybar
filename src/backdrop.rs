@@ -1,5 +1,6 @@
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::sync::OnceLock;
 
 use windows::core::{s, w};
 use windows::Win32::Foundation::HWND;
@@ -40,14 +41,20 @@ const ACCENT_ENABLE_ACRYLICBLURBEHIND: u32 = 4;
 type SetWindowCompositionAttributeFn =
     unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> i32;
 
+static SET_WCA_FN: OnceLock<Option<SetWindowCompositionAttributeFn>> = OnceLock::new();
+
 unsafe fn set_accent_policy(hwnd: HWND, state: u32, gradient_abgr: u32) {
-    let Ok(user32) = GetModuleHandleW(w!("user32.dll")) else {
+    let func_opt = *SET_WCA_FN.get_or_init(|| {
+        let user32 = GetModuleHandleW(w!("user32.dll")).ok()?;
+        let proc = GetProcAddress(user32, s!("SetWindowCompositionAttribute"))?;
+        Some(std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            SetWindowCompositionAttributeFn,
+        >(proc))
+    });
+    let Some(func) = func_opt else {
         return;
     };
-    let Some(proc) = GetProcAddress(user32, s!("SetWindowCompositionAttribute")) else {
-        return;
-    };
-    let func: SetWindowCompositionAttributeFn = std::mem::transmute(proc);
     let mut policy = AccentPolicy {
         accent_state: state,
         accent_flags: 2, // draw all borders / full client blur

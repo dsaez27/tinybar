@@ -245,9 +245,10 @@ impl SettingsState {
     }
 
     fn hit_test(&self, dip_x: f32, dip_y: f32) -> Option<Action> {
-        let in_content_header = dip_x > SIDEBAR_W && dip_y > TITLE_H && dip_y < TITLE_H + 46.0;
+        let outside_content_clip =
+            dip_x > SIDEBAR_W && ((dip_y > TITLE_H && dip_y < TITLE_H + 46.0) || dip_y > WIN_H - 10.0);
         for z in self.zones.iter().rev() {
-            if in_content_header && z.rect.left >= SIDEBAR_W && z.action != Action::CloseWin {
+            if outside_content_clip && z.rect.left >= SIDEBAR_W && z.action != Action::CloseWin {
                 continue;
             }
             if dip_x >= z.rect.left
@@ -1086,6 +1087,19 @@ impl SettingsState {
                         },
                         action: Action::ToggleCompactWidth,
                     });
+                    if self.hovered == Some(Action::ToggleCompactWidth) {
+                        let rr = D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: cx + 2.0,
+                                top: ry2 + 2.0,
+                                right: cx + cw - 2.0,
+                                bottom: y + 112.0,
+                            },
+                            radiusX: 8.0,
+                            radiusY: 8.0,
+                        };
+                        self.rt.FillRoundedRectangle(&rr, &hover_b);
+                    }
                     draw_text(
                         &self.rt,
                         &self.row_title_fmt,
@@ -1141,6 +1155,19 @@ impl SettingsState {
                         },
                         action: Action::ToggleAutoHide,
                     });
+                    if self.hovered == Some(Action::ToggleAutoHide) {
+                        let rr = D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: cx + 2.0,
+                                top: ry3 + 2.0,
+                                right: cx + cw - 2.0,
+                                bottom: y + 166.0,
+                            },
+                            radiusX: 8.0,
+                            radiusY: 8.0,
+                        };
+                        self.rt.FillRoundedRectangle(&rr, &hover_b);
+                    }
                     draw_text(
                         &self.rt,
                         &self.row_title_fmt,
@@ -1509,8 +1536,53 @@ unsafe extern "system" fn settings_wndproc(
             return LRESULT(0);
         }
         WM_KEYDOWN => {
-            if wparam.0 as u16 == VK_ESCAPE.0 {
+            let vk = wparam.0 as u16;
+            if vk == VK_ESCAPE.0 {
                 let _ = ShowWindow(hwnd, SW_HIDE);
+            } else {
+                SETTINGS_STATE.with(|cell| {
+                    if let Ok(mut b) = cell.try_borrow_mut() {
+                        if let Some(st) = b.as_mut() {
+                            match vk {
+                                0x31 => {
+                                    st.tab = Tab::General;
+                                    st.scroll_y = 0.0;
+                                    st.request_paint();
+                                }
+                                0x32 => {
+                                    st.tab = Tab::Appearance;
+                                    st.scroll_y = 0.0;
+                                    st.request_paint();
+                                }
+                                0x33 => {
+                                    st.tab = Tab::Modules;
+                                    st.scroll_y = 0.0;
+                                    st.request_paint();
+                                }
+                                0x34 => {
+                                    st.tab = Tab::About;
+                                    st.scroll_y = 0.0;
+                                    st.request_paint();
+                                }
+                                0x26 | 0x28 | 0x21 | 0x22 => {
+                                    // Up / Down / PageUp / PageDown
+                                    let delta = match vk {
+                                        0x26 => -44.0,
+                                        0x28 => 44.0,
+                                        0x21 => -180.0,
+                                        _ => 180.0,
+                                    };
+                                    let next = (st.scroll_y + delta).clamp(0.0, st.max_scroll);
+                                    if (next - st.scroll_y).abs() > 0.5 {
+                                        st.scroll_y = next;
+                                        st.request_paint();
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                });
             }
             return LRESULT(0);
         }
@@ -1521,11 +1593,13 @@ unsafe extern "system" fn settings_wndproc(
             };
             let _ = ScreenToClient(hwnd, &mut pt);
             let is_caption = SETTINGS_STATE.with(|cell| {
-                if let Some(st) = cell.borrow().as_ref() {
-                    let sc = st.scale();
-                    let dx = pt.x as f32 / sc;
-                    let dy = pt.y as f32 / sc;
-                    return dy <= TITLE_H && dx < (WIN_W - 48.0);
+                if let Ok(b) = cell.try_borrow() {
+                    if let Some(st) = b.as_ref() {
+                        let sc = st.scale();
+                        let dx = pt.x as f32 / sc;
+                        let dy = pt.y as f32 / sc;
+                        return dy <= TITLE_H && dx < (WIN_W - 48.0);
+                    }
                 }
                 false
             });

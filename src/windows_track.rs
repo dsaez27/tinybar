@@ -180,11 +180,13 @@ pub fn collect_app_items(own_hwnd: HWND, pinned: &[PinnedApp]) -> Vec<AppItem> {
         let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut EnumCtx as isize));
     }
 
-    // Group open windows by lowercase exe_path (or HWND if exe_path is empty)
+    // Group open windows by lowercase exe_path (keep UWP ApplicationFrameHost windows distinct)
     let mut groups: Vec<(String, Vec<WinTuple>)> = Vec::new();
     for win in ctx.windows {
-        let key = if !win.2.is_empty() {
-            win.2.to_lowercase()
+        let lower_exe = win.2.to_lowercase();
+        let is_uwp_host = lower_exe.ends_with("\\applicationframehost.exe");
+        let key = if !lower_exe.is_empty() && !is_uwp_host {
+            lower_exe
         } else {
             format!("hwnd:{}", win.0 .0 as isize)
         };
@@ -279,13 +281,20 @@ pub fn collect_app_items(own_hwnd: HWND, pinned: &[PinnedApp]) -> Vec<AppItem> {
 pub fn activate_app_item(item: &AppItem) {
     if item.all_hwnds.len() > 1 {
         unsafe {
-            let fg = GetForegroundWindow();
-            let next_hwnd = if let Some(pos) = item.all_hwnds.iter().position(|&h| h == fg) {
-                item.all_hwnds[(pos + 1) % item.all_hwnds.len()]
-            } else {
-                item.all_hwnds[0]
-            };
-            if IsWindow(next_hwnd).as_bool() {
+            let live: Vec<HWND> = item
+                .all_hwnds
+                .iter()
+                .copied()
+                .filter(|&h| IsWindow(h).as_bool())
+                .collect();
+            if let Some(&next_hwnd) = {
+                let fg = GetForegroundWindow();
+                if let Some(pos) = live.iter().position(|&h| h == fg) {
+                    live.get((pos + 1) % live.len())
+                } else {
+                    live.first()
+                }
+            } {
                 if IsIconic(next_hwnd).as_bool() {
                     let _ = ShowWindow(next_hwnd, SW_RESTORE);
                 } else {

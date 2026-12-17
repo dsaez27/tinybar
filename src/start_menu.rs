@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{GlobalFree, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{
+    GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, WPARAM,
+};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
     D2D_SIZE_U,
@@ -34,7 +36,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
@@ -343,6 +345,29 @@ thread_local! {
     static START_STATE: RefCell<Option<StartMenuState>> = const { RefCell::new(None) };
 }
 
+fn fold_diacritics(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars().flat_map(|c| c.to_lowercase()) {
+        out.push(match ch {
+            'á' | 'à' | 'ä' | 'â' | 'ã' | 'å' => 'a',
+            'é' | 'è' | 'ë' | 'ê' => 'e',
+            'í' | 'ì' | 'ï' | 'î' => 'i',
+            'ó' | 'ò' | 'ö' | 'ô' | 'õ' => 'o',
+            'ú' | 'ù' | 'ü' | 'û' => 'u',
+            'ñ' => 'n',
+            'ç' => 'c',
+            other => other,
+        });
+    }
+    out
+}
+
+fn word_initials(norm: &str) -> String {
+    norm.split(|c: char| !c.is_alphanumeric())
+        .filter_map(|w| w.chars().next())
+        .collect()
+}
+
 fn scan_dir_recursive(
     dir: &Path,
     out: &mut Vec<StartEntry>,
@@ -380,7 +405,7 @@ fn scan_dir_recursive(
         if name.is_empty() {
             continue;
         }
-        let lower = name.to_lowercase();
+        let lower = fold_diacritics(&name);
         if lower.contains("uninstall")
             || lower.contains("desinstalar")
             || lower.contains("readme")
@@ -448,7 +473,7 @@ fn scan_uwp_apps(out: &mut Vec<StartEntry>, seen: &mut HashSet<String>) {
                 if name.is_empty() || aumid.is_empty() {
                     continue;
                 }
-                let lower = name.to_lowercase();
+                let lower = fold_diacritics(&name);
                 if lower.contains("uninstall") || lower.contains("desinstalar") {
                     continue;
                 }
@@ -604,14 +629,48 @@ fn copy_to_clipboard(text: &str) {
     }
 }
 
+fn read_from_clipboard() -> Option<String> {
+    unsafe {
+        if OpenClipboard(HWND::default()).is_err() {
+            return None;
+        }
+        let mut result = None;
+        // CF_UNICODETEXT = 13
+        if let Ok(handle) = GetClipboardData(13) {
+            let hmem = HGLOBAL(handle.0);
+            let ptr = GlobalLock(hmem) as *const u16;
+            if !ptr.is_null() {
+                let mut len = 0usize;
+                while len < 512 && *ptr.add(len) != 0 {
+                    len += 1;
+                }
+                let slice = std::slice::from_raw_parts(ptr, len);
+                let text: String = String::from_utf16_lossy(slice)
+                    .chars()
+                    .map(|c| if matches!(c, '\r' | '\n' | '\t') { ' ' } else { c })
+                    .filter(|c| !c.is_control())
+                    .collect();
+                let trimmed = text.trim().to_string();
+                if !trimmed.is_empty() {
+                    result = Some(trimmed);
+                }
+                let _ = GlobalUnlock(hmem);
+            }
+        }
+        let _ = CloseClipboard();
+        result
+    }
+}
+
 fn match_quick_command(q: &str) -> Option<FooterBtn> {
-    match q.trim().to_lowercase().as_str() {
+    match fold_diacritics(q.trim()).as_str() {
         "apagar" | "shutdown" => Some(FooterBtn::Shutdown),
         "reiniciar" | "restart" | "reboot" => Some(FooterBtn::Restart),
         "suspender" | "sleep" => Some(FooterBtn::Sleep),
         "bloquear" | "lock" => Some(FooterBtn::Lock),
-        "config" | "configuracion" | "configuración" | "settings" | "tema" | "apariencia"
-        | "tinybar" | "paleta" => Some(FooterBtn::Settings),
+        "config" | "configuracion" | "settings" | "tema" | "apariencia" | "tinybar" | "paleta" => {
+            Some(FooterBtn::Settings)
+        }
         _ => None,
     }
 }
@@ -632,7 +691,7 @@ fn scan_start_apps(pinned: &[PinnedApp]) -> (Vec<StartEntry>, usize) {
             } else {
                 p.name.clone()
             };
-            let lower = name.to_lowercase();
+            let lower = fold_diacritics(&name);
             if seen.insert(lower.clone()) {
                 apps.push(StartEntry {
                     name,
@@ -962,7 +1021,7 @@ impl StartMenuState {
         self.items.clear();
         self.rows.clear();
         self.actions_open = false;
-        let q = self.query.trim().to_lowercase();
+        let q = fold_diacritics(self.query.trim());
         let mut seen: HashSet<String> = HashSet::new();
 
         if q.is_empty() {
@@ -1065,6 +1124,13 @@ impl StartMenuState {
                         matched.push(i);
                     }
                 }
+            } else if q.len() >= 2 {
+                // Acronym / initials tier (e.g. "vsc" -> "Visual Studio Code", "wt" -> "Windows Terminal")
+                for (i, app) in self.all_apps.iter().enumerate() {
+                    if word_initials(&app.name_lower).starts_with(&q) && matched_set.insert(i) {
+                        matched.push(i);
+                    }
+                }
             }
             let app_items: Vec<PaletteItem> = matched.iter().map(|&i| self.app_item(i)).collect();
             self.push_section("Aplicaciones", &app_items, &mut seen);
@@ -1103,7 +1169,7 @@ impl StartMenuState {
             ]
             .iter()
             .filter(|b| {
-                b.label().to_lowercase().contains(&q)
+                fold_diacritics(b.label()).contains(&q)
                     && match_quick_command(&self.query) != Some(**b)
             })
             .map(|&b| PaletteItem {
@@ -1809,7 +1875,7 @@ impl StartMenuState {
                 );
 
                 let mut y = panel.rect.top + 42.0;
-                for (i, action) in self.actions.clone().iter().enumerate() {
+                for (i, action) in self.actions.iter().enumerate() {
                     let rect = D2D_RECT_F {
                         left: panel.rect.left + crate::theme::SPACE_SM,
                         top: y,
@@ -2059,6 +2125,20 @@ unsafe extern "system" fn start_wndproc(
         WM_ACTIVATE => {
             let active = (wparam.0 & 0xFFFF) as u32;
             if active == WA_INACTIVE {
+                let mut was_dragging = false;
+                START_STATE.with(|cell| {
+                    if let Ok(mut b) = cell.try_borrow_mut() {
+                        if let Some(st) = b.as_mut() {
+                            was_dragging = st.dragging;
+                            st.drag_armed = false;
+                            st.dragging = false;
+                            st.anim_running = false;
+                        }
+                    }
+                });
+                if was_dragging {
+                    let _ = ReleaseCapture();
+                }
                 let _ = KillTimer(hwnd, TIMER_START_ANIM);
                 let _ = ShowWindow(hwnd, SW_HIDE);
             }
@@ -2461,8 +2541,49 @@ unsafe extern "system" fn start_wndproc(
                             }
                         } else if vk == VK_BACK.0 {
                             st.pending_power = None;
+                            if st.actions_open {
+                                st.actions_open = false;
+                                st.request_paint();
+                            } else if !st.query.is_empty() {
+                                let ctrl_down =
+                                    unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) < 0 };
+                                if ctrl_down {
+                                    // Ctrl+Backspace: delete trailing spaces then last word
+                                    while st.query.ends_with(char::is_whitespace) {
+                                        st.query.pop();
+                                    }
+                                    while let Some(last) = st.query.chars().last() {
+                                        if last.is_whitespace() {
+                                            break;
+                                        }
+                                        st.query.pop();
+                                    }
+                                } else {
+                                    st.query.pop();
+                                }
+                                st.rebuild_items();
+                                st.request_paint();
+                            }
+                        } else if vk == 0x56 && unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) < 0 }
+                        {
+                            // Ctrl+V: paste clipboard text into search bar
+                            if !st.actions_open {
+                                if let Some(clip) = read_from_clipboard() {
+                                    st.pending_power = None;
+                                    st.status = None;
+                                    let avail = 120usize.saturating_sub(st.query.chars().count());
+                                    st.query.extend(clip.chars().take(avail));
+                                    st.rebuild_items();
+                                    st.request_paint();
+                                }
+                            }
+                        } else if vk == 0x55 && unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) < 0 }
+                        {
+                            // Ctrl+U: clear search bar
                             if !st.query.is_empty() {
-                                st.query.pop();
+                                st.pending_power = None;
+                                st.status = None;
+                                st.query.clear();
                                 st.rebuild_items();
                                 st.request_paint();
                             }
@@ -2565,7 +2686,7 @@ unsafe extern "system" fn start_wndproc(
                     START_STATE.with(|cell| {
                         if let Ok(mut b) = cell.try_borrow_mut() {
                             if let Some(st) = b.as_mut() {
-                                if !st.actions_open && st.query.len() < 120 {
+                                if !st.actions_open && st.query.chars().count() < 120 {
                                     st.pending_power = None;
                                     st.status = None;
                                     st.query.push(c);
@@ -2855,6 +2976,7 @@ pub fn toggle(
 ) {
     ensure_initialized(material, accent, glass_opacity, dark, pinned);
 
+    let mut hide_hwnd: Option<HWND> = None;
     let show_params: Option<(HWND, i32, i32, i32, i32)> = START_STATE.with(|cell| {
         let Ok(mut b) = cell.try_borrow_mut() else {
             return None;
@@ -2862,7 +2984,7 @@ pub fn toggle(
         let st = b.as_mut()?;
         unsafe {
             if IsWindowVisible(st.hwnd).as_bool() {
-                let _ = ShowWindow(st.hwnd, SW_HIDE);
+                hide_hwnd = Some(st.hwnd);
                 return None;
             }
 
@@ -2972,6 +3094,13 @@ pub fn toggle(
         }
     });
 
+    if let Some(hwnd) = hide_hwnd {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+        return;
+    }
+
     if let Some((hwnd, x, y, px_w, px_h)) = show_params {
         unsafe {
             let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, px_w, px_h, SWP_SHOWWINDOW);
@@ -3001,10 +3130,19 @@ mod tests {
     #[test]
     fn test_match_quick_command() {
         assert!(match_quick_command("config") == Some(FooterBtn::Settings));
+        assert!(match_quick_command("Configuración") == Some(FooterBtn::Settings));
         assert!(match_quick_command("TinyBar") == Some(FooterBtn::Settings));
         assert!(match_quick_command("apariencia") == Some(FooterBtn::Settings));
         assert!(match_quick_command("reiniciar") == Some(FooterBtn::Restart));
         assert!(match_quick_command("apagar") == Some(FooterBtn::Shutdown));
         assert!(match_quick_command("chrome").is_none());
+    }
+
+    #[test]
+    fn test_diacritics_and_acronyms() {
+        assert_eq!(fold_diacritics("Configuración"), "configuracion");
+        assert_eq!(fold_diacritics("Árbol Ñandú"), "arbol nandu");
+        assert_eq!(word_initials(&fold_diacritics("Visual Studio Code")), "vsc");
+        assert_eq!(word_initials(&fold_diacritics("Windows Terminal")), "wt");
     }
 }

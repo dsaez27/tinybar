@@ -465,15 +465,18 @@ impl CalendarState {
                     radiusX: 12.0,
                     radiusY: 12.0,
                 };
+                let today_hov = self.hovered == Some(CalHit::TodayBtn);
                 self.rt.FillRoundedRectangle(
                     &rr,
-                    if self.hovered == Some(CalHit::TodayBtn) {
-                        &accent_b
-                    } else {
-                        &hover_b
-                    },
+                    if today_hov { &accent_b } else { &hover_b },
                 );
-                draw_text(&self.rt, &self.small_fmt, "Hoy", tr, &fg_b);
+                draw_text(
+                    &self.rt,
+                    &self.small_fmt,
+                    "Hoy",
+                    tr,
+                    if today_hov { &white_b } else { &fg_b },
+                );
             }
 
             // Hairline divider
@@ -742,6 +745,18 @@ unsafe extern "system" fn cal_wndproc(
                     if let Ok(mut b) = cell.try_borrow_mut() {
                         if let Some(st) = b.as_mut() {
                             st.step_month(delta);
+                            st.request_paint();
+                        }
+                    }
+                });
+            } else if vk == 0x24 || vk == 0x54 {
+                // Home or 'T' jumps back to Today
+                CAL_STATE.with(|cell| {
+                    if let Ok(mut b) = cell.try_borrow_mut() {
+                        if let Some(st) = b.as_mut() {
+                            st.view_year = st.today_year;
+                            st.view_month = st.today_month;
+                            st.selected = Some((st.today_year, st.today_month, st.today_day));
                             st.request_paint();
                         }
                     }

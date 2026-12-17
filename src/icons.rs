@@ -25,8 +25,8 @@ use windows::Win32::UI::Shell::{
 };
 use windows::core::Interface;
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, GetIconInfo, GetWindowLongPtrW, SendMessageTimeoutW, GCLP_HICON, HICON, ICONINFO,
-    ICON_BIG, SMTO_ABORTIFHUNG, WINDOW_LONG_PTR_INDEX, WM_GETICON,
+    DestroyIcon, GetClassLongPtrW, GetIconInfo, SendMessageTimeoutW, GCLP_HICON, GCLP_HICONSM,
+    HICON, ICONINFO, ICON_BIG, SMTO_ABORTIFHUNG, WM_GETICON,
 };
 
 #[derive(Clone)]
@@ -239,7 +239,13 @@ pub fn extract_icon_for_window(hwnd: Option<HWND>, exe_path: &str) -> Option<Ico
                 hicon = HICON(result as *mut c_void);
             }
             if hicon.is_invalid() {
-                let raw = GetWindowLongPtrW(h, WINDOW_LONG_PTR_INDEX(GCLP_HICON.0));
+                let raw = GetClassLongPtrW(h, GCLP_HICON);
+                if raw != 0 {
+                    hicon = HICON(raw as *mut c_void);
+                }
+            }
+            if hicon.is_invalid() {
+                let raw = GetClassLongPtrW(h, GCLP_HICONSM);
                 if raw != 0 {
                     hicon = HICON(raw as *mut c_void);
                 }

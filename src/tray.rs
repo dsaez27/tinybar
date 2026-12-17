@@ -650,25 +650,32 @@ unsafe extern "system" fn tray_wndproc(
         }
         WM_TIMER => {
             if wparam.0 == TIMER_TRAY_ANIM {
+                let mut anim_pos: Option<(i32, i32, bool)> = None;
                 TRAY_STATE.with(|cell| {
-                    if let Some(st) = cell.borrow_mut().as_mut() {
-                        let t = (st.anim_start.elapsed().as_secs_f32() / 0.125).clamp(0.0, 1.0);
-                        let eased = 1.0 - (1.0 - t).powi(3);
-                        let cur_y = st.win_y + ((1.0 - eased) * st.slide_px as f32).round() as i32;
-                        let _ = SetWindowPos(
-                            hwnd,
-                            HWND_TOPMOST,
-                            st.win_x,
-                            cur_y,
-                            0,
-                            0,
-                            SWP_NOSIZE | SWP_NOACTIVATE,
-                        );
-                        if t >= 1.0 {
-                            let _ = KillTimer(hwnd, TIMER_TRAY_ANIM);
+                    if let Ok(mut b) = cell.try_borrow_mut() {
+                        if let Some(st) = b.as_mut() {
+                            let t = (st.anim_start.elapsed().as_secs_f32() / 0.125).clamp(0.0, 1.0);
+                            let eased = 1.0 - (1.0 - t).powi(3);
+                            let cur_y =
+                                st.win_y + ((1.0 - eased) * st.slide_px as f32).round() as i32;
+                            anim_pos = Some((st.win_x, cur_y, t >= 1.0));
                         }
                     }
                 });
+                if let Some((wx, cy, done)) = anim_pos {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        HWND_TOPMOST,
+                        wx,
+                        cy,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                    if done {
+                        let _ = KillTimer(hwnd, TIMER_TRAY_ANIM);
+                    }
+                }
             }
             return LRESULT(0);
         }
@@ -683,23 +690,25 @@ unsafe extern "system" fn tray_wndproc(
             let px = loword(lparam.0 as usize) as f32;
             let py = hiword(lparam.0 as usize) as f32;
             TRAY_STATE.with(|cell| {
-                if let Some(st) = cell.borrow_mut().as_mut() {
-                    if !st.tracking_mouse {
-                        let mut tme = TRACKMOUSEEVENT {
-                            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                            dwFlags: TME_LEAVE,
-                            hwndTrack: hwnd,
-                            dwHoverTime: 0,
-                        };
-                        let _ = TrackMouseEvent(&mut tme);
-                        st.tracking_mouse = true;
-                    }
-                    let sc = st.scale();
-                    let next = st.hit_test(px / sc, py / sc);
-                    if next != st.hovered {
-                        st.hovered = next;
-                        st.update_hover_tooltip();
-                        st.request_paint();
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(st) = b.as_mut() {
+                        if !st.tracking_mouse {
+                            let mut tme = TRACKMOUSEEVENT {
+                                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                                dwFlags: TME_LEAVE,
+                                hwndTrack: hwnd,
+                                dwHoverTime: 0,
+                            };
+                            let _ = TrackMouseEvent(&mut tme);
+                            st.tracking_mouse = true;
+                        }
+                        let sc = st.scale();
+                        let next = st.hit_test(px / sc, py / sc);
+                        if next != st.hovered {
+                            st.hovered = next;
+                            st.update_hover_tooltip();
+                            st.request_paint();
+                        }
                     }
                 }
             });
@@ -708,11 +717,13 @@ unsafe extern "system" fn tray_wndproc(
         WM_MOUSELEAVE => {
             tooltip::hide();
             TRAY_STATE.with(|cell| {
-                if let Some(st) = cell.borrow_mut().as_mut() {
-                    st.tracking_mouse = false;
-                    if st.hovered.is_some() {
-                        st.hovered = None;
-                        st.request_paint();
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(st) = b.as_mut() {
+                        st.tracking_mouse = false;
+                        if st.hovered.is_some() {
+                            st.hovered = None;
+                            st.request_paint();
+                        }
                     }
                 }
             });
@@ -724,10 +735,12 @@ unsafe extern "system" fn tray_wndproc(
             let py = hiword(lparam.0 as usize) as f32;
             let mut clicked: Option<TrayEntry> = None;
             TRAY_STATE.with(|cell| {
-                if let Some(st) = cell.borrow().as_ref() {
-                    let sc = st.scale();
-                    if let Some(idx) = st.hit_test(px / sc, py / sc) {
-                        clicked = st.entries.get(idx).cloned();
+                if let Ok(b) = cell.try_borrow() {
+                    if let Some(st) = b.as_ref() {
+                        let sc = st.scale();
+                        if let Some(idx) = st.hit_test(px / sc, py / sc) {
+                            clicked = st.entries.get(idx).cloned();
+                        }
                     }
                 }
             });

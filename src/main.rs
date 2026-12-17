@@ -412,12 +412,13 @@ impl AppState {
                 cbSize: size_of::<MONITORINFO>() as u32,
                 ..Default::default()
             };
-            let mon_bottom = if GetMonitorInfoW(hmon, &mut mi).as_bool() {
-                mi.rcMonitor.bottom
-            } else {
-                GetSystemMetrics(SM_CYSCREEN)
-            };
-            let near_bottom = pt.y >= mon_bottom - 6;
+            let (mon_left, mon_right, mon_bottom) =
+                if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                    (mi.rcMonitor.left, mi.rcMonitor.right, mi.rcMonitor.bottom)
+                } else {
+                    (0, i32::MAX, GetSystemMetrics(SM_CYSCREEN))
+                };
+            let near_bottom = pt.x >= mon_left && pt.x <= mon_right && pt.y >= mon_bottom - 6;
             let over_bar = pt.x >= self.win_x - 8
                 && pt.x <= self.win_x + self.win_w_px + 8
                 && pt.y >= self.base_y - 12;
@@ -654,6 +655,14 @@ unsafe extern "system" fn keyboard_hook_proc(
             let msg = wparam.0 as u32;
 
             if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
+                // Guard against stuck WIN_DOWN after Win+L lock screen or UAC prompt
+                if WIN_DOWN.load(Ordering::SeqCst)
+                    && GetAsyncKeyState(VK_LWIN.0 as i32) >= 0
+                    && GetAsyncKeyState(VK_RWIN.0 as i32) >= 0
+                {
+                    WIN_DOWN.store(false, Ordering::SeqCst);
+                    WIN_COMBO_USED.store(false, Ordering::SeqCst);
+                }
                 // Alt+Space toggles the Command Palette (TinyStart) like Raycast/Spotlight
                 let alt_down = (kb.flags.0 & LLKHF_ALTDOWN_BIT) != 0;
                 if vk == VK_SPACE.0
@@ -663,6 +672,29 @@ unsafe extern "system" fn keyboard_hook_proc(
                 {
                     let main_raw = MAIN_HWND.load(Ordering::Relaxed);
                     if main_raw != 0 {
+                        // Mask Alt so releasing it never focuses the previous app's menu bar
+                        let mask_inputs = [
+                            INPUT {
+                                r#type: INPUT_KEYBOARD,
+                                Anonymous: INPUT_0 {
+                                    ki: KEYBDINPUT {
+                                        wVk: VIRTUAL_KEY(VK_MASK_KEY),
+                                        ..Default::default()
+                                    },
+                                },
+                            },
+                            INPUT {
+                                r#type: INPUT_KEYBOARD,
+                                Anonymous: INPUT_0 {
+                                    ki: KEYBDINPUT {
+                                        wVk: VIRTUAL_KEY(VK_MASK_KEY),
+                                        dwFlags: KEYEVENTF_KEYUP,
+                                        ..Default::default()
+                                    },
+                                },
+                            },
+                        ];
+                        SendInput(&mask_inputs, size_of::<INPUT>() as i32);
                         let main_hwnd = HWND(main_raw as *mut std::ffi::c_void);
                         let _ = PostMessageW(main_hwnd, WM_TOGGLE_START, WPARAM(0), LPARAM(0));
                         return LRESULT(1);
@@ -978,7 +1010,7 @@ unsafe extern "system" fn wndproc(
                         };
                         start_info = Some((
                             anchor_x,
-                            st.win_y,
+                            st.base_y,
                             st.cfg.height,
                             st.cfg.material,
                             st.cfg.accent,
