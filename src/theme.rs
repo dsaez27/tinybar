@@ -35,6 +35,23 @@ pub fn rgba(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F { r, g, b, a }
 }
 
+/// 2026/27 spacing scale (4px grid — Fluent 2 + Liquid Glass + GNOME HIG).
+pub const SPACE_XS: f32 = 4.0;
+pub const SPACE_SM: f32 = 8.0;
+pub const SPACE_MD: f32 = 12.0;
+pub const SPACE_LG: f32 = 16.0;
+pub const SPACE_XL: f32 = 20.0;
+pub const SPACE_XXL: f32 = 24.0;
+/// Standard page safe-area margin for popover surfaces.
+pub const PAGE_MARGIN: f32 = SPACE_XL;
+/// Corner radius scale.
+pub const RADIUS_SM: f32 = 8.0;
+pub const RADIUS_MD: f32 = 12.0;
+pub const RADIUS_LG: f32 = 16.0;
+/// Standard icon tile (squircle) and the glyph/artwork size inside it.
+pub const ICON_TILE: f32 = 40.0;
+pub const ICON_INNER: f32 = 26.0;
+
 /// Reads the live Windows 11 DWM accent color (`HKCU\Software\Microsoft\Windows\DWM\AccentColor`).
 /// Stored as ABGR `u32`. Lightens slightly in dark mode for crisp contrast on dark glass.
 fn read_windows_accent(dark: bool) -> D2D1_COLOR_F {

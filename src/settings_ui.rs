@@ -66,7 +66,7 @@ impl Tab {
         match self {
             Tab::General => "\u{E713}",
             Tab::Appearance => "\u{E790}",
-            Tab::Modules => "\u{E74C}",
+            Tab::Modules => "\u{E8A9}", // ViewAll
             Tab::About => "\u{E946}",
         }
     }
@@ -497,7 +497,7 @@ impl SettingsState {
 
                     let card_rows = [
                         (
-                            "\u{E945}",
+                            "\u{E768}", // Play (startup)
                             "Iniciar al iniciar sesión en Windows",
                             "Abre TinyBar automáticamente al encender el equipo",
                             self.startup,
@@ -511,7 +511,7 @@ impl SettingsState {
                             Action::ToggleReplaceTaskbar,
                         ),
                         (
-                            "\u{E823}",
+                            "\u{E917}", // Clock
                             "Reloj en formato 24 horas",
                             "Muestra 15:30 en lugar de 3:30 PM",
                             self.cfg.clock_24h,
@@ -632,7 +632,7 @@ impl SettingsState {
                             Action::OpenConfigFile,
                         ),
                         (
-                            "\u{E777}",
+                            "\u{E72C}", // Refresh (reset defaults)
                             "Restablecer valores predeterminados",
                             "Vuelve a Acrylic, modo flotante y módulos por defecto",
                             "Restablecer",

@@ -531,7 +531,8 @@ impl Renderer {
                     ElementKind::Network => {
                         let glyph = match sys.network {
                             NetworkState::Connected => "\u{E701}",    // Wifi / Connected
-                            NetworkState::Disconnected => "\u{EB55}", // Disconnected
+                            // No WifiOff glyph exists in Segoe Fluent Icons: same Wifi glyph, muted brush
+                            NetworkState::Disconnected => "\u{E701}", // Wifi (disconnected = muted)
                         };
                         let brush = match sys.network {
                             NetworkState::Connected => &fg_brush,

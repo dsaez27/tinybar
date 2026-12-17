@@ -9,7 +9,8 @@ use std::time::Instant;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
+    D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
@@ -39,7 +40,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    GetAsyncKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent,
+    TME_LEAVE, TRACKMOUSEEVENT,
     VK_BACK, VK_CONTROL, VK_DOWN,
     VK_END, VK_ESCAPE, VK_HOME, VK_NEXT, VK_PRIOR, VK_RETURN, VK_TAB, VK_UP,
 };
@@ -47,10 +49,12 @@ use windows::Win32::UI::Shell::{
     BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, SHGetKnownFolderItem,
     ShellExecuteW, KF_FLAG_DEFAULT, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING,
 };
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetSystemMetrics, IsWindowVisible, KillTimer,
-    GetCursorPos, LoadCursorW, RegisterClassExW, SetCursor,
-    SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST,
+    BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowThreadProcessId, IsWindowVisible,
+    KillTimer, LoadCursorW, RegisterClassExW, SetCursor, SetForegroundWindow, SetTimer,
+    SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST,
     IDC_ARROW, IDC_SIZEALL, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
     SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_SHOW, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW,
     SW_HIDE, WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
@@ -70,12 +74,22 @@ use crate::theme::palette;
 // ---------------------------------------------------------------------------
 const MENU_W: f32 = 760.0;
 const MENU_H: f32 = 560.0;
-const SEARCH_TOP: f32 = 16.0;
-const SEARCH_H: f32 = 46.0;
-const LIST_TOP: f32 = 78.0;
-const FOOTER_H: f32 = 50.0;
-const ROW_H: f32 = 54.0;
+// 2026/27 visual guide tokens (theme.rs): 20px page margin, 4px spacing grid,
+// squircle icon tiles, grouped radii. Keep hit-tests in sync with paint().
+const MARGIN: f32 = crate::theme::PAGE_MARGIN;
+const SEARCH_TOP: f32 = MARGIN;
+const SEARCH_H: f32 = 48.0;
+const LIST_TOP: f32 = SEARCH_TOP + SEARCH_H + crate::theme::SPACE_LG;
+const LIST_BOTTOM_INSET: f32 = crate::theme::SPACE_MD;
+const FOOTER_H: f32 = 56.0;
+const ROW_H: f32 = 56.0;
 const HEADER_H: f32 = 28.0;
+const TILE_SIZE: f32 = crate::theme::ICON_TILE;
+const TILE_RADIUS: f32 = crate::theme::RADIUS_MD;
+const ICON_SIZE: f32 = crate::theme::ICON_INNER;
+const ACTION_PANEL_W: f32 = 280.0;
+const ACTION_ROW_H: f32 = 40.0;
+const ACTION_STEP: f32 = 44.0;
 const MAX_SCAN_DEPTH: usize = 5;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_START_ANIM: usize = 10;
@@ -152,6 +166,36 @@ impl AiProvider {
             Self::Copilot => "Copilot",
             Self::Gemini => "Gemini",
             Self::Claude => "Claude",
+        }
+    }
+
+    /// Brand tile color (white/accent_fg text stays legible on all four)
+    fn color(self) -> D2D1_COLOR_F {
+        match self {
+            Self::ChatGpt => D2D1_COLOR_F {
+                r: 0.063,
+                g: 0.639,
+                b: 0.498,
+                a: 1.0,
+            }, // #10A37F
+            Self::Copilot => D2D1_COLOR_F {
+                r: 0.145,
+                g: 0.392,
+                b: 0.812,
+                a: 1.0,
+            }, // #2564CF
+            Self::Gemini => D2D1_COLOR_F {
+                r: 0.294,
+                g: 0.522,
+                b: 1.0,
+                a: 1.0,
+            }, // #4B85FF
+            Self::Claude => D2D1_COLOR_F {
+                r: 0.851,
+                g: 0.467,
+                b: 0.341,
+                a: 1.0,
+            }, // #D97757
         }
     }
 
@@ -777,29 +821,34 @@ impl StartMenuState {
     }
 
     fn list_height(&self) -> f32 {
-        MENU_H - FOOTER_H - LIST_TOP - 10.0
+        MENU_H - FOOTER_H - LIST_TOP - LIST_BOTTOM_INSET
     }
 
     fn actions_width(&self) -> f32 {
-        if self.actions_open { 272.0 } else { 0.0 }
+        // Panel + its 12px gap from the list
+        if self.actions_open {
+            ACTION_PANEL_W + crate::theme::SPACE_MD
+        } else {
+            0.0
+        }
     }
 
     fn list_rect(&self) -> D2D_RECT_F {
         D2D_RECT_F {
-            left: 14.0,
+            left: MARGIN,
             top: LIST_TOP,
-            right: MENU_W - 14.0 - self.actions_width(),
-            bottom: MENU_H - FOOTER_H - 6.0,
+            right: MENU_W - MARGIN - self.actions_width(),
+            bottom: MENU_H - FOOTER_H - LIST_BOTTOM_INSET,
         }
     }
 
     fn actions_rect(&self) -> D2D_RECT_F {
-        let right = MENU_W - 14.0;
+        let right = MENU_W - MARGIN;
         D2D_RECT_F {
-            left: right - (self.actions_width() - 12.0).max(0.0),
+            left: right - ACTION_PANEL_W,
             top: LIST_TOP,
             right,
-            bottom: MENU_H - FOOTER_H - 6.0,
+            bottom: MENU_H - FOOTER_H - LIST_BOTTOM_INSET,
         }
     }
 
@@ -814,7 +863,7 @@ impl StartMenuState {
     fn row_positions(&self, from: usize) -> Vec<(usize, f32, f32)> {
         let mut out = Vec::new();
         let mut y = LIST_TOP;
-        let bottom = MENU_H - FOOTER_H - 6.0;
+        let bottom = MENU_H - FOOTER_H - LIST_BOTTOM_INSET;
         for (i, row) in self.rows.iter().enumerate().skip(from) {
             let h = Self::row_height(row);
             if y + h > bottom && !out.is_empty() {
@@ -921,6 +970,21 @@ impl StartMenuState {
             let recent_items: Vec<PaletteItem> = recent.iter().map(|&i| self.app_item(i)).collect();
             self.push_section("Recientes", &recent_items, &mut seen);
 
+            // Fijadas
+            if self.pinned_count > 0 {
+                let pinned: Vec<PaletteItem> =
+                    (0..self.pinned_count).map(|i| self.app_item(i)).collect();
+                self.push_section("Fijadas", &pinned, &mut seen);
+            }
+
+            // Aplicaciones (preview: first screenful right after pins/recents,
+            // so apps are visible without scrolling past AI + commands)
+            let preview: Vec<PaletteItem> = (0..self.all_apps.len())
+                .take(12)
+                .map(|i| self.app_item(i))
+                .collect();
+            self.push_section("Aplicaciones", &preview, &mut seen);
+
             // IA
             let ai_items: Vec<PaletteItem> = AiProvider::all()
                 .iter()
@@ -931,13 +995,6 @@ impl StartMenuState {
                 })
                 .collect();
             self.push_section("Inteligencia artificial", &ai_items, &mut seen);
-
-            // Fijadas
-            if self.pinned_count > 0 {
-                let pinned: Vec<PaletteItem> =
-                    (0..self.pinned_count).map(|i| self.app_item(i)).collect();
-                self.push_section("Fijadas", &pinned, &mut seen);
-            }
 
             // Comandos del sistema
             let cmds: Vec<PaletteItem> = [
@@ -956,10 +1013,10 @@ impl StartMenuState {
             .collect();
             self.push_section("Comandos del sistema", &cmds, &mut seen);
 
-            // Todas las aplicaciones
+            // Todas las aplicaciones (the rest, after the preview above)
             let all: Vec<PaletteItem> =
                 (0..self.all_apps.len()).map(|i| self.app_item(i)).collect();
-            self.push_section("Aplicaciones", &all, &mut seen);
+            self.push_section("Todas las aplicaciones", &all, &mut seen);
         } else {
             // Calculadora
             if let Some(calc) = eval_math_expr(&self.query) {
@@ -1087,11 +1144,11 @@ impl StartMenuState {
             FooterBtn::Restart,
             FooterBtn::Shutdown,
         ];
-        let btn_w = 34.0_f32;
-        let btn_h = 32.0_f32;
-        let gap = 4.0_f32;
+        let btn_w = 36.0_f32;
+        let btn_h = 36.0_f32;
+        let gap = crate::theme::SPACE_SM;
         let total_w = btns.len() as f32 * btn_w + (btns.len() - 1) as f32 * gap;
-        let start_x = MENU_W - 18.0 - total_w;
+        let start_x = MENU_W - MARGIN - total_w;
         let y = MENU_H - FOOTER_H + (FOOTER_H - btn_h) * 0.5;
 
         let mut out = [(FooterBtn::Settings, D2D_RECT_F::default()); 5];
@@ -1118,12 +1175,12 @@ impl StartMenuState {
         }
         if self.actions_open {
             let ar = self.actions_rect();
-            let mut y = ar.top + 40.0;
+            let mut y = ar.top + 42.0;
             for (i, _) in self.actions.iter().enumerate() {
-                if dip_x >= ar.left && dip_x <= ar.right && dip_y >= y && dip_y <= y + 38.0 {
+                if dip_x >= ar.left && dip_x <= ar.right && dip_y >= y && dip_y <= y + ACTION_ROW_H {
                     return Some(HitTarget::Action(i));
                 }
-                y += 42.0;
+                y += ACTION_STEP;
             }
             return None;
         }
@@ -1336,18 +1393,53 @@ impl StartMenuState {
                 let _ = self.rt.EndDraw(None, None);
                 return;
             };
+            // High-contrast foreground for use ON accent/brand fills.
+            // (surface_brush here was the bug: card_bg is ~5% white in dark mode -> invisible text)
+            let accent_fg = pal.accent_fg;
+            let Ok(accent_fg_brush) = self.rt.CreateSolidColorBrush(&accent_fg, None) else {
+                let _ = self.rt.EndDraw(None, None);
+                return;
+            };
+            // Always white on fixed saturated brand tiles (ChatGPT/Copilot/Gemini/Claude),
+            // regardless of the user's chosen accent preset luminance.
+            let brand_fg = D2D1_COLOR_F {
+                r: 0.98,
+                g: 0.99,
+                b: 1.0,
+                a: 1.0,
+            };
+            let Ok(brand_fg_brush) = self.rt.CreateSolidColorBrush(&brand_fg, None) else {
+                let _ = self.rt.EndDraw(None, None);
+                return;
+            };
+            let Ok(chatgpt_brush) = self.rt.CreateSolidColorBrush(&AiProvider::ChatGpt.color(), None) else {
+                let _ = self.rt.EndDraw(None, None);
+                return;
+            };
+            let Ok(copilot_brush) = self.rt.CreateSolidColorBrush(&AiProvider::Copilot.color(), None) else {
+                let _ = self.rt.EndDraw(None, None);
+                return;
+            };
+            let Ok(gemini_brush) = self.rt.CreateSolidColorBrush(&AiProvider::Gemini.color(), None) else {
+                let _ = self.rt.EndDraw(None, None);
+                return;
+            };
+            let Ok(claude_brush) = self.rt.CreateSolidColorBrush(&AiProvider::Claude.color(), None) else {
+                let _ = self.rt.EndDraw(None, None);
+                return;
+            };
 
-            // 1. Search bar pill
+            // 1. Search bar pill (2026/27: page margin, 48px tall, RADIUS_LG)
             let search_rect = D2D_RECT_F {
-                left: 14.0,
+                left: MARGIN,
                 top: SEARCH_TOP,
-                right: w - 14.0,
+                right: w - MARGIN,
                 bottom: SEARCH_TOP + SEARCH_H,
             };
             let search_rr = D2D1_ROUNDED_RECT {
                 rect: search_rect,
-                radiusX: 14.0,
-                radiusY: 14.0,
+                radiusX: crate::theme::RADIUS_LG,
+                radiusY: crate::theme::RADIUS_LG,
             };
             self.rt.FillRoundedRectangle(&search_rr, &surface_brush);
             self.rt.DrawRoundedRectangle(&search_rr, &border_brush, 1.0, None);
@@ -1357,19 +1449,29 @@ impl StartMenuState {
                 &self.icon_fmt,
                 "\u{E721}",
                 D2D_RECT_F {
-                    left: 24.0,
+                    left: MARGIN + crate::theme::SPACE_MD,
                     top: SEARCH_TOP,
-                    right: 48.0,
+                    right: MARGIN + crate::theme::SPACE_MD + crate::theme::SPACE_XXL,
                     bottom: SEARCH_TOP + SEARCH_H,
                 },
                 &accent_brush,
                 false,
             );
 
+            // Keyboard hint chips (right-aligned inside the search pill)
+            let hints = ["↵ Enter", "Tab", "Esc"];
+            let chip_gap = crate::theme::SPACE_SM;
+            let chip_total: f32 = hints
+                .iter()
+                .map(|hint| hint.chars().count() as f32 * 7.0 + 16.0)
+                .sum::<f32>()
+                + chip_gap * (hints.len() as f32 - 1.0);
+            let chips_x = w - MARGIN - crate::theme::SPACE_MD - chip_total;
+
             let text_rect = D2D_RECT_F {
-                left: 52.0,
+                left: MARGIN + crate::theme::SPACE_MD + crate::theme::SPACE_XXL + crate::theme::SPACE_SM,
                 top: SEARCH_TOP,
-                right: w - 185.0,
+                right: chips_x - crate::theme::SPACE_MD,
                 bottom: SEARCH_TOP + SEARCH_H,
             };
             if self.query.is_empty() {
@@ -1387,19 +1489,18 @@ impl StartMenuState {
             }
 
             // Keyboard hints inside the search pill (right side)
-            let hints = ["↵ Enter", "Tab", "Esc"];
-            let mut hx = w - 171.0;
+            let mut hx = chips_x;
             for hint in hints {
-                let chip_w = hint.chars().count() as f32 * 7.0 + 18.0;
+                let chip_w = hint.chars().count() as f32 * 7.0 + 16.0;
                 let chip = D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
                         left: hx,
-                        top: SEARCH_TOP + 11.0,
+                        top: SEARCH_TOP + (SEARCH_H - 24.0) * 0.5,
                         right: hx + chip_w,
-                        bottom: SEARCH_TOP + SEARCH_H - 11.0,
+                        bottom: SEARCH_TOP + (SEARCH_H - 24.0) * 0.5 + 24.0,
                     },
-                    radiusX: 7.0,
-                    radiusY: 7.0,
+                    radiusX: crate::theme::RADIUS_SM,
+                    radiusY: crate::theme::RADIUS_SM,
                 };
                 self.rt.FillRoundedRectangle(&chip, &footer_brush);
                 draw_text(
@@ -1410,7 +1511,7 @@ impl StartMenuState {
                     &muted_brush,
                     false,
                 );
-                hx += chip_w + 6.0;
+                hx += chip_w + chip_gap;
             }
 
             // 2. Palette list
@@ -1421,10 +1522,10 @@ impl StartMenuState {
                     &self.search_fmt,
                     "Sin resultados para esta búsqueda",
                     D2D_RECT_F {
-                        left: lr.left + 12.0,
-                        top: lr.top + 10.0,
+                        left: lr.left + crate::theme::SPACE_LG,
+                        top: lr.top + crate::theme::SPACE_MD,
                         right: lr.right,
-                        bottom: lr.top + 60.0,
+                        bottom: lr.top + 64.0,
                     },
                     &muted_brush,
                     true,
@@ -1438,9 +1539,9 @@ impl StartMenuState {
                                 &self.header_fmt,
                                 &label.to_uppercase(),
                                 D2D_RECT_F {
-                                    left: lr.left + 10.0,
+                                    left: lr.left + crate::theme::SPACE_LG,
                                     top: y,
-                                    right: lr.right - 8.0,
+                                    right: lr.right - crate::theme::SPACE_SM,
                                     bottom: y + row_h,
                                 },
                                 &muted_brush,
@@ -1450,10 +1551,10 @@ impl StartMenuState {
                         Row::Item(item_idx) => {
                             let item = &self.items[*item_idx];
                             let r = D2D_RECT_F {
-                                left: lr.left + 2.0,
-                                top: y + 2.0,
-                                right: lr.right - 2.0,
-                                bottom: y + row_h - 2.0,
+                                left: lr.left + crate::theme::SPACE_XS,
+                                top: y + 3.0,
+                                right: lr.right - crate::theme::SPACE_XS,
+                                bottom: y + row_h - 3.0,
                             };
                             let is_hovered = self.hovered == Some(HitTarget::PaletteItem(*item_idx));
                             let is_selected = *item_idx == self.selected_idx;
@@ -1461,8 +1562,8 @@ impl StartMenuState {
                             if is_selected || is_hovered {
                                 let rr = D2D1_ROUNDED_RECT {
                                     rect: r,
-                                    radiusX: 10.0,
-                                    radiusY: 10.0,
+                                    radiusX: crate::theme::RADIUS_MD,
+                                    radiusY: crate::theme::RADIUS_MD,
                                 };
                                 self.rt.FillRoundedRectangle(&rr, &hover_brush);
                                 if is_selected {
@@ -1471,9 +1572,9 @@ impl StartMenuState {
                                     let bar = D2D1_ROUNDED_RECT {
                                         rect: D2D_RECT_F {
                                             left: r.left,
-                                            top: r.top + 10.0,
+                                            top: r.top + crate::theme::SPACE_MD,
                                             right: r.left + 3.0,
-                                            bottom: r.bottom - 10.0,
+                                            bottom: r.bottom - crate::theme::SPACE_MD,
                                         },
                                         radiusX: 1.5,
                                         radiusY: 1.5,
@@ -1482,18 +1583,18 @@ impl StartMenuState {
                                 }
                             }
 
-                            // Tile (icon / glyph / initials)
-                            let tile_x = r.left + 10.0;
-                            let tile_y = r.top + (r.bottom - r.top - 38.0) * 0.5;
+                            // Tile (squircle icon tile / glyph / initials)
+                            let tile_x = r.left + crate::theme::SPACE_MD;
+                            let tile_y = r.top + (r.bottom - r.top - TILE_SIZE) * 0.5;
                             let tile = D2D1_ROUNDED_RECT {
                                 rect: D2D_RECT_F {
                                     left: tile_x,
                                     top: tile_y,
-                                    right: tile_x + 38.0,
-                                    bottom: tile_y + 38.0,
+                                    right: tile_x + TILE_SIZE,
+                                    bottom: tile_y + TILE_SIZE,
                                 },
-                                radiusX: 10.0,
-                                radiusY: 10.0,
+                                radiusX: TILE_RADIUS,
+                                radiusY: TILE_RADIUS,
                             };
                             let tile_rect = tile.rect;
                             match &item.kind {
@@ -1501,13 +1602,14 @@ impl StartMenuState {
                                     let app = &self.all_apps[*app_idx];
                                     if let Some(Some(bmp)) = self.bitmaps.get(&app.path) {
                                         self.rt.FillRoundedRectangle(&tile, &surface_brush);
+                                        let icon_inset = (TILE_SIZE - ICON_SIZE) * 0.5;
                                         self.rt.DrawBitmap(
                                             bmp,
                                             Some(&D2D_RECT_F {
-                                                left: tile_x + 5.0,
-                                                top: tile_y + 5.0,
-                                                right: tile_x + 33.0,
-                                                bottom: tile_y + 33.0,
+                                                left: tile_x + icon_inset,
+                                                top: tile_y + icon_inset,
+                                                right: tile_x + icon_inset + ICON_SIZE,
+                                                bottom: tile_y + icon_inset + ICON_SIZE,
                                             }),
                                             1.0,
                                             D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
@@ -1539,7 +1641,7 @@ impl StartMenuState {
                                         &self.icon_fmt,
                                         "\u{E8EF}",
                                         tile_rect,
-                                        &surface_brush,
+                                        &accent_fg_brush,
                                         false,
                                     );
                                 }
@@ -1560,13 +1662,19 @@ impl StartMenuState {
                                     );
                                 }
                                 ItemKind::Ai(provider) => {
-                                    self.rt.FillRoundedRectangle(&tile, &accent_brush);
+                                    let provider_brush = match provider {
+                                        AiProvider::ChatGpt => &chatgpt_brush,
+                                        AiProvider::Copilot => &copilot_brush,
+                                        AiProvider::Gemini => &gemini_brush,
+                                        AiProvider::Claude => &claude_brush,
+                                    };
+                                    self.rt.FillRoundedRectangle(&tile, provider_brush);
                                     draw_text(
                                         &self.rt,
                                         &self.avatar_fmt,
                                         provider.tile(),
                                         tile_rect,
-                                        &surface_brush,
+                                        &brand_fg_brush,
                                         false,
                                     );
                                 }
@@ -1583,17 +1691,17 @@ impl StartMenuState {
                                 }
                             }
 
-                            // Title + subtitle
-                            let text_x = tile_x + 38.0 + 12.0;
+                            // Title + subtitle (12px tile gap, 8px text inset)
+                            let text_x = tile_x + TILE_SIZE + crate::theme::SPACE_MD;
                             draw_text(
                                 &self.rt,
                                 &self.title_fmt,
                                 &item.title,
                                 D2D_RECT_F {
                                     left: text_x,
-                                    top: r.top + 5.0,
-                                    right: r.right - 34.0,
-                                    bottom: r.top + 27.0,
+                                    top: r.top + crate::theme::SPACE_SM,
+                                    right: r.right - 36.0,
+                                    bottom: r.top + 28.0,
                                 },
                                 &fg_brush,
                                 true,
@@ -1604,9 +1712,9 @@ impl StartMenuState {
                                 &item.subtitle,
                                 D2D_RECT_F {
                                     left: text_x,
-                                    top: r.top + 27.0,
-                                    right: r.right - 34.0,
-                                    bottom: r.bottom - 4.0,
+                                    top: r.top + 28.0,
+                                    right: r.right - 36.0,
+                                    bottom: r.bottom - crate::theme::SPACE_SM,
                                 },
                                 &muted_brush,
                                 true,
@@ -1619,9 +1727,9 @@ impl StartMenuState {
                                     &self.icon_fmt,
                                     "\u{E76C}",
                                     D2D_RECT_F {
-                                        left: r.right - 30.0,
+                                        left: r.right - 32.0,
                                         top: r.top,
-                                        right: r.right - 6.0,
+                                        right: r.right - crate::theme::SPACE_SM,
                                         bottom: r.bottom,
                                     },
                                     &muted_brush,
@@ -1647,13 +1755,13 @@ impl StartMenuState {
                     let ty = lr.top + (scrolled / max_scroll) * (view_h - thumb_h);
                     let sb_rr = D2D1_ROUNDED_RECT {
                         rect: D2D_RECT_F {
-                            left: lr.right + 2.0,
+                            left: lr.right + crate::theme::SPACE_XS,
                             top: ty,
-                            right: lr.right + 5.5,
+                            right: lr.right + crate::theme::SPACE_SM,
                             bottom: ty + thumb_h,
                         },
-                        radiusX: 1.75,
-                        radiusY: 1.75,
+                        radiusX: 2.0,
+                        radiusY: 2.0,
                     };
                     self.rt.FillRoundedRectangle(&sb_rr, &muted_brush);
                 }
@@ -1661,19 +1769,10 @@ impl StartMenuState {
 
             // 3. Actions pane (Tab / right click)
             if self.actions_open {
-                let ar = self.actions_rect();
-                // Recompute the panel rect: full column minus its own padding
-                let panel_w = ar.right - ar.left;
-                let _ = panel_w;
                 let panel = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: MENU_W - 14.0 - 260.0,
-                        top: LIST_TOP,
-                        right: MENU_W - 14.0,
-                        bottom: MENU_H - FOOTER_H - 6.0,
-                    },
-                    radiusX: 12.0,
-                    radiusY: 12.0,
+                    rect: self.actions_rect(),
+                    radiusX: crate::theme::RADIUS_LG,
+                    radiusY: crate::theme::RADIUS_LG,
                 };
                 self.rt.FillRoundedRectangle(&panel, &surface_brush);
                 self.rt.DrawRoundedRectangle(&panel, &border_brush, 1.0, None);
@@ -1683,30 +1782,30 @@ impl StartMenuState {
                     &self.header_fmt,
                     "ACCIONES",
                     D2D_RECT_F {
-                        left: panel.rect.left + 14.0,
-                        top: panel.rect.top + 8.0,
-                        right: panel.rect.right - 10.0,
-                        bottom: panel.rect.top + 32.0,
+                        left: panel.rect.left + crate::theme::SPACE_LG,
+                        top: panel.rect.top + crate::theme::SPACE_MD,
+                        right: panel.rect.right - crate::theme::SPACE_MD,
+                        bottom: panel.rect.top + 36.0,
                     },
                     &muted_brush,
                     true,
                 );
 
-                let mut y = panel.rect.top + 40.0;
+                let mut y = panel.rect.top + 42.0;
                 for (i, action) in self.actions.clone().iter().enumerate() {
                     let rect = D2D_RECT_F {
-                        left: panel.rect.left + 8.0,
+                        left: panel.rect.left + crate::theme::SPACE_SM,
                         top: y,
-                        right: panel.rect.right - 8.0,
-                        bottom: y + 38.0,
+                        right: panel.rect.right - crate::theme::SPACE_SM,
+                        bottom: y + ACTION_ROW_H,
                     };
                     let is_hovered = self.hovered == Some(HitTarget::Action(i));
                     let is_selected = i == self.action_selected;
                     if is_selected || is_hovered {
                         let rr = D2D1_ROUNDED_RECT {
                             rect,
-                            radiusX: 9.0,
-                            radiusY: 9.0,
+                            radiusX: crate::theme::RADIUS_SM + 2.0,
+                            radiusY: crate::theme::RADIUS_SM + 2.0,
                         };
                         self.rt.FillRoundedRectangle(&rr, &hover_brush);
                         if is_selected {
@@ -1718,15 +1817,15 @@ impl StartMenuState {
                         &self.title_fmt,
                         action,
                         D2D_RECT_F {
-                            left: rect.left + 10.0,
+                            left: rect.left + crate::theme::SPACE_MD,
                             top: rect.top,
-                            right: rect.right - 8.0,
+                            right: rect.right - crate::theme::SPACE_SM,
                             bottom: rect.bottom,
                         },
                         &fg_brush,
                         true,
                     );
-                    y += 42.0;
+                    y += ACTION_STEP;
                 }
             }
 
@@ -1749,13 +1848,13 @@ impl StartMenuState {
                 None,
             );
 
-            let av_cx = 32.0_f32;
+            let av_cx = MARGIN + 14.0;
             let av_cy = footer_y + FOOTER_H * 0.5;
             self.rt.FillEllipse(
                 &D2D1_ELLIPSE {
                     point: D2D_POINT_2F { x: av_cx, y: av_cy },
-                    radiusX: 13.0,
-                    radiusY: 13.0,
+                    radiusX: 14.0,
+                    radiusY: 14.0,
                 },
                 &accent_brush,
             );
@@ -1771,12 +1870,12 @@ impl StartMenuState {
                 &self.avatar_fmt,
                 &initial,
                 D2D_RECT_F {
-                    left: av_cx - 13.0,
-                    top: av_cy - 13.0,
-                    right: av_cx + 13.0,
-                    bottom: av_cy + 13.0,
+                    left: av_cx - 14.0,
+                    top: av_cy - 14.0,
+                    right: av_cx + 14.0,
+                    bottom: av_cy + 14.0,
                 },
-                &surface_brush,
+                &accent_fg_brush,
                 false,
             );
 
@@ -1785,10 +1884,10 @@ impl StartMenuState {
                 &self.subtitle_fmt,
                 &self.username,
                 D2D_RECT_F {
-                    left: 52.0,
-                    top: footer_y + 5.0,
-                    right: 150.0,
-                    bottom: footer_y + 24.0,
+                    left: MARGIN + 36.0,
+                    top: footer_y + (FOOTER_H - 20.0) * 0.5,
+                    right: 170.0,
+                    bottom: footer_y + (FOOTER_H - 20.0) * 0.5 + 20.0,
                 },
                 &fg_brush,
                 true,
@@ -1813,9 +1912,9 @@ impl StartMenuState {
                 &self.subtitle_fmt,
                 &center_text,
                 D2D_RECT_F {
-                    left: 160.0,
+                    left: 180.0,
                     top: footer_y,
-                    right: w - 210.0,
+                    right: w - MARGIN - 212.0 - crate::theme::SPACE_LG,
                     bottom: h,
                 },
                 center_brush,
@@ -1828,8 +1927,8 @@ impl StartMenuState {
                 if is_hov || is_pending {
                     let rr = D2D1_ROUNDED_RECT {
                         rect: r,
-                        radiusX: 7.0,
-                        radiusY: 7.0,
+                        radiusX: crate::theme::RADIUS_SM + 2.0,
+                        radiusY: crate::theme::RADIUS_SM + 2.0,
                     };
                     let b = if btn.destructive() || is_pending {
                         &danger_brush
@@ -2040,7 +2139,7 @@ unsafe extern "system" fn start_wndproc(
                         let dip_x = px / sc;
                         let dip_y = py / sc;
                         // Drag the palette by its search bar (header area)
-                        if (14.0..=MENU_W - 14.0).contains(&dip_x)
+                        if (MARGIN..=MENU_W - MARGIN).contains(&dip_x)
                             && (SEARCH_TOP..=SEARCH_TOP + SEARCH_H).contains(&dip_y)
                         {
                             let mut cur = POINT::default();
@@ -2077,33 +2176,34 @@ unsafe extern "system" fn start_wndproc(
                             st.custom_pos = Some((st.target_x, st.target_y));
                             save_palette_pos((st.target_x, st.target_y));
                             was_dragging = true;
-                        }
-                        match st.hit_test(px / sc, py / sc) {
-                            Some(HitTarget::PaletteItem(idx)) => {
-                                st.selected_idx = idx;
-                                st.pending_power = None;
-                                launch = Some(idx);
-                            }
-                            Some(HitTarget::Action(idx)) => {
-                                run_action_idx = Some(idx);
-                            }
-                            Some(HitTarget::Footer(btn)) => {
-                                if btn.destructive() && st.pending_power != Some(btn) {
-                                    st.pending_power = Some(btn);
-                                    st.status = Some(format!(
-                                        "Pulsa de nuevo para confirmar: {}",
-                                        btn.label()
-                                    ));
-                                    st.request_paint();
-                                } else {
+                        } else {
+                            match st.hit_test(px / sc, py / sc) {
+                                Some(HitTarget::PaletteItem(idx)) => {
+                                    st.selected_idx = idx;
                                     st.pending_power = None;
-                                    footer_act = Some(btn);
+                                    launch = Some(idx);
                                 }
-                            }
-                            None => {
-                                if st.pending_power.is_some() {
-                                    st.pending_power = None;
-                                    st.request_paint();
+                                Some(HitTarget::Action(idx)) => {
+                                    run_action_idx = Some(idx);
+                                }
+                                Some(HitTarget::Footer(btn)) => {
+                                    if btn.destructive() && st.pending_power != Some(btn) {
+                                        st.pending_power = Some(btn);
+                                        st.status = Some(format!(
+                                            "Pulsa de nuevo para confirmar: {}",
+                                            btn.label()
+                                        ));
+                                        st.request_paint();
+                                    } else {
+                                        st.pending_power = None;
+                                        footer_act = Some(btn);
+                                    }
+                                }
+                                None => {
+                                    if st.pending_power.is_some() {
+                                        st.pending_power = None;
+                                        st.request_paint();
+                                    }
                                 }
                             }
                         }
@@ -2764,7 +2864,25 @@ pub fn toggle(
         unsafe {
             let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, px_w, px_h, SWP_SHOWWINDOW);
             let _ = ShowWindow(hwnd, SW_SHOW);
+            // Keyboard focus fix: plain SetForegroundWindow is often denied by the
+            // foreground lock when triggered from the LL keyboard hook / NOACTIVATE
+            // bar. Temporarily attach to the foreground thread's input queue.
+            let fg = GetForegroundWindow();
+            let fg_thread = if fg.is_invalid() {
+                0
+            } else {
+                GetWindowThreadProcessId(fg, None)
+            };
+            let cur_thread = GetCurrentThreadId();
+            let attached = fg_thread != 0
+                && fg_thread != cur_thread
+                && AttachThreadInput(cur_thread, fg_thread, true).as_bool();
+            let _ = BringWindowToTop(hwnd);
             let _ = SetForegroundWindow(hwnd);
+            let _ = SetFocus(hwnd);
+            if attached {
+                let _ = AttachThreadInput(cur_thread, fg_thread, false);
+            }
             SetTimer(hwnd, TIMER_START_ANIM, 8, None);
             let _ = InvalidateRect(hwnd, None, false);
         }
