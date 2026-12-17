@@ -31,6 +31,41 @@ impl BackdropMaterial {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+pub enum AccentPreset {
+    Windows,
+    FluentBlue,
+    Emerald,
+    Violet,
+    Amber,
+    Monochrome,
+}
+
+impl AccentPreset {
+    pub fn all() -> [Self; 6] {
+        [
+            Self::Windows,
+            Self::FluentBlue,
+            Self::Emerald,
+            Self::Violet,
+            Self::Amber,
+            Self::Monochrome,
+        ]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Windows => "Windows",
+            Self::FluentBlue => "Azul",
+            Self::Emerald => "Esmeralda",
+            Self::Violet => "Violeta",
+            Self::Amber => "Ámbar",
+            Self::Monochrome => "Neutro",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum BarMode {
     Floating,
     Edge,
@@ -46,6 +81,7 @@ pub struct ModulesConfig {
     pub network: bool,
     pub battery: bool,
     pub clock: bool,
+    pub show_desktop: bool,
 }
 
 impl Default for ModulesConfig {
@@ -58,11 +94,12 @@ impl Default for ModulesConfig {
             network: true,
             battery: true,
             clock: true,
+            show_desktop: true,
         }
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PinnedApp {
     pub name: String,
@@ -73,8 +110,9 @@ pub struct PinnedApp {
 #[serde(default)]
 pub struct Config {
     pub material: BackdropMaterial,
+    pub accent: AccentPreset,
     pub mode: BarMode,
-    /// Height in logical pixels (compact by default: 36px)
+    /// Height in logical pixels (4px grid: 36 / 40 / 44)
     pub height: i32,
     /// Bottom margin in logical pixels when in Floating mode
     pub floating_margin: i32,
@@ -92,22 +130,14 @@ pub struct Config {
     pub pinned: Vec<PinnedApp>,
 }
 
-impl Default for PinnedApp {
-    fn default() -> Self {
-        Self {
-            name: String::new(),
-            exe_path: String::new(),
-        }
-    }
-}
-
 impl Default for Config {
     fn default() -> Self {
         Self {
             material: BackdropMaterial::Acrylic,
+            accent: AccentPreset::Windows,
             mode: BarMode::Floating,
-            height: 42,
-            floating_margin: 10,
+            height: 40,
+            floating_margin: 8,
             corner_radius: 12.0,
             compact_width: true,
             auto_hide: false,
@@ -131,10 +161,14 @@ impl Config {
 
     pub fn load() -> Self {
         let path = Self::config_path();
-        if let Ok(content) = fs::read_to_string(&path) {
-            if let Ok(cfg) = toml::from_str::<Config>(&content) {
-                return cfg;
+        if path.exists() {
+            if let Ok(content) = fs::read_to_string(&path) {
+                if let Ok(cfg) = toml::from_str::<Config>(&content) {
+                    return cfg;
+                }
             }
+            // Preserve invalid user config file on disk instead of overwriting it silently
+            return Self::default();
         }
         let cfg = Self::default();
         let _ = cfg.save();

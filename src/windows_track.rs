@@ -143,10 +143,12 @@ pub fn get_window_exe_path(hwnd: HWND) -> String {
     }
 }
 
+type WinTuple = (HWND, String, String, bool);
+
 struct EnumCtx {
     own_hwnd: HWND,
     foreground: HWND,
-    windows: Vec<(HWND, String, String, bool)>,
+    windows: Vec<WinTuple>,
 }
 
 unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -179,7 +181,7 @@ pub fn collect_app_items(own_hwnd: HWND, pinned: &[PinnedApp]) -> Vec<AppItem> {
     }
 
     // Group open windows by lowercase exe_path (or HWND if exe_path is empty)
-    let mut groups: Vec<(String, Vec<(HWND, String, String, bool)>)> = Vec::new();
+    let mut groups: Vec<(String, Vec<WinTuple>)> = Vec::new();
     for win in ctx.windows {
         let key = if !win.2.is_empty() {
             win.2.to_lowercase()
@@ -226,7 +228,7 @@ pub fn collect_app_items(own_hwnd: HWND, pinned: &[PinnedApp]) -> Vec<AppItem> {
     }
 
     // 2. Remaining open unpinned app groups in STABLE first-seen order (never jumps on focus!)
-    let mut unpinned_map: HashMap<String, Vec<(HWND, String, String, bool)>> = HashMap::new();
+    let mut unpinned_map: HashMap<String, Vec<WinTuple>> = HashMap::new();
     for (key, list) in groups {
         if !consumed_keys.contains(&key) {
             unpinned_map.insert(key, list);

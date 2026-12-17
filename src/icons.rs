@@ -133,10 +133,12 @@ unsafe fn hbitmap_to_premultiplied_bgra(hbm: HBITMAP) -> Option<IconRgba> {
     }
     // IShellItemImageFactory returns already-premultiplied 32-bit BGRA; only premultiply if straight alpha is detected.
     let needs_premultiply = pixels
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .any(|px| px[0] > px[3] || px[1] > px[3] || px[2] > px[3]);
     if needs_premultiply {
-        for px in pixels.chunks_exact_mut(4) {
+        for px in pixels.as_chunks_mut::<4>().0 {
             let a = px[3] as u32;
             px[0] = ((px[0] as u32 * a + 127) / 255) as u8;
             px[1] = ((px[1] as u32 * a + 127) / 255) as u8;
@@ -316,7 +318,7 @@ pub fn hicon_to_premultiplied_bgra(hicon: HICON) -> Option<IconRgba> {
                 return None;
             }
 
-            let has_alpha = pixels.chunks_exact(4).any(|px| px[3] != 0);
+            let has_alpha = pixels.as_chunks::<4>().0.iter().any(|px| px[3] != 0);
             if !has_alpha && !hbm_mask.is_invalid() {
                 // Read transparency mask so non-alpha icons don't get black boxes
                 let mut mask_pixels = vec![0u8; (width * height * 4) as usize];
@@ -333,8 +335,10 @@ pub fn hicon_to_premultiplied_bgra(hicon: HICON) -> Option<IconRgba> {
                 SelectObject(hdc, old_m);
                 if m_lines != 0 {
                     for (px, mpx) in pixels
-                        .chunks_exact_mut(4)
-                        .zip(mask_pixels.chunks_exact(4))
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .zip(mask_pixels.as_chunks::<4>().0.iter())
                     {
                         if mpx[0] == 0 {
                             px[3] = 255;
@@ -349,10 +353,12 @@ pub fn hicon_to_premultiplied_bgra(hicon: HICON) -> Option<IconRgba> {
             } else if has_alpha {
                 // Only premultiply if straight alpha is detected (avoids darkening already-premultiplied Shell icons)
                 let needs_premultiply = pixels
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .any(|px| px[0] > px[3] || px[1] > px[3] || px[2] > px[3]);
                 if needs_premultiply {
-                    for px in pixels.chunks_exact_mut(4) {
+                    for px in pixels.as_chunks_mut::<4>().0 {
                         let a = px[3] as u32;
                         px[0] = ((px[0] as u32 * a + 127) / 255) as u8;
                         px[1] = ((px[1] as u32 * a + 127) / 255) as u8;

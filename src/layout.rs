@@ -14,6 +14,7 @@ pub enum ElementKind {
     Network,
     Battery,
     Clock,
+    ShowDesktop,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -42,7 +43,7 @@ pub fn compute_layout(
     container_height: f32,
 ) -> ComputedLayout {
     let mut tree: TaffyTree<ElementKind> = TaffyTree::new();
-    let pad_x = 10.0_f32;
+    let pad_x = 12.0_f32;
     let pad_y = 4.0_f32;
     let item_h = (container_height - pad_y * 2.0).max(26.0);
     let icon_btn_w = (item_h + 4.0).clamp(32.0, 38.0);
@@ -175,6 +176,21 @@ pub fn compute_layout(
         }
     }
 
+    if cfg.modules.show_desktop {
+        if let Ok(n) = tree.new_leaf_with_context(
+            Style {
+                size: Size {
+                    width: length(16.0_f32),
+                    height: length(container_height),
+                },
+                ..Default::default()
+            },
+            ElementKind::ShowDesktop,
+        ) {
+            right_children.push(n);
+        }
+    }
+
     let mut root_children = Vec::new();
 
     if !left_children.is_empty() {
@@ -240,6 +256,8 @@ pub fn compute_layout(
         JustifyContent::SpaceBetween
     };
 
+    let pad_right = if cfg.modules.show_desktop { 0.0_f32 } else { pad_x };
+
     // First pass: measure natural compact content width
     let Ok(measure_root) = tree.new_with_children(
         Style {
@@ -249,7 +267,7 @@ pub fn compute_layout(
             justify_content: Some(justify),
             padding: Rect {
                 left: length(pad_x),
-                right: length(pad_x),
+                right: length(pad_right),
                 top: length(pad_y),
                 bottom: length(pad_y),
             },
@@ -283,7 +301,7 @@ pub fn compute_layout(
             justify_content: Some(justify),
             padding: Rect {
                 left: length(pad_x),
-                right: length(pad_x),
+                right: length(pad_right),
                 top: length(pad_y),
                 bottom: length(pad_y),
             },

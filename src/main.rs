@@ -1,6 +1,8 @@
 #![windows_subsystem = "windows"]
+#![allow(clippy::missing_const_for_thread_local)]
 
 mod backdrop;
+mod calendar;
 mod config;
 mod icons;
 mod layout;
@@ -10,6 +12,7 @@ mod settings_ui;
 mod start_menu;
 mod system_info;
 mod taskbar_native;
+mod theme;
 mod tooltip;
 mod tray;
 mod windows_track;
@@ -23,7 +26,9 @@ use windows::core::w;
 use windows::Win32::Foundation::{
     GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
-use windows::Win32::Graphics::Gdi::InvalidateRect;
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, InvalidateRect, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
@@ -42,7 +47,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     UnhookWindowsHookEx, CS_HREDRAW, CS_VREDRAW, EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY,
     EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, HHOOK, HWND_TOPMOST,
     IDC_ARROW, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOSIZE,
-    WH_KEYBOARD_LL, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLOSE, WM_DESTROY,
+    SWP_SHOWWINDOW, WH_KEYBOARD_LL, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLOSE, WM_DESTROY,
     WM_DISPLAYCHANGE, WM_ENDSESSION, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONUP,
     WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_PAINT, WM_RBUTTONUP,
     WM_SETTINGCHANGE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
@@ -54,12 +59,22 @@ use layout::{compute_layout, hit_test, ComputedLayout, ElementKind};
 use menu::{show_context_menu, MenuAction};
 use renderer::{BarAnimState, Renderer};
 use system_info::{
-    adjust_volume, open_calendar_center, open_quick_settings, open_uri,
-    poll_system_snapshot, toggle_volume_mute, SystemSnapshot,
+    adjust_volume, open_quick_settings, open_uri, poll_system_snapshot, show_desktop,
+    toggle_volume_mute, SystemSnapshot,
 };
 use taskbar_native::{hide_native_taskbar, restore_native_taskbar, AppBarGuard};
 use tray::toggle_system_tray;
 use windows_track::{activate_app_item, close_window, collect_app_items, launch_exe, AppItem};
+
+type StartToggleInfo = (
+    i32,
+    i32,
+    i32,
+    config::BackdropMaterial,
+    config::AccentPreset,
+    bool,
+    Vec<PinnedApp>,
+);
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_APPBAR_CALLBACK: u32 = WM_APP + 1;
@@ -72,6 +87,7 @@ const TIMER_AUTOHIDE_ID: usize = 3;
 const VK_MASK_KEY: u16 = 0xE8; // Unassigned virtual key to suppress native Start on solo Win tap
 
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
+static REFRESH_PENDING: AtomicBool = AtomicBool::new(false);
 static WIN_DOWN: AtomicBool = AtomicBool::new(false);
 static WIN_COMBO_USED: AtomicBool = AtomicBool::new(false);
 
@@ -102,6 +118,7 @@ struct AppState {
     hide_progress: f32,
     mouse_away_since: Option<Instant>,
     menu_open: bool,
+    cleaned_up: bool,
     hooks: Vec<HWINEVENTHOOK>,
     kb_hook: Option<HHOOK>,
 }
@@ -140,7 +157,7 @@ impl AppState {
         }
         self.status_ticks = self.status_ticks.wrapping_add(1);
         // Check background tray count every 3 seconds so `^` auto-hides/shows cleanly with ~0% CPU
-        let tray_cnt = if self.cfg.modules.system_tray && (self.status_ticks % 3 == 0) {
+        let tray_cnt = if self.cfg.modules.system_tray && self.status_ticks.is_multiple_of(3) {
             tray::count_active_tray_apps()
         } else {
             self.sys.tray_count
@@ -170,16 +187,17 @@ impl AppState {
             ElementKind::Start => "Inicio".to_string(),
             ElementKind::App(idx) => {
                 if let Some(app) = self.apps.get(idx) {
+                    let clean_name = clean_app_display_name(app);
                     if app.all_hwnds.len() > 1 {
-                        format!("{} ({})", app.title, app.all_hwnds.len())
+                        format!("{} ({})", clean_name, app.all_hwnds.len())
                     } else {
-                        app.title.clone()
+                        clean_name
                     }
                 } else {
                     String::new()
                 }
             }
-            ElementKind::SystemTray => format!("Bandeja ({})", self.sys.tray_count),
+            ElementKind::SystemTray => String::new(),
             ElementKind::Volume => {
                 if self.sys.volume.muted || self.sys.volume.percent == 0 {
                     "Silenciado".to_string()
@@ -203,6 +221,7 @@ impl AppState {
                 }
             }
             ElementKind::Clock => format!("{}  ·  {}", self.sys.time_str, self.sys.date_str),
+            ElementKind::ShowDesktop => "Mostrar escritorio".to_string(),
             ElementKind::Separator => String::new(),
         };
 
@@ -222,8 +241,9 @@ impl AppState {
     fn apply_theme_and_backdrop(&mut self) {
         self.dark = backdrop::is_dark_mode();
         backdrop::apply_backdrop(self.hwnd, self.cfg.material, self.cfg.mode, self.dark);
-        start_menu::sync_theme(self.cfg.material, self.dark);
+        start_menu::sync_theme(self.cfg.material, self.cfg.accent, self.dark);
         tray::sync_theme(self.cfg.material, self.dark);
+        calendar::sync_theme(self.cfg.material, self.cfg.accent, self.dark);
     }
 
     fn relayout_and_reposition(&mut self) {
@@ -334,8 +354,8 @@ impl AppState {
         if !self.cfg.auto_hide {
             return;
         }
-        // Never hide while TinyStart, System Tray, or Context Menu is open
-        if self.menu_open || start_menu::is_open() || tray::is_open() {
+        // Never hide while TinyStart, System Tray, Calendar, or Context Menu is open
+        if self.menu_open || start_menu::is_open() || tray::is_open() || calendar::is_open() {
             self.mouse_away_since = None;
             if self.bar_hidden {
                 self.bar_hidden = false;
@@ -347,8 +367,17 @@ impl AppState {
         let mut pt = POINT::default();
         unsafe {
             let _ = GetCursorPos(&mut pt);
-            let screen_h = GetSystemMetrics(SM_CYSCREEN);
-            let near_bottom = pt.y >= screen_h - 3;
+            let hmon = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let mon_bottom = if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                mi.rcMonitor.bottom
+            } else {
+                GetSystemMetrics(SM_CYSCREEN)
+            };
+            let near_bottom = pt.y >= mon_bottom - 6;
             let over_bar = pt.x >= self.win_x - 8
                 && pt.x <= self.win_x + self.win_w_px + 8
                 && pt.y >= self.base_y - 12;
@@ -377,7 +406,7 @@ impl AppState {
         let now = Instant::now();
         let dt = now.duration_since(self.last_anim_tick).as_secs_f32().clamp(0.001, 0.05);
         self.last_anim_tick = now;
-        let mut keep_going = self.anim.step(dt, &self.layout, self.hovered);
+        let mut keep_going = self.anim.step(dt, &self.layout, &self.apps, self.hovered);
 
         // Smooth auto-hide vertical slide animation
         let target_hide = if self.cfg.auto_hide && self.bar_hidden {
@@ -404,7 +433,7 @@ impl AppState {
                     self.win_y,
                     0,
                     0,
-                    SWP_NOSIZE | SWP_NOACTIVATE,
+                    SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
                 );
             }
         }
@@ -452,6 +481,7 @@ impl AppState {
                     "network" => self.cfg.modules.network = !self.cfg.modules.network,
                     "battery" => self.cfg.modules.battery = !self.cfg.modules.battery,
                     "clock" => self.cfg.modules.clock = !self.cfg.modules.clock,
+                    "show_desktop" => self.cfg.modules.show_desktop = !self.cfg.modules.show_desktop,
                     _ => {}
                 }
                 self.relayout_and_reposition();
@@ -509,6 +539,10 @@ impl AppState {
     }
 
     fn cleanup(&mut self) {
+        if self.cleaned_up {
+            return;
+        }
+        self.cleaned_up = true;
         unsafe {
             let _ = KillTimer(self.hwnd, TIMER_STATUS_ID);
             let _ = KillTimer(self.hwnd, TIMER_ANIM_ID);
@@ -540,11 +574,18 @@ unsafe extern "system" fn win_event_proc(
     if id_object != 0 || hwnd.is_invalid() {
         return;
     }
+    // Zero-frame suppression: if Explorer tries to show Shell_TrayWnd, disable & hide immediately!
+    if taskbar_native::is_native_tray_hwnd(hwnd) {
+        taskbar_native::suppress_tray_hwnd_now(hwnd);
+        return;
+    }
     let main_raw = MAIN_HWND.load(Ordering::Relaxed);
-    if main_raw != 0 {
+    if main_raw != 0 && !REFRESH_PENDING.swap(true, Ordering::AcqRel) {
         let main_hwnd = HWND(main_raw as *mut std::ffi::c_void);
         if hwnd != main_hwnd {
             let _ = PostMessageW(main_hwnd, WM_REFRESH_WINDOWS, WPARAM(0), LPARAM(0));
+        } else {
+            REFRESH_PENDING.store(false, Ordering::Release);
         }
     }
 }
@@ -643,6 +684,37 @@ fn install_win_event_hooks() -> Vec<HWINEVENTHOOK> {
     hooks
 }
 
+fn clean_app_display_name(app: &AppItem) -> String {
+    if !app.exe_path.is_empty() {
+        if let Some(stem) = std::path::Path::new(&app.exe_path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+        {
+            return match stem.to_lowercase().as_str() {
+                "windowsterminal" | "wt" => "Terminal".to_string(),
+                "code" => "VS Code".to_string(),
+                "msedge" => "Edge".to_string(),
+                "chrome" => "Chrome".to_string(),
+                "brave" => "Brave".to_string(),
+                "firefox" => "Firefox".to_string(),
+                "explorer" => "Explorador".to_string(),
+                "notepad" => "Bloc de notas".to_string(),
+                "spotify" => "Spotify".to_string(),
+                "discord" => "Discord".to_string(),
+                "arke" => "Arke".to_string(),
+                other => {
+                    let mut chars = other.chars();
+                    match chars.next() {
+                        Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                        None => app.title.clone(),
+                    }
+                }
+            };
+        }
+    }
+    app.title.clone()
+}
+
 fn loword(val: usize) -> i16 {
     (val & 0xFFFF) as i16
 }
@@ -673,6 +745,7 @@ unsafe extern "system" fn wndproc(
             return LRESULT(0);
         }
         WM_REFRESH_WINDOWS => {
+            REFRESH_PENDING.store(false, Ordering::Release);
             STATE.with(|cell| {
                 if let Ok(mut b) = cell.try_borrow_mut() {
                     if let Some(st) = b.as_mut() {
@@ -683,8 +756,7 @@ unsafe extern "system" fn wndproc(
             return LRESULT(0);
         }
         WM_TOGGLE_START => {
-            let mut start_info: Option<(i32, i32, config::BackdropMaterial, bool, Vec<PinnedApp>)> =
-                None;
+            let mut start_info: Option<StartToggleInfo> = None;
             STATE.with(|cell| {
                 if let Ok(mut b) = cell.try_borrow_mut() {
                     if let Some(st) = b.as_mut() {
@@ -701,15 +773,17 @@ unsafe extern "system" fn wndproc(
                         start_info = Some((
                             anchor_x,
                             st.base_y,
+                            st.cfg.height,
                             st.cfg.material,
+                            st.cfg.accent,
                             st.dark,
                             st.cfg.pinned.clone(),
                         ));
                     }
                 }
             });
-            if let Some((ax, bar_y, mat, dark, pinned)) = start_info {
-                start_menu::toggle(ax, bar_y, mat, dark, &pinned);
+            if let Some((ax, bar_y, bar_h, mat, acc, dark, pinned)) = start_info {
+                start_menu::toggle(ax, bar_y, bar_h, mat, acc, dark, &pinned);
             }
             return LRESULT(0);
         }
@@ -810,8 +884,15 @@ unsafe extern "system" fn wndproc(
             let px = loword(lparam.0 as usize) as f32;
             let py = hiword(lparam.0 as usize) as f32;
             let mut tray_info: Option<(i32, i32, config::BackdropMaterial, bool)> = None;
-            let mut start_info: Option<(i32, i32, config::BackdropMaterial, bool, Vec<PinnedApp>)> =
-                None;
+            let mut cal_info: Option<(
+                i32,
+                i32,
+                i32,
+                config::BackdropMaterial,
+                config::AccentPreset,
+                bool,
+            )> = None;
+            let mut start_info: Option<StartToggleInfo> = None;
             let mut app_to_activate: Option<AppItem> = None;
             let mut clicked_kind: Option<ElementKind> = None;
 
@@ -828,7 +909,9 @@ unsafe extern "system" fn wndproc(
                         start_info = Some((
                             anchor_x,
                             st.win_y,
+                            st.cfg.height,
                             st.cfg.material,
+                            st.cfg.accent,
                             st.dark,
                             st.cfg.pinned.clone(),
                         ));
@@ -841,14 +924,23 @@ unsafe extern "system" fn wndproc(
                             st.cfg.material,
                             st.dark,
                         ));
+                    } else if let Some(ElementKind::Clock) = clicked_kind {
+                        cal_info = Some((
+                            st.win_x + px as i32,
+                            st.win_y,
+                            st.cfg.height,
+                            st.cfg.material,
+                            st.cfg.accent,
+                            st.dark,
+                        ));
                     }
                 }
             });
 
             match clicked_kind {
                 Some(ElementKind::Start) => {
-                    if let Some((ax, bar_y, mat, dark, pinned)) = start_info {
-                        start_menu::toggle(ax, bar_y, mat, dark, &pinned);
+                    if let Some((ax, bar_y, bar_h, mat, acc, dark, pinned)) = start_info {
+                        start_menu::toggle(ax, bar_y, bar_h, mat, acc, dark, &pinned);
                     }
                 }
                 Some(ElementKind::App(_)) => {
@@ -873,7 +965,12 @@ unsafe extern "system" fn wndproc(
                     open_quick_settings();
                 }
                 Some(ElementKind::Clock) => {
-                    open_calendar_center();
+                    if let Some((ax, bar_y, bar_h, mat, acc, dark)) = cal_info {
+                        calendar::toggle(ax, bar_y, bar_h, mat, acc, dark);
+                    }
+                }
+                Some(ElementKind::ShowDesktop) => {
+                    show_desktop();
                 }
                 _ => {}
             }
@@ -1114,6 +1211,7 @@ fn main() {
             hide_progress: 0.0,
             mouse_away_since: None,
             menu_open: false,
+            cleaned_up: false,
             hooks,
             kb_hook,
         };

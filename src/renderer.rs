@@ -3,8 +3,7 @@ use std::collections::HashMap;
 use windows::core::{w, Result};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
-    D2D_SIZE_U,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget,
@@ -24,6 +23,7 @@ use crate::config::{BackdropMaterial, BarMode, Config};
 use crate::icons::IconRgba;
 use crate::layout::{ComputedLayout, ElementKind};
 use crate::system_info::{NetworkState, SystemSnapshot};
+use crate::theme::{palette, rgba};
 use crate::windows_track::{get_or_extract_icon, AppItem};
 
 #[derive(Default)]
@@ -35,12 +35,18 @@ pub struct BarAnimState {
     pub hover_alpha: f32,
     pub hover_initialized: bool,
     pub start_lift: f32,
-    pub app_lifts: HashMap<usize, f32>,
+    pub app_lifts: HashMap<String, f32>,
 }
 
 impl BarAnimState {
     /// Advances smooth exponential animations. Returns `true` if another frame is needed.
-    pub fn step(&mut self, dt: f32, layout: &ComputedLayout, hovered: Option<ElementKind>) -> bool {
+    pub fn step(
+        &mut self,
+        dt: f32,
+        layout: &ComputedLayout,
+        apps: &[AppItem],
+        hovered: Option<ElementKind>,
+    ) -> bool {
         let dt = dt.clamp(0.001, 0.05);
         let speed = 1.0 - (-20.0 * dt).exp();
         let fade_speed = 1.0 - (-16.0 * dt).exp();
@@ -102,16 +108,22 @@ impl BarAnimState {
             self.start_lift = target_start;
         }
 
-        // Per-app smooth macOS-style lift & micro-scale
-        let hovered_app = match hovered {
-            Some(ElementKind::App(i)) => Some(i),
+        // Per-app smooth lift keyed by stable icon_key (never transfers on reorder/close)
+        let hovered_key = match hovered {
+            Some(ElementKind::App(i)) => apps.get(i).map(|a| a.icon_key.as_str()),
             _ => None,
         };
-        if let Some(i) = hovered_app {
-            self.app_lifts.entry(i).or_insert(0.0);
+        if let Some(k) = hovered_key {
+            if !self.app_lifts.contains_key(k) {
+                self.app_lifts.insert(k.to_string(), 0.0);
+            }
         }
-        self.app_lifts.retain(|&idx, val| {
-            let target = if hovered_app == Some(idx) { 1.0 } else { 0.0 };
+        self.app_lifts.retain(|key, val| {
+            let target = if hovered_key == Some(key.as_str()) {
+                1.0
+            } else {
+                0.0
+            };
             *val += (target - *val) * speed;
             if (target - *val).abs() > 0.005 {
                 active = true;
@@ -176,7 +188,7 @@ impl Renderer {
                 DWRITE_FONT_WEIGHT_MEDIUM,
                 DWRITE_FONT_STYLE_NORMAL,
                 DWRITE_FONT_STRETCH_NORMAL,
-                13.0,
+                12.5,
                 w!(""),
             )?;
             let _ = text_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
@@ -188,7 +200,7 @@ impl Renderer {
                 DWRITE_FONT_WEIGHT_NORMAL,
                 DWRITE_FONT_STYLE_NORMAL,
                 DWRITE_FONT_STRETCH_NORMAL,
-                15.0,
+                14.0,
                 w!(""),
             )?;
             let _ = icon_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
@@ -236,6 +248,7 @@ impl Renderer {
         self.icon_pixels.retain(|k, _| valid.contains(k.as_str()));
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
         cfg: &Config,
@@ -247,60 +260,31 @@ impl Renderer {
         sys: &SystemSnapshot,
         anim: &BarAnimState,
     ) {
+        let pal = palette(cfg.accent, dark);
         unsafe {
             self.rt.BeginDraw();
 
-            // Clear background: unified Arke-inspired glass tint over Acrylic/Mica/MicaAlt, or Solid
+            // Clear background: unified 2026/27 glass tint or Solid
             match cfg.material {
                 BackdropMaterial::Solid => {
-                    let bg = if dark {
-                        rgba(0.105, 0.108, 0.12, 0.99)
-                    } else {
-                        rgba(0.955, 0.96, 0.97, 0.99)
-                    };
-                    self.rt.Clear(Some(&bg));
+                    self.rt.Clear(Some(&pal.solid_bg));
                 }
                 _ => {
-                    let tint = if dark {
-                        rgba(0.055, 0.06, 0.075, 0.30)
-                    } else {
-                        rgba(1.0, 1.0, 1.0, 0.14)
-                    };
-                    self.rt.Clear(Some(&tint));
+                    self.rt.Clear(Some(&pal.glass_tint));
                 }
             }
 
-            let fg = if dark {
-                rgba(1.0, 1.0, 1.0, 1.0)
-            } else {
-                rgba(0.08, 0.08, 0.10, 1.0)
-            };
-            let muted_fg = if dark {
-                rgba(0.88, 0.89, 0.92, 0.95)
-            } else {
-                rgba(0.24, 0.25, 0.28, 0.92)
-            };
-            let hover_base_a = if dark { 0.11 } else { 0.075 };
-            let hover_bg = if dark {
-                rgba(1.0, 1.0, 1.0, hover_base_a * anim.hover_alpha)
-            } else {
-                rgba(0.0, 0.0, 0.0, hover_base_a * anim.hover_alpha)
-            };
-            let active_bg = if dark {
-                rgba(1.0, 1.0, 1.0, 0.13)
-            } else {
-                rgba(0.0, 0.0, 0.0, 0.09)
-            };
-            let accent = if dark {
-                rgba(0.38, 0.72, 1.0, 1.0)
-            } else {
-                rgba(0.0, 0.42, 0.84, 1.0)
-            };
-            let sep_color = if dark {
-                rgba(1.0, 1.0, 1.0, 0.14)
-            } else {
-                rgba(0.0, 0.0, 0.0, 0.14)
-            };
+            let fg = pal.fg;
+            let muted_fg = pal.muted;
+            let hover_bg = rgba(
+                pal.hover_bg.r,
+                pal.hover_bg.g,
+                pal.hover_bg.b,
+                pal.hover_bg.a * anim.hover_alpha,
+            );
+            let active_bg = pal.active_bg;
+            let accent = pal.accent;
+            let sep_color = pal.border;
 
             let Ok(fg_brush) = self.rt.CreateSolidColorBrush(&fg, None) else {
                 let _ = self.rt.EndDraw(None, None);
@@ -327,29 +311,45 @@ impl Renderer {
                 return;
             };
 
-            // Subtle inner hairline border for floating rounded pill or solid mode
-            if cfg.mode == BarMode::Floating || cfg.material == BackdropMaterial::Solid {
-                let border_col = if dark {
-                    rgba(1.0, 1.0, 1.0, 0.11)
-                } else {
-                    rgba(0.0, 0.0, 0.0, 0.11)
+            // Fluent 2 / Liquid Glass 1px specular glass rim (replaces heavy DWM border/shadow)
+            let border_col = if dark {
+                rgba(1.0, 1.0, 1.0, 0.12)
+            } else {
+                rgba(0.0, 0.0, 0.0, 0.09)
+            };
+            if let Ok(border_brush) = self.rt.CreateSolidColorBrush(&border_col, None) {
+                let r = match cfg.mode {
+                    BarMode::Floating => 8.0_f32,
+                    BarMode::Edge => 4.0_f32,
                 };
-                if let Ok(border_brush) = self.rt.CreateSolidColorBrush(&border_col, None) {
-                    let r = match cfg.mode {
-                        BarMode::Floating => cfg.corner_radius.min(height * 0.45),
-                        BarMode::Edge => 4.0,
-                    };
-                    let rr = D2D1_ROUNDED_RECT {
-                        rect: D2D_RECT_F {
-                            left: 0.5,
-                            top: 0.5,
-                            right: width - 0.5,
-                            bottom: height - 0.5,
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: 0.5,
+                        top: 0.5,
+                        right: width - 0.5,
+                        bottom: height - 0.5,
+                    },
+                    radiusX: r,
+                    radiusY: r,
+                };
+                self.rt.DrawRoundedRectangle(&rr, &border_brush, 1.0, None);
+            }
+            // Subtle top specular highlight in dark mode
+            if dark {
+                if let Ok(top_hl) = self
+                    .rt
+                    .CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 0.14), None)
+                {
+                    self.rt.DrawLine(
+                        D2D_POINT_2F { x: 10.0, y: 0.5 },
+                        D2D_POINT_2F {
+                            x: width - 10.0,
+                            y: 0.5,
                         },
-                        radiusX: r,
-                        radiusY: r,
-                    };
-                    self.rt.DrawRoundedRectangle(&rr, &border_brush, 1.0, None);
+                        &top_hl,
+                        1.0,
+                        None,
+                    );
                 }
             }
 
@@ -395,12 +395,12 @@ impl Renderer {
                         );
                     }
                     ElementKind::Start => {
-                        // Crisp vector 2x2 Windows 11 grid icon with smooth micro-scale on hover
+                        // Crisp vector 2x2 Windows 11 grid icon with gentle micro-scale on hover
                         let lift = anim.start_lift;
                         let cx = item.x + item.width * 0.5;
-                        let cy = item.y + item.height * 0.5 - lift * 1.2;
-                        let sq = 6.5_f32 * (1.0 + lift * 0.10);
-                        let g = 2.0_f32 * (1.0 + lift * 0.10);
+                        let cy = item.y + item.height * 0.5 - lift * 0.6;
+                        let sq = 6.5_f32 * (1.0 + lift * 0.06);
+                        let g = 2.0_f32 * (1.0 + lift * 0.06);
                         let start_brush = &accent_brush;
                         let cells = [
                             (cx - g * 0.5 - sq, cy - g * 0.5 - sq),
@@ -424,7 +424,7 @@ impl Renderer {
                     }
                     ElementKind::App(idx) => {
                         if let Some(app) = apps.get(idx) {
-                            let lift = anim.app_lifts.get(&idx).copied().unwrap_or(0.0);
+                            let lift = anim.app_lifts.get(&app.icon_key).copied().unwrap_or(0.0);
                             if app.is_active {
                                 let rr = D2D1_ROUNDED_RECT {
                                     rect,
@@ -434,11 +434,11 @@ impl Renderer {
                                 self.rt.FillRoundedRectangle(&rr, &active_brush);
                             }
 
-                            // Crisp high-res downsampled app icon with smooth macOS-style lift & scale
-                            let base_sz = (item.height - 10.0).clamp(20.0, 24.0);
-                            let icon_sz = base_sz * (1.0 + lift * 0.12);
+                            // Crisp high-res downsampled app icon with calm Fluent/macOS lift
+                            let base_sz = (item.height - 11.0).clamp(19.0, 23.0);
+                            let icon_sz = base_sz * (1.0 + lift * 0.06);
                             let ix = item.x + (item.width - icon_sz) * 0.5;
-                            let iy = item.y + (item.height - icon_sz) * 0.5 - 1.5 - lift * 1.8;
+                            let iy = item.y + (item.height - icon_sz) * 0.5 - 1.2 - lift * 0.8;
 
                             let bmp = self.get_or_create_bitmap(app);
                             if let Some(bitmap) = bmp {
@@ -471,7 +471,7 @@ impl Renderer {
                             if win_count > 0 {
                                 let ind_y = item.y + item.height - 3.0;
                                 if app.is_active {
-                                    let ind_w = 14.0_f32;
+                                    let ind_w = 12.0_f32;
                                     let ind_x = item.x + (item.width - ind_w) * 0.5;
                                     let ind_rr = D2D1_ROUNDED_RECT {
                                         rect: D2D_RECT_F {
@@ -486,7 +486,7 @@ impl Renderer {
                                     self.rt.FillRoundedRectangle(&ind_rr, &accent_brush);
                                 } else {
                                     let dots = win_count.min(3);
-                                    let dot_w = if dots == 1 { 5.5_f32 } else { 3.2_f32 };
+                                    let dot_w = if dots == 1 { 4.5_f32 } else { 3.0_f32 };
                                     let gap = 2.4_f32;
                                     let total_w =
                                         dots as f32 * dot_w + (dots - 1) as f32 * gap;
@@ -549,6 +549,22 @@ impl Renderer {
                     ElementKind::Clock => {
                         draw_text(&self.rt, &self.text_fmt, &sys.time_str, rect, &fg_brush);
                     }
+                    ElementKind::ShowDesktop => {
+                        // Subtle left hairline divider separating the right-end Show Desktop zone
+                        self.rt.DrawLine(
+                            D2D_POINT_2F {
+                                x: item.x + 1.0,
+                                y: 8.0,
+                            },
+                            D2D_POINT_2F {
+                                x: item.x + 1.0,
+                                y: height - 8.0,
+                            },
+                            &sep_brush,
+                            1.0,
+                            None,
+                        );
+                    }
                 }
             }
 
@@ -585,6 +601,4 @@ unsafe fn draw_text(
     );
 }
 
-fn rgba(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
-    D2D1_COLOR_F { r, g, b, a }
-}
+// rgba helper imported from crate::theme

@@ -1,0 +1,1172 @@
+use std::cell::RefCell;
+use std::mem::size_of;
+use std::time::Instant;
+
+use windows::core::w;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
+};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_NONE,
+    D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
+    D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
+    D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
+    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_MEDIUM,
+    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_WORD_WRAPPING_NO_WRAP,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Gdi::{InvalidateRect, ValidateRect};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE, VK_LEFT, VK_RIGHT,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetSystemMetrics, IsWindowVisible, KillTimer,
+    LoadCursorW, RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow,
+    CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE,
+    SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_ERASEBKGND,
+    WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_TIMER, WNDCLASSEXW,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+};
+
+use crate::backdrop;
+use crate::config::{AccentPreset, BackdropMaterial, BarMode};
+use crate::system_info::open_calendar_center;
+use crate::theme::palette;
+
+const CAL_W: f32 = 328.0;
+const CAL_H: f32 = 382.0;
+const WM_MOUSELEAVE: u32 = 0x02A3;
+const TIMER_CAL_ANIM: usize = 12;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CalHit {
+    PrevMonth,
+    NextMonth,
+    TodayBtn,
+    DayCell(usize),
+    NotificationsBtn,
+}
+
+#[derive(Clone, Copy)]
+struct DayCell {
+    year: i32,
+    month: u32,
+    day: u32,
+    in_current_month: bool,
+}
+
+struct CalendarState {
+    hwnd: HWND,
+    dpi: f32,
+    ui_scale: f32,
+    material: BackdropMaterial,
+    accent: AccentPreset,
+    dark: bool,
+    _d2d: ID2D1Factory,
+    _dwrite: IDWriteFactory,
+    rt: ID2D1HwndRenderTarget,
+    weekday_big_fmt: IDWriteTextFormat,
+    date_big_fmt: IDWriteTextFormat,
+    month_fmt: IDWriteTextFormat,
+    dow_fmt: IDWriteTextFormat,
+    day_fmt: IDWriteTextFormat,
+    small_fmt: IDWriteTextFormat,
+    icon_fmt: IDWriteTextFormat,
+    view_year: i32,
+    view_month: u32,
+    today_year: i32,
+    today_month: u32,
+    today_day: u32,
+    today_dow: u16,
+    selected: Option<(i32, u32, u32)>,
+    cells: Vec<DayCell>,
+    hovered: Option<CalHit>,
+    tracking_mouse: bool,
+    target_x: i32,
+    target_y: i32,
+    slide_px: i32,
+    anim_start: Instant,
+}
+
+thread_local! {
+    static CAL_STATE: RefCell<Option<CalendarState>> = const { RefCell::new(None) };
+}
+
+fn is_leap_year(y: i32) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
+}
+
+fn days_in_month(y: i32, m: u32) -> u32 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(y) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 30,
+    }
+}
+
+/// Sakamoto's algorithm: returns 0 = Monday .. 6 = Sunday (ISO / GNOME week order).
+fn weekday_mon0(y: i32, m: u32, d: u32) -> usize {
+    const T: [i32; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
+    let mut yy = y;
+    if m < 3 {
+        yy -= 1;
+    }
+    let sun0 = (yy + yy / 4 - yy / 100 + yy / 400 + T[(m - 1) as usize] + d as i32) % 7;
+    let sun0 = ((sun0 + 7) % 7) as usize;
+    (sun0 + 6) % 7
+}
+
+/// Exact ISO-8601 week number (handles year boundaries like 2021-01-01 -> week 53 of 2020).
+fn iso_week_number(y: i32, m: u32, d: u32) -> u32 {
+    let day_of_year = |yy: i32, mm: u32, dd: u32| -> i32 {
+        let mut doy = dd as i32;
+        for k in 1..mm {
+            doy += days_in_month(yy, k) as i32;
+        }
+        doy
+    };
+    let doy = day_of_year(y, m, d);
+    let dow = weekday_mon0(y, m, d) as i32 + 1; // 1 (Mon) .. 7 (Sun)
+    // Shift to the Thursday of the same ISO week
+    let thursday_doy = doy + (4 - dow);
+    if thursday_doy < 1 {
+        // Belongs to last week of previous year
+        let prev_year = y - 1;
+        let prev_days = if is_leap_year(prev_year) { 366 } else { 365 };
+        let prev_thu_doy = prev_days + thursday_doy;
+        ((prev_thu_doy - 1) / 7 + 1) as u32
+    } else {
+        let cur_days = if is_leap_year(y) { 366 } else { 365 };
+        if thursday_doy > cur_days {
+            // Belongs to week 1 of next year
+            1
+        } else {
+            ((thursday_doy - 1) / 7 + 1) as u32
+        }
+    }
+}
+
+fn month_name_es(m: u32) -> &'static str {
+    match m {
+        1 => "Enero",
+        2 => "Febrero",
+        3 => "Marzo",
+        4 => "Abril",
+        5 => "Mayo",
+        6 => "Junio",
+        7 => "Julio",
+        8 => "Agosto",
+        9 => "Septiembre",
+        10 => "Octubre",
+        11 => "Noviembre",
+        12 => "Diciembre",
+        _ => "",
+    }
+}
+
+fn weekday_name_es(wday_sun0: u16) -> &'static str {
+    match wday_sun0 {
+        0 => "Domingo",
+        1 => "Lunes",
+        2 => "Martes",
+        3 => "Miércoles",
+        4 => "Jueves",
+        5 => "Viernes",
+        6 => "Sábado",
+        _ => "",
+    }
+}
+
+fn build_month_cells(year: i32, month: u32) -> Vec<DayCell> {
+    let first_dow = weekday_mon0(year, month, 1);
+    let cur_days = days_in_month(year, month);
+    let (prev_y, prev_m) = if month == 1 {
+        (year - 1, 12)
+    } else {
+        (year, month - 1)
+    };
+    let (next_y, next_m) = if month == 12 {
+        (year + 1, 1)
+    } else {
+        (year, month + 1)
+    };
+    let prev_days = days_in_month(prev_y, prev_m);
+
+    let mut cells = Vec::with_capacity(42);
+    for i in 0..first_dow {
+        let day = prev_days - (first_dow - 1 - i) as u32;
+        cells.push(DayCell {
+            year: prev_y,
+            month: prev_m,
+            day,
+            in_current_month: false,
+        });
+    }
+    for d in 1..=cur_days {
+        cells.push(DayCell {
+            year,
+            month,
+            day: d,
+            in_current_month: true,
+        });
+    }
+    let mut next_d = 1u32;
+    while cells.len() < 42 {
+        cells.push(DayCell {
+            year: next_y,
+            month: next_m,
+            day: next_d,
+            in_current_month: false,
+        });
+        next_d += 1;
+    }
+    cells
+}
+
+impl CalendarState {
+    fn scale(&self) -> f32 {
+        (self.dpi / 96.0).max(1.0) * self.ui_scale
+    }
+
+    fn refresh_today(&mut self) {
+        let st = unsafe { GetLocalTime() };
+        self.today_year = st.wYear as i32;
+        self.today_month = st.wMonth as u32;
+        self.today_day = st.wDay as u32;
+        self.today_dow = st.wDayOfWeek;
+    }
+
+    fn set_month(&mut self, year: i32, month: u32) {
+        self.view_year = year;
+        self.view_month = month;
+        self.cells = build_month_cells(year, month);
+    }
+
+    fn step_month(&mut self, delta: i32) {
+        let total = self.view_year * 12 + (self.view_month as i32 - 1) + delta;
+        let y = total.div_euclid(12);
+        let m = (total.rem_euclid(12) + 1) as u32;
+        self.set_month(y, m);
+    }
+
+    fn prev_rect(&self) -> D2D_RECT_F {
+        D2D_RECT_F {
+            left: 16.0,
+            top: 84.0,
+            right: 46.0,
+            bottom: 114.0,
+        }
+    }
+
+    fn next_rect(&self) -> D2D_RECT_F {
+        D2D_RECT_F {
+            left: CAL_W - 46.0,
+            top: 84.0,
+            right: CAL_W - 16.0,
+            bottom: 114.0,
+        }
+    }
+
+    fn today_btn_rect(&self) -> D2D_RECT_F {
+        D2D_RECT_F {
+            left: CAL_W - 64.0,
+            top: 22.0,
+            right: CAL_W - 18.0,
+            bottom: 46.0,
+        }
+    }
+
+    fn notif_btn_rect(&self) -> D2D_RECT_F {
+        D2D_RECT_F {
+            left: CAL_W - 134.0,
+            top: CAL_H - 36.0,
+            right: CAL_W - 14.0,
+            bottom: CAL_H - 10.0,
+        }
+    }
+
+    fn day_cell_rect(&self, idx: usize) -> D2D_RECT_F {
+        let col = idx % 7;
+        let row = idx / 7;
+        let gx = 16.0;
+        let gy = 144.0;
+        let cell_w = (CAL_W - 32.0) / 7.0;
+        let cell_h = 31.0;
+        D2D_RECT_F {
+            left: gx + col as f32 * cell_w,
+            top: gy + row as f32 * cell_h,
+            right: gx + (col + 1) as f32 * cell_w,
+            bottom: gy + (row + 1) as f32 * cell_h,
+        }
+    }
+
+    fn hit_test(&self, dip_x: f32, dip_y: f32) -> Option<CalHit> {
+        let in_r = |r: D2D_RECT_F| dip_x >= r.left && dip_x <= r.right && dip_y >= r.top && dip_y <= r.bottom;
+        if in_r(self.prev_rect()) {
+            return Some(CalHit::PrevMonth);
+        }
+        if in_r(self.next_rect()) {
+            return Some(CalHit::NextMonth);
+        }
+        if (self.view_year != self.today_year || self.view_month != self.today_month)
+            && in_r(self.today_btn_rect())
+        {
+            return Some(CalHit::TodayBtn);
+        }
+        if in_r(self.notif_btn_rect()) {
+            return Some(CalHit::NotificationsBtn);
+        }
+        for i in 0..self.cells.len() {
+            if in_r(self.day_cell_rect(i)) {
+                return Some(CalHit::DayCell(i));
+            }
+        }
+        None
+    }
+
+    fn request_paint(&self) {
+        unsafe {
+            let _ = InvalidateRect(self.hwnd, None, false);
+        }
+    }
+
+    fn paint(&mut self) {
+        let dark = self.dark;
+        let w = CAL_W;
+        let h = CAL_H;
+
+        let pal = palette(self.accent, dark);
+        unsafe {
+            self.rt.BeginDraw();
+
+            match self.material {
+                BackdropMaterial::Solid => {
+                    self.rt.Clear(Some(&pal.solid_bg));
+                }
+                _ => {
+                    self.rt.Clear(Some(&pal.glass_tint));
+                }
+            }
+
+            let fg = pal.fg;
+            let muted = pal.muted;
+            let dim = pal.dim;
+            let hover_bg = pal.hover_bg;
+            let surface_bg = pal.footer_bg;
+            let border_col = pal.border;
+            let accent = pal.accent;
+            let white = pal.accent_fg;
+
+            let Ok(fg_b) = self.rt.CreateSolidColorBrush(&fg, None) else {
+                let _ = self.rt.EndDraw(None, None);
+                return;
+            };
+            let Ok(muted_b) = self.rt.CreateSolidColorBrush(&muted, None) else {
+                let _ = self.rt.EndDraw(None, None);
+                return;
+            };
+            let Ok(dim_b) = self.rt.CreateSolidColorBrush(&dim, None) else {
+                let _ = self.rt.EndDraw(None, None);
+                return;
+            };
+            let Ok(hover_b) = self.rt.CreateSolidColorBrush(&hover_bg, None) else {
+                let _ = self.rt.EndDraw(None, None);
+                return;
+            };
+            let Ok(surface_b) = self.rt.CreateSolidColorBrush(&surface_bg, None) else {
+                let _ = self.rt.EndDraw(None, None);
+                return;
+            };
+            let Ok(border_b) = self.rt.CreateSolidColorBrush(&border_col, None) else {
+                let _ = self.rt.EndDraw(None, None);
+                return;
+            };
+            let Ok(accent_b) = self.rt.CreateSolidColorBrush(&accent, None) else {
+                let _ = self.rt.EndDraw(None, None);
+                return;
+            };
+            let Ok(white_b) = self.rt.CreateSolidColorBrush(&white, None) else {
+                let _ = self.rt.EndDraw(None, None);
+                return;
+            };
+
+            // Crisp 1px specular glass rim
+            let outer_rr = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: 0.5,
+                    top: 0.5,
+                    right: w - 0.5,
+                    bottom: h - 0.5,
+                },
+                radiusX: 8.0,
+                radiusY: 8.0,
+            };
+            self.rt.DrawRoundedRectangle(&outer_rr, &border_b, 1.0, None);
+
+            // 1. GNOME-style Hero Date Header
+            let weekday_lbl = weekday_name_es(self.today_dow);
+            draw_text(
+                &self.rt,
+                &self.weekday_big_fmt,
+                weekday_lbl,
+                D2D_RECT_F {
+                    left: 20.0,
+                    top: 16.0,
+                    right: w - 76.0,
+                    bottom: 34.0,
+                },
+                &muted_b,
+            );
+            let full_date = format!(
+                "{} de {} de {}",
+                self.today_day,
+                month_name_es(self.today_month).to_lowercase(),
+                self.today_year
+            );
+            draw_text(
+                &self.rt,
+                &self.date_big_fmt,
+                &full_date,
+                D2D_RECT_F {
+                    left: 20.0,
+                    top: 34.0,
+                    right: w - 76.0,
+                    bottom: 62.0,
+                },
+                &fg_b,
+            );
+
+            // "Hoy" pill button when browsing another month
+            if self.view_year != self.today_year || self.view_month != self.today_month {
+                let tr = self.today_btn_rect();
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: tr,
+                    radiusX: 12.0,
+                    radiusY: 12.0,
+                };
+                self.rt.FillRoundedRectangle(
+                    &rr,
+                    if self.hovered == Some(CalHit::TodayBtn) {
+                        &accent_b
+                    } else {
+                        &hover_b
+                    },
+                );
+                draw_text(&self.rt, &self.small_fmt, "Hoy", tr, &fg_b);
+            }
+
+            // Hairline divider
+            self.rt.DrawLine(
+                D2D_POINT_2F { x: 18.0, y: 74.0 },
+                D2D_POINT_2F { x: w - 18.0, y: 74.0 },
+                &border_b,
+                1.0,
+                None,
+            );
+
+            // 2. Month Navigation Row (<  Diciembre 2026  >)
+            let prev_r = self.prev_rect();
+            if self.hovered == Some(CalHit::PrevMonth) {
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: prev_r,
+                    radiusX: 15.0,
+                    radiusY: 15.0,
+                };
+                self.rt.FillRoundedRectangle(&rr, &hover_b);
+            }
+            draw_text(&self.rt, &self.icon_fmt, "\u{E76B}", prev_r, &fg_b);
+
+            let next_r = self.next_rect();
+            if self.hovered == Some(CalHit::NextMonth) {
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: next_r,
+                    radiusX: 15.0,
+                    radiusY: 15.0,
+                };
+                self.rt.FillRoundedRectangle(&rr, &hover_b);
+            }
+            draw_text(&self.rt, &self.icon_fmt, "\u{E76C}", next_r, &fg_b);
+
+            let month_title = format!("{} {}", month_name_es(self.view_month), self.view_year);
+            draw_text(
+                &self.rt,
+                &self.month_fmt,
+                &month_title,
+                D2D_RECT_F {
+                    left: 52.0,
+                    top: 84.0,
+                    right: w - 52.0,
+                    bottom: 114.0,
+                },
+                &fg_b,
+            );
+
+            // 3. Weekday Header Row (L M X J V S D)
+            let dows = ["L", "M", "X", "J", "V", "S", "D"];
+            let cell_w = (w - 32.0) / 7.0;
+            for (i, d) in dows.iter().enumerate() {
+                let r = D2D_RECT_F {
+                    left: 16.0 + i as f32 * cell_w,
+                    top: 120.0,
+                    right: 16.0 + (i + 1) as f32 * cell_w,
+                    bottom: 140.0,
+                };
+                draw_text(&self.rt, &self.dow_fmt, d, r, &muted_b);
+            }
+
+            // 4. 6x7 Calendar Days Grid (GNOME circular today highlight)
+            for (i, cell) in self.cells.iter().enumerate() {
+                let r = self.day_cell_rect(i);
+                let cx = (r.left + r.right) * 0.5;
+                let cy = (r.top + r.bottom) * 0.5;
+                let is_today = cell.year == self.today_year
+                    && cell.month == self.today_month
+                    && cell.day == self.today_day;
+                let is_sel = self.selected == Some((cell.year, cell.month, cell.day));
+                let is_hov = self.hovered == Some(CalHit::DayCell(i));
+
+                if is_today {
+                    self.rt.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: D2D_POINT_2F { x: cx, y: cy },
+                            radiusX: 13.5,
+                            radiusY: 13.5,
+                        },
+                        &accent_b,
+                    );
+                } else if is_sel {
+                    self.rt.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: D2D_POINT_2F { x: cx, y: cy },
+                            radiusX: 13.5,
+                            radiusY: 13.5,
+                        },
+                        &hover_b,
+                    );
+                    self.rt.DrawEllipse(
+                        &D2D1_ELLIPSE {
+                            point: D2D_POINT_2F { x: cx, y: cy },
+                            radiusX: 13.5,
+                            radiusY: 13.5,
+                        },
+                        &accent_b,
+                        1.2,
+                        None,
+                    );
+                } else if is_hov {
+                    self.rt.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: D2D_POINT_2F { x: cx, y: cy },
+                            radiusX: 13.5,
+                            radiusY: 13.5,
+                        },
+                        &hover_b,
+                    );
+                }
+
+                let text_brush = if is_today {
+                    &white_b
+                } else if cell.in_current_month {
+                    &fg_b
+                } else {
+                    &dim_b
+                };
+                let label = format!("{}", cell.day);
+                draw_text(&self.rt, &self.day_fmt, &label, r, text_brush);
+            }
+
+            // 5. Minimalist GNOME Footer (Week number + Notifications shortcut)
+            let footer_y = h - 44.0;
+            self.rt.FillRectangle(
+                &D2D_RECT_F {
+                    left: 0.0,
+                    top: footer_y,
+                    right: w,
+                    bottom: h,
+                },
+                &surface_b,
+            );
+            self.rt.DrawLine(
+                D2D_POINT_2F { x: 0.0, y: footer_y },
+                D2D_POINT_2F { x: w, y: footer_y },
+                &border_b,
+                1.0,
+                None,
+            );
+
+            let wk = iso_week_number(self.today_year, self.today_month, self.today_day);
+            let wk_lbl = format!("Semana {}", wk);
+            draw_text(
+                &self.rt,
+                &self.weekday_big_fmt,
+                &wk_lbl,
+                D2D_RECT_F {
+                    left: 18.0,
+                    top: footer_y + 2.0,
+                    right: 140.0,
+                    bottom: h - 2.0,
+                },
+                &muted_b,
+            );
+
+            let nr = self.notif_btn_rect();
+            if self.hovered == Some(CalHit::NotificationsBtn) {
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: nr,
+                    radiusX: 7.0,
+                    radiusY: 7.0,
+                };
+                self.rt.FillRoundedRectangle(&rr, &hover_b);
+            }
+            draw_text(
+                &self.rt,
+                &self.small_fmt,
+                "Notificaciones",
+                nr,
+                &fg_b,
+            );
+
+            let _ = self.rt.EndDraw(None, None);
+        }
+    }
+}
+
+unsafe fn draw_text(
+    rt: &ID2D1HwndRenderTarget,
+    fmt: &IDWriteTextFormat,
+    text: &str,
+    rect: D2D_RECT_F,
+    brush: &ID2D1SolidColorBrush,
+) {
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    rt.DrawText(
+        &wide,
+        fmt,
+        &rect,
+        brush,
+        D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_NONE,
+        DWRITE_MEASURING_MODE_NATURAL,
+    );
+}
+
+fn loword(val: usize) -> i16 {
+    (val & 0xFFFF) as i16
+}
+
+fn hiword(val: usize) -> i16 {
+    ((val >> 16) & 0xFFFF) as i16
+}
+
+unsafe extern "system" fn cal_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_PAINT => {
+            CAL_STATE.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(st) = b.as_mut() {
+                        st.paint();
+                    }
+                }
+            });
+            let _ = ValidateRect(hwnd, None);
+            return LRESULT(0);
+        }
+        WM_ACTIVATE => {
+            if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
+                let _ = KillTimer(hwnd, TIMER_CAL_ANIM);
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+            return LRESULT(0);
+        }
+        WM_TIMER => {
+            if wparam.0 == TIMER_CAL_ANIM {
+                CAL_STATE.with(|cell| {
+                    if let Ok(b) = cell.try_borrow() {
+                        if let Some(st) = b.as_ref() {
+                            let t =
+                                (st.anim_start.elapsed().as_secs_f32() / 0.135).clamp(0.0, 1.0);
+                            let eased = 1.0 - (1.0 - t).powi(3);
+                            let cur_y =
+                                st.target_y + ((1.0 - eased) * st.slide_px as f32).round() as i32;
+                            let _ = SetWindowPos(
+                                hwnd,
+                                HWND_TOPMOST,
+                                st.target_x,
+                                cur_y,
+                                0,
+                                0,
+                                SWP_NOSIZE | SWP_NOACTIVATE,
+                            );
+                            if t >= 1.0 {
+                                let _ = KillTimer(hwnd, TIMER_CAL_ANIM);
+                            }
+                        }
+                    }
+                });
+            }
+            return LRESULT(0);
+        }
+        WM_KEYDOWN => {
+            let vk = wparam.0 as u16;
+            if vk == VK_ESCAPE.0 {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            } else if vk == VK_LEFT.0 || vk == VK_RIGHT.0 {
+                let delta = if vk == VK_LEFT.0 { -1 } else { 1 };
+                CAL_STATE.with(|cell| {
+                    if let Ok(mut b) = cell.try_borrow_mut() {
+                        if let Some(st) = b.as_mut() {
+                            st.step_month(delta);
+                            st.request_paint();
+                        }
+                    }
+                });
+            }
+            return LRESULT(0);
+        }
+        WM_MOUSEWHEEL => {
+            let delta = hiword(wparam.0);
+            let step = if delta > 0 { -1 } else { 1 };
+            CAL_STATE.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(st) = b.as_mut() {
+                        st.step_month(step);
+                        st.request_paint();
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_MOUSEMOVE => {
+            let px = loword(lparam.0 as usize) as f32;
+            let py = hiword(lparam.0 as usize) as f32;
+            CAL_STATE.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(st) = b.as_mut() {
+                        if !st.tracking_mouse {
+                            let mut tme = TRACKMOUSEEVENT {
+                                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                                dwFlags: TME_LEAVE,
+                                hwndTrack: hwnd,
+                                dwHoverTime: 0,
+                            };
+                            let _ = TrackMouseEvent(&mut tme);
+                            st.tracking_mouse = true;
+                        }
+                        let sc = st.scale();
+                        let next = st.hit_test(px / sc, py / sc);
+                        if next != st.hovered {
+                            st.hovered = next;
+                            st.request_paint();
+                        }
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_MOUSELEAVE => {
+            CAL_STATE.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(st) = b.as_mut() {
+                        st.tracking_mouse = false;
+                        if st.hovered.is_some() {
+                            st.hovered = None;
+                            st.request_paint();
+                        }
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_LBUTTONUP => {
+            let px = loword(lparam.0 as usize) as f32;
+            let py = hiword(lparam.0 as usize) as f32;
+            let mut open_notifs = false;
+            CAL_STATE.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(st) = b.as_mut() {
+                        let sc = st.scale();
+                        match st.hit_test(px / sc, py / sc) {
+                            Some(CalHit::PrevMonth) => {
+                                st.step_month(-1);
+                                st.request_paint();
+                            }
+                            Some(CalHit::NextMonth) => {
+                                st.step_month(1);
+                                st.request_paint();
+                            }
+                            Some(CalHit::TodayBtn) => {
+                                let (y, m) = (st.today_year, st.today_month);
+                                st.set_month(y, m);
+                                st.selected = None;
+                                st.request_paint();
+                            }
+                            Some(CalHit::DayCell(i)) => {
+                                if let Some(c) = st.cells.get(i).copied() {
+                                    st.selected = Some((c.year, c.month, c.day));
+                                    if !c.in_current_month {
+                                        st.set_month(c.year, c.month);
+                                    }
+                                    st.request_paint();
+                                }
+                            }
+                            Some(CalHit::NotificationsBtn) => {
+                                open_notifs = true;
+                            }
+                            None => {}
+                        }
+                    }
+                }
+            });
+            if open_notifs {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+                open_calendar_center();
+            }
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+fn ensure_init(material: BackdropMaterial, accent: AccentPreset, dark: bool) {
+    if CAL_STATE.with(|c| c.borrow().is_some()) {
+        return;
+    }
+    unsafe {
+        let hinstance = GetModuleHandleW(None).unwrap_or_default();
+        let class_name = w!("TinyCalendarClass");
+        let wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(cal_wndproc),
+            hInstance: hinstance.into(),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            lpszClassName: class_name,
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+
+        let Ok(hwnd) = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            class_name,
+            w!("TinyCalendar"),
+            WS_POPUP,
+            0,
+            0,
+            CAL_W as i32,
+            CAL_H as i32,
+            None,
+            None,
+            hinstance,
+            None,
+        ) else {
+            return;
+        };
+
+        let dpi = (GetDpiForWindow(hwnd) as f32).max(96.0);
+        let scale = dpi / 96.0;
+        let px_w = (CAL_W * scale).round() as u32;
+        let px_h = (CAL_H * scale).round() as u32;
+
+        backdrop::apply_backdrop(hwnd, material, BarMode::Floating, dark);
+
+        let Ok(d2d): windows::core::Result<ID2D1Factory> =
+            D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
+        else {
+            let _ = DestroyWindow(hwnd);
+            return;
+        };
+        let Ok(dwrite): windows::core::Result<IDWriteFactory> =
+            DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
+        else {
+            let _ = DestroyWindow(hwnd);
+            return;
+        };
+
+        let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+            r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: dpi,
+            dpiY: dpi,
+            ..Default::default()
+        };
+        let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+            hwnd,
+            pixelSize: D2D_SIZE_U {
+                width: px_w,
+                height: px_h,
+            },
+            presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+        };
+        let Ok(rt) = d2d.CreateHwndRenderTarget(&rt_props, &hwnd_props) else {
+            let _ = DestroyWindow(hwnd);
+            return;
+        };
+        rt.SetDpi(dpi, dpi);
+        rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+
+        let make_fmt = |family, weight, size, align| -> Option<IDWriteTextFormat> {
+            let f = dwrite
+                .CreateTextFormat(
+                    family,
+                    None,
+                    weight,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    size,
+                    w!(""),
+                )
+                .ok()?;
+            let _ = f.SetTextAlignment(align);
+            let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            Some(f)
+        };
+
+        let (
+            Some(weekday_big_fmt),
+            Some(date_big_fmt),
+            Some(month_fmt),
+            Some(dow_fmt),
+            Some(day_fmt),
+            Some(small_fmt),
+            Some(icon_fmt),
+        ) = (
+            make_fmt(
+                w!("Segoe UI Variable Text"),
+                DWRITE_FONT_WEIGHT_MEDIUM,
+                12.0,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+            ),
+            make_fmt(
+                w!("Segoe UI Variable Display"),
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                16.5,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+            ),
+            make_fmt(
+                w!("Segoe UI Variable Text"),
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                13.5,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+            ),
+            make_fmt(
+                w!("Segoe UI Variable Text"),
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                11.0,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+            ),
+            make_fmt(
+                w!("Segoe UI Variable Text"),
+                DWRITE_FONT_WEIGHT_NORMAL,
+                12.5,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+            ),
+            make_fmt(
+                w!("Segoe UI Variable Text"),
+                DWRITE_FONT_WEIGHT_MEDIUM,
+                11.5,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+            ),
+            make_fmt(
+                w!("Segoe Fluent Icons"),
+                DWRITE_FONT_WEIGHT_NORMAL,
+                12.5,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+            ),
+        )
+        else {
+            return;
+        };
+
+        let st = GetLocalTime();
+        let y = st.wYear as i32;
+        let m = st.wMonth as u32;
+        let cells = build_month_cells(y, m);
+
+        CAL_STATE.with(|cell| {
+            *cell.borrow_mut() = Some(CalendarState {
+                hwnd,
+                dpi,
+                ui_scale: 1.0,
+                material,
+                accent,
+                dark,
+                _d2d: d2d,
+                _dwrite: dwrite,
+                rt,
+                weekday_big_fmt,
+                date_big_fmt,
+                month_fmt,
+                dow_fmt,
+                day_fmt,
+                small_fmt,
+                icon_fmt,
+                view_year: y,
+                view_month: m,
+                today_year: y,
+                today_month: m,
+                today_day: st.wDay as u32,
+                today_dow: st.wDayOfWeek,
+                selected: None,
+                cells,
+                hovered: None,
+                tracking_mouse: false,
+                target_x: 0,
+                target_y: 0,
+                slide_px: 12,
+                anim_start: Instant::now(),
+            });
+        });
+    }
+}
+
+pub fn is_open() -> bool {
+    CAL_STATE.with(|cell| {
+        if let Ok(b) = cell.try_borrow() {
+            if let Some(st) = b.as_ref() {
+                return unsafe { IsWindowVisible(st.hwnd).as_bool() };
+            }
+        }
+        false
+    })
+}
+
+pub fn sync_theme(material: BackdropMaterial, accent: AccentPreset, dark: bool) {
+    CAL_STATE.with(|cell| {
+        if let Ok(mut b) = cell.try_borrow_mut() {
+            if let Some(st) = b.as_mut() {
+                st.material = material;
+                st.accent = accent;
+                st.dark = dark;
+                backdrop::apply_backdrop(st.hwnd, material, BarMode::Floating, dark);
+                st.request_paint();
+            }
+        }
+    });
+}
+
+pub fn toggle(
+    anchor_x: i32,
+    bar_top_y: i32,
+    bar_height_dip: i32,
+    material: BackdropMaterial,
+    accent: AccentPreset,
+    dark: bool,
+) {
+    ensure_init(material, accent, dark);
+
+    let show_params: Option<(HWND, i32, i32, i32, i32)> = CAL_STATE.with(|cell| {
+        let Ok(mut b) = cell.try_borrow_mut() else {
+            return None;
+        };
+        let st = b.as_mut()?;
+        unsafe {
+            if IsWindowVisible(st.hwnd).as_bool() {
+                let _ = ShowWindow(st.hwnd, SW_HIDE);
+                return None;
+            }
+
+            st.refresh_today();
+            let (ty, tm) = (st.today_year, st.today_month);
+            st.set_month(ty, tm);
+            st.selected = None;
+            st.hovered = None;
+            st.material = material;
+            st.accent = accent;
+            st.dark = dark;
+
+            let dpi = (GetDpiForWindow(st.hwnd) as f32).max(96.0);
+            let ui_scale = (bar_height_dip as f32 / 40.0).clamp(0.80, 1.12);
+            let scale = (dpi / 96.0) * ui_scale;
+            let px_w = (CAL_W * scale).round() as i32;
+            let px_h = (CAL_H * scale).round() as i32;
+            st.dpi = dpi;
+            st.ui_scale = ui_scale;
+            st.rt.SetDpi(dpi * ui_scale, dpi * ui_scale);
+            let _ = st.rt.Resize(&D2D_SIZE_U {
+                width: px_w as u32,
+                height: px_h as u32,
+            });
+            backdrop::apply_backdrop(st.hwnd, material, BarMode::Floating, dark);
+
+            let screen_w = GetSystemMetrics(SM_CXSCREEN);
+            let screen_h = GetSystemMetrics(SM_CYSCREEN);
+            let gap = (10.0 * scale).round() as i32;
+            let slide_px = (12.0 * scale).round() as i32;
+            let x = (anchor_x - px_w / 2).clamp(10, (screen_w - px_w - 10).max(10));
+            let y = (bar_top_y - px_h - gap).clamp(10, (screen_h - px_h - 10).max(10));
+
+            st.target_x = x;
+            st.target_y = y;
+            st.slide_px = slide_px;
+            st.anim_start = Instant::now();
+
+            Some((st.hwnd, x, y + slide_px, px_w, px_h))
+        }
+    });
+
+    if let Some((hwnd, x, y, px_w, px_h)) = show_params {
+        unsafe {
+            let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, px_w, px_h, SWP_SHOWWINDOW);
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(hwnd);
+            SetTimer(hwnd, TIMER_CAL_ANIM, 8, None);
+            let _ = InvalidateRect(hwnd, None, false);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_iso_week_boundaries() {
+        // 2021-01-01 is Friday -> ISO week 53 of 2020
+        assert_eq!(iso_week_number(2021, 1, 1), 53);
+        assert_eq!(iso_week_number(2020, 12, 31), 53);
+        assert_eq!(iso_week_number(2021, 1, 4), 1);
+        assert_eq!(iso_week_number(2024, 1, 1), 1);
+        assert_eq!(iso_week_number(2026, 12, 17), 51);
+        assert_eq!(iso_week_number(2026, 12, 31), 53);
+    }
+
+    #[test]
+    fn test_leap_years_and_days() {
+        assert!(is_leap_year(2024));
+        assert!(!is_leap_year(2026));
+        assert!(!is_leap_year(1900));
+        assert!(is_leap_year(2000));
+        assert_eq!(days_in_month(2024, 2), 29);
+        assert_eq!(days_in_month(2026, 2), 28);
+        // 2026-12-17 is Thursday (Mon=0 -> 3)
+        assert_eq!(weekday_mon0(2026, 12, 17), 3);
+    }
+}

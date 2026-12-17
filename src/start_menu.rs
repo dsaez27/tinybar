@@ -7,10 +7,9 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
-    D2D_SIZE_U,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
@@ -46,18 +45,19 @@ use windows::Win32::UI::Shell::{
     ShellExecuteW, KF_FLAG_DEFAULT, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetSystemMetrics, IsWindowVisible, KillTimer, LoadCursorW,
-    RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, CS_HREDRAW,
-    CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOSIZE,
-    SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetSystemMetrics, IsWindowVisible, KillTimer,
+    LoadCursorW, RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow,
+    CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE,
+    SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_ERASEBKGND,
+    WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_TIMER, WNDCLASSEXW,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::backdrop;
-use crate::config::{BackdropMaterial, BarMode, PinnedApp};
+use crate::config::{AccentPreset, BackdropMaterial, BarMode, PinnedApp};
 use crate::icons::extract_icon_from_path;
 use crate::system_info::open_uri;
+use crate::theme::palette;
 
 const MENU_W: f32 = 432.0;
 const MENU_H: f32 = 516.0;
@@ -114,7 +114,9 @@ enum HitTarget {
 struct StartMenuState {
     hwnd: HWND,
     dpi: f32,
+    ui_scale: f32,
     material: BackdropMaterial,
+    accent: AccentPreset,
     dark: bool,
     _d2d: ID2D1Factory,
     _dwrite: IDWriteFactory,
@@ -130,6 +132,8 @@ struct StartMenuState {
     calc_result: Option<String>,
     scroll_row: usize,
     selected_idx: usize,
+    keyboard_nav: bool,
+    pending_power: Option<FooterBtn>,
     hovered: Option<HitTarget>,
     tracking_mouse: bool,
     username: String,
@@ -367,18 +371,26 @@ fn copy_to_clipboard(text: &str) {
     let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     let bytes = wide.len() * size_of::<u16>();
     unsafe {
+        // Allocate and populate HGLOBAL BEFORE touching the clipboard so a failure never wipes existing data
+        let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, bytes) else {
+            return;
+        };
+        let ptr = GlobalLock(hmem);
+        if ptr.is_null() {
+            let _ = GlobalFree(hmem);
+            return;
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr() as *const u8, ptr as *mut u8, bytes);
+        let _ = GlobalUnlock(hmem);
+
         if OpenClipboard(HWND::default()).is_err() {
+            let _ = GlobalFree(hmem);
             return;
         }
         let _ = EmptyClipboard();
-        if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, bytes) {
-            let ptr = GlobalLock(hmem);
-            if !ptr.is_null() {
-                std::ptr::copy_nonoverlapping(wide.as_ptr() as *const u8, ptr as *mut u8, bytes);
-                let _ = GlobalUnlock(hmem);
-                // CF_UNICODETEXT = 13
-                let _ = SetClipboardData(13, HANDLE(hmem.0));
-            }
+        // CF_UNICODETEXT = 13; on success the OS owns hmem, on failure we must free it
+        if SetClipboardData(13, HANDLE(hmem.0)).is_err() {
+            let _ = GlobalFree(hmem);
         }
         let _ = CloseClipboard();
     }
@@ -503,7 +515,7 @@ fn run_power_action(btn: FooterBtn) {
 
 impl StartMenuState {
     fn scale(&self) -> f32 {
-        (self.dpi / 96.0).max(1.0)
+        (self.dpi / 96.0).max(1.0) * self.ui_scale
     }
 
     fn refilter(&mut self) {
@@ -647,65 +659,27 @@ impl StartMenuState {
             }
         }
 
+        let pal = palette(self.accent, dark);
         unsafe {
             self.rt.BeginDraw();
 
             match self.material {
                 BackdropMaterial::Solid => {
-                    let bg = if dark {
-                        rgba(0.11, 0.11, 0.13, 0.98)
-                    } else {
-                        rgba(0.96, 0.96, 0.98, 0.98)
-                    };
-                    self.rt.Clear(Some(&bg));
+                    self.rt.Clear(Some(&pal.solid_bg));
                 }
                 _ => {
-                    // Match TinyBar's darker resting glass tone on active popup windows
-                    let tint = if dark {
-                        rgba(0.05, 0.05, 0.07, 0.34)
-                    } else {
-                        rgba(1.0, 1.0, 1.0, 0.12)
-                    };
-                    self.rt.Clear(Some(&tint));
+                    self.rt.Clear(Some(&pal.glass_tint));
                 }
             }
 
-            let fg = if dark {
-                rgba(0.96, 0.96, 0.98, 1.0)
-            } else {
-                rgba(0.10, 0.10, 0.12, 1.0)
-            };
-            let muted = if dark {
-                rgba(0.68, 0.70, 0.75, 0.90)
-            } else {
-                rgba(0.36, 0.37, 0.42, 0.90)
-            };
-            let surface = if dark {
-                rgba(1.0, 1.0, 1.0, 0.07)
-            } else {
-                rgba(0.0, 0.0, 0.0, 0.045)
-            };
-            let footer_surface = if dark {
-                rgba(0.0, 0.0, 0.0, 0.18)
-            } else {
-                rgba(0.0, 0.0, 0.0, 0.04)
-            };
-            let hover_bg = if dark {
-                rgba(1.0, 1.0, 1.0, 0.11)
-            } else {
-                rgba(0.0, 0.0, 0.0, 0.07)
-            };
-            let accent = if dark {
-                rgba(0.38, 0.72, 1.0, 1.0)
-            } else {
-                rgba(0.0, 0.42, 0.84, 1.0)
-            };
-            let border_col = if dark {
-                rgba(1.0, 1.0, 1.0, 0.12)
-            } else {
-                rgba(0.0, 0.0, 0.0, 0.10)
-            };
-            let danger_bg = rgba(0.88, 0.24, 0.26, 0.28);
+            let fg = pal.fg;
+            let muted = pal.muted;
+            let surface = pal.card_bg;
+            let footer_surface = pal.footer_bg;
+            let hover_bg = pal.hover_bg;
+            let accent = pal.accent;
+            let border_col = pal.border;
+            let danger_bg = pal.danger_hover;
 
             let Ok(fg_brush) = self.rt.CreateSolidColorBrush(&fg, None) else {
                 let _ = self.rt.EndDraw(None, None);
@@ -842,7 +816,8 @@ impl StartMenuState {
                     let app = &self.all_apps[app_idx];
                     let r = self.tile_rect(slot);
                     let is_hovered = self.hovered == Some(HitTarget::AppTile(filtered_pos));
-                    let is_selected = filtered_pos == self.selected_idx && !self.query.is_empty();
+                    let is_selected = filtered_pos == self.selected_idx
+                        && (self.keyboard_nav || !self.query.is_empty());
 
                     if is_hovered || is_selected {
                         let rr = D2D1_ROUNDED_RECT {
@@ -856,10 +831,10 @@ impl StartMenuState {
                         }
                     }
 
-                    // High-res downsampled 30x30 icon (subtle scale lift on hover)
-                    let icon_sz = if is_hovered { 33.0_f32 } else { 30.0_f32 };
+                    // High-res downsampled 30x30 icon (calm Fluent/macOS scale on hover)
+                    let icon_sz = if is_hovered { 31.5_f32 } else { 30.0_f32 };
                     let ix = r.left + ((r.right - r.left) - icon_sz) * 0.5;
-                    let iy = r.top + if is_hovered { 4.5 } else { 6.0 };
+                    let iy = r.top + if is_hovered { 5.2 } else { 6.0 };
                     if let Some(Some(bmp)) = self.bitmaps.get(&app.path) {
                         let dst = D2D_RECT_F {
                             left: ix,
@@ -980,9 +955,18 @@ impl StartMenuState {
                 false,
             );
 
-            let footer_label = match self.hovered {
-                Some(HitTarget::Footer(b)) => b.label().to_string(),
-                _ => self.username.clone(),
+            let footer_label = if let Some(pending) = self.pending_power {
+                format!("¿Confirmar {}? (clic/Enter)", pending.label())
+            } else {
+                match self.hovered {
+                    Some(HitTarget::Footer(b)) => b.label().to_string(),
+                    _ => self.username.clone(),
+                }
+            };
+            let footer_lbl_brush = if self.pending_power.is_some() {
+                &accent_brush
+            } else {
+                &fg_brush
             };
             draw_text(
                 &self.rt,
@@ -991,22 +975,23 @@ impl StartMenuState {
                 D2D_RECT_F {
                     left: 52.0,
                     top: footer_y + 2.0,
-                    right: 210.0,
+                    right: 225.0,
                     bottom: h - 2.0,
                 },
-                &fg_brush,
+                footer_lbl_brush,
                 true,
             );
 
             for (btn, r) in self.footer_buttons() {
                 let is_hov = self.hovered == Some(HitTarget::Footer(btn));
-                if is_hov {
+                let is_pending = self.pending_power == Some(btn);
+                if is_hov || is_pending {
                     let rr = D2D1_ROUNDED_RECT {
                         rect: r,
                         radiusX: 7.0,
                         radiusY: 7.0,
                     };
-                    let b = if btn == FooterBtn::Shutdown {
+                    let b = if btn == FooterBtn::Shutdown || is_pending {
                         &danger_brush
                     } else {
                         &hover_brush
@@ -1036,10 +1021,6 @@ unsafe fn draw_text(
         D2D1_DRAW_TEXT_OPTIONS_NONE
     };
     rt.DrawText(&wide, fmt, &rect, brush, opts, DWRITE_MEASURING_MODE_NATURAL);
-}
-
-fn rgba(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
-    D2D1_COLOR_F { r, g, b, a }
 }
 
 fn loword(val: usize) -> i16 {
@@ -1080,22 +1061,26 @@ unsafe extern "system" fn start_wndproc(
         WM_TIMER => {
             if wparam.0 == TIMER_START_ANIM {
                 START_STATE.with(|cell| {
-                    if let Some(st) = cell.borrow_mut().as_mut() {
-                        let t = (st.anim_start.elapsed().as_secs_f32() / 0.145).clamp(0.0, 1.0);
-                        let eased = 1.0 - (1.0 - t).powi(3); // easeOutCubic
-                        let cur_y = st.target_y + ((1.0 - eased) * st.slide_px as f32).round() as i32;
-                        let _ = SetWindowPos(
-                            hwnd,
-                            HWND_TOPMOST,
-                            st.target_x,
-                            cur_y,
-                            0,
-                            0,
-                            SWP_NOSIZE | SWP_NOACTIVATE,
-                        );
-                        if t >= 1.0 {
-                            st.anim_running = false;
-                            let _ = KillTimer(hwnd, TIMER_START_ANIM);
+                    if let Ok(mut b) = cell.try_borrow_mut() {
+                        if let Some(st) = b.as_mut() {
+                            let t =
+                                (st.anim_start.elapsed().as_secs_f32() / 0.145).clamp(0.0, 1.0);
+                            let eased = 1.0 - (1.0 - t).powi(3);
+                            let cur_y = st.target_y
+                                + ((1.0 - eased) * st.slide_px as f32).round() as i32;
+                            let _ = SetWindowPos(
+                                hwnd,
+                                HWND_TOPMOST,
+                                st.target_x,
+                                cur_y,
+                                0,
+                                0,
+                                SWP_NOSIZE | SWP_NOACTIVATE,
+                            );
+                            if t >= 1.0 {
+                                st.anim_running = false;
+                                let _ = KillTimer(hwnd, TIMER_START_ANIM);
+                            }
                         }
                     }
                 });
@@ -1106,22 +1091,25 @@ unsafe extern "system" fn start_wndproc(
             let px = loword(lparam.0 as usize) as f32;
             let py = hiword(lparam.0 as usize) as f32;
             START_STATE.with(|cell| {
-                if let Some(st) = cell.borrow_mut().as_mut() {
-                    if !st.tracking_mouse {
-                        let mut tme = TRACKMOUSEEVENT {
-                            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                            dwFlags: TME_LEAVE,
-                            hwndTrack: hwnd,
-                            dwHoverTime: 0,
-                        };
-                        let _ = TrackMouseEvent(&mut tme);
-                        st.tracking_mouse = true;
-                    }
-                    let sc = st.scale();
-                    let next = st.hit_test(px / sc, py / sc);
-                    if next != st.hovered {
-                        st.hovered = next;
-                        st.request_paint();
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(st) = b.as_mut() {
+                        if !st.tracking_mouse {
+                            let mut tme = TRACKMOUSEEVENT {
+                                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                                dwFlags: TME_LEAVE,
+                                hwndTrack: hwnd,
+                                dwHoverTime: 0,
+                            };
+                            let _ = TrackMouseEvent(&mut tme);
+                            st.tracking_mouse = true;
+                        }
+                        let sc = st.scale();
+                        let next = st.hit_test(px / sc, py / sc);
+                        if next != st.hovered {
+                            st.hovered = next;
+                            st.keyboard_nav = false;
+                            st.request_paint();
+                        }
                     }
                 }
             });
@@ -1129,11 +1117,13 @@ unsafe extern "system" fn start_wndproc(
         }
         WM_MOUSELEAVE => {
             START_STATE.with(|cell| {
-                if let Some(st) = cell.borrow_mut().as_mut() {
-                    st.tracking_mouse = false;
-                    if st.hovered.is_some() {
-                        st.hovered = None;
-                        st.request_paint();
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(st) = b.as_mut() {
+                        st.tracking_mouse = false;
+                        if st.hovered.is_some() {
+                            st.hovered = None;
+                            st.request_paint();
+                        }
                     }
                 }
             });
@@ -1142,14 +1132,16 @@ unsafe extern "system" fn start_wndproc(
         WM_MOUSEWHEEL => {
             let delta = hiword(wparam.0);
             START_STATE.with(|cell| {
-                if let Some(st) = cell.borrow_mut().as_mut() {
-                    let max_r = st.max_scroll_row();
-                    if delta < 0 && st.scroll_row < max_r {
-                        st.scroll_row += 1;
-                        st.request_paint();
-                    } else if delta > 0 && st.scroll_row > 0 {
-                        st.scroll_row -= 1;
-                        st.request_paint();
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(st) = b.as_mut() {
+                        let max_r = st.max_scroll_row();
+                        if delta < 0 && st.scroll_row < max_r {
+                            st.scroll_row += 1;
+                            st.request_paint();
+                        } else if delta > 0 && st.scroll_row > 0 {
+                            st.scroll_row -= 1;
+                            st.request_paint();
+                        }
                     }
                 }
             });
@@ -1159,72 +1151,129 @@ unsafe extern "system" fn start_wndproc(
             let px = loword(lparam.0 as usize) as f32;
             let py = hiword(lparam.0 as usize) as f32;
             let mut footer_act: Option<FooterBtn> = None;
+            let mut launch_pos: Option<usize> = None;
             START_STATE.with(|cell| {
-                if let Some(st) = cell.borrow().as_ref() {
-                    let sc = st.scale();
-                    match st.hit_test(px / sc, py / sc) {
-                        Some(HitTarget::AppTile(pos)) => st.launch_filtered_index(pos),
-                        Some(HitTarget::Footer(btn)) => {
-                            let _ = ShowWindow(hwnd, SW_HIDE);
-                            footer_act = Some(btn);
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(st) = b.as_mut() {
+                        let sc = st.scale();
+                        match st.hit_test(px / sc, py / sc) {
+                            Some(HitTarget::AppTile(pos)) => {
+                                st.pending_power = None;
+                                launch_pos = Some(pos);
+                            }
+                            Some(HitTarget::Footer(btn)) => {
+                                let needs_confirm =
+                                    matches!(btn, FooterBtn::Shutdown | FooterBtn::Restart);
+                                if needs_confirm && st.pending_power != Some(btn) {
+                                    st.pending_power = Some(btn);
+                                    st.request_paint();
+                                } else {
+                                    st.pending_power = None;
+                                    footer_act = Some(btn);
+                                }
+                            }
+                            None => {
+                                if st.pending_power.is_some() {
+                                    st.pending_power = None;
+                                    st.request_paint();
+                                }
+                            }
                         }
-                        None => {}
                     }
                 }
             });
-            if let Some(btn) = footer_act {
+            if let Some(pos) = launch_pos {
+                START_STATE.with(|cell| {
+                    if let Ok(b) = cell.try_borrow() {
+                        if let Some(st) = b.as_ref() {
+                            st.launch_filtered_index(pos);
+                        }
+                    }
+                });
+            } else if let Some(btn) = footer_act {
+                let _ = ShowWindow(hwnd, SW_HIDE);
                 run_power_action(btn);
             }
             return LRESULT(0);
         }
         WM_KEYDOWN => {
             let vk = wparam.0 as u16;
+            let mut exec_power: Option<FooterBtn> = None;
+            let mut launch_pos: Option<usize> = None;
             START_STATE.with(|cell| {
-                if let Some(st) = cell.borrow_mut().as_mut() {
-                    if vk == VK_ESCAPE.0 {
-                        if !st.query.is_empty() {
-                            st.query.clear();
-                            st.refilter();
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(st) = b.as_mut() {
+                        if vk == VK_ESCAPE.0 {
+                            if st.pending_power.is_some() {
+                                st.pending_power = None;
+                                st.request_paint();
+                            } else if !st.query.is_empty() {
+                                st.query.clear();
+                                st.refilter();
+                                st.request_paint();
+                            } else {
+                                let _ = ShowWindow(hwnd, SW_HIDE);
+                            }
+                        } else if vk == VK_RETURN.0 {
+                            if let Some(pending) = st.pending_power.take() {
+                                exec_power = Some(pending);
+                            } else if let Some(ref res) = st.calc_result {
+                                copy_to_clipboard(res);
+                                let _ = ShowWindow(hwnd, SW_HIDE);
+                            } else if let Some(cmd) = match_quick_command(&st.query) {
+                                if matches!(cmd, FooterBtn::Shutdown | FooterBtn::Restart) {
+                                    st.pending_power = Some(cmd);
+                                    st.request_paint();
+                                } else {
+                                    exec_power = Some(cmd);
+                                }
+                            } else if !st.filtered.is_empty() {
+                                let idx = st.selected_idx.min(st.filtered.len() - 1);
+                                launch_pos = Some(idx);
+                            }
+                        } else if vk == VK_BACK.0 {
+                            st.pending_power = None;
+                            if !st.query.is_empty() {
+                                st.query.pop();
+                                st.refilter();
+                                st.request_paint();
+                            }
+                        } else if vk == VK_RIGHT.0 && st.selected_idx + 1 < st.filtered.len() {
+                            st.selected_idx += 1;
+                            st.keyboard_nav = true;
+                            st.ensure_selected_visible();
                             st.request_paint();
-                        } else {
-                            let _ = ShowWindow(hwnd, SW_HIDE);
-                        }
-                    } else if vk == VK_RETURN.0 {
-                        if let Some(ref res) = st.calc_result {
-                            copy_to_clipboard(res);
-                            let _ = ShowWindow(hwnd, SW_HIDE);
-                        } else if let Some(cmd) = match_quick_command(&st.query) {
-                            let _ = ShowWindow(hwnd, SW_HIDE);
-                            run_power_action(cmd);
-                        } else if !st.filtered.is_empty() {
-                            let idx = st.selected_idx.min(st.filtered.len() - 1);
-                            st.launch_filtered_index(idx);
-                        }
-                    } else if vk == VK_BACK.0 {
-                        if !st.query.is_empty() {
-                            st.query.pop();
-                            st.refilter();
+                        } else if vk == VK_LEFT.0 && st.selected_idx > 0 {
+                            st.selected_idx -= 1;
+                            st.keyboard_nav = true;
+                            st.ensure_selected_visible();
+                            st.request_paint();
+                        } else if vk == VK_DOWN.0 && st.selected_idx + COLS < st.filtered.len() {
+                            st.selected_idx += COLS;
+                            st.keyboard_nav = true;
+                            st.ensure_selected_visible();
+                            st.request_paint();
+                        } else if vk == VK_UP.0 && st.selected_idx >= COLS {
+                            st.selected_idx -= COLS;
+                            st.keyboard_nav = true;
+                            st.ensure_selected_visible();
                             st.request_paint();
                         }
-                    } else if vk == VK_RIGHT.0 && st.selected_idx + 1 < st.filtered.len() {
-                        st.selected_idx += 1;
-                        st.ensure_selected_visible();
-                        st.request_paint();
-                    } else if vk == VK_LEFT.0 && st.selected_idx > 0 {
-                        st.selected_idx -= 1;
-                        st.ensure_selected_visible();
-                        st.request_paint();
-                    } else if vk == VK_DOWN.0 && st.selected_idx + COLS < st.filtered.len() {
-                        st.selected_idx += COLS;
-                        st.ensure_selected_visible();
-                        st.request_paint();
-                    } else if vk == VK_UP.0 && st.selected_idx >= COLS {
-                        st.selected_idx -= COLS;
-                        st.ensure_selected_visible();
-                        st.request_paint();
                     }
                 }
             });
+            if let Some(btn) = exec_power {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+                run_power_action(btn);
+            } else if let Some(idx) = launch_pos {
+                START_STATE.with(|cell| {
+                    if let Ok(b) = cell.try_borrow() {
+                        if let Some(st) = b.as_ref() {
+                            st.launch_filtered_index(idx);
+                        }
+                    }
+                });
+            }
             return LRESULT(0);
         }
         WM_CHAR => {
@@ -1232,11 +1281,14 @@ unsafe extern "system" fn start_wndproc(
             if let Some(c) = char::from_u32(ch_u32) {
                 if !c.is_control() {
                     START_STATE.with(|cell| {
-                        if let Some(st) = cell.borrow_mut().as_mut() {
-                            if st.query.len() < 40 {
-                                st.query.push(c);
-                                st.refilter();
-                                st.request_paint();
+                        if let Ok(mut b) = cell.try_borrow_mut() {
+                            if let Some(st) = b.as_mut() {
+                                if st.query.len() < 40 {
+                                    st.pending_power = None;
+                                    st.query.push(c);
+                                    st.refilter();
+                                    st.request_paint();
+                                }
                             }
                         }
                     });
@@ -1249,7 +1301,12 @@ unsafe extern "system" fn start_wndproc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
-fn ensure_initialized(material: BackdropMaterial, dark: bool, pinned: &[PinnedApp]) {
+fn ensure_initialized(
+    material: BackdropMaterial,
+    accent: AccentPreset,
+    dark: bool,
+    pinned: &[PinnedApp],
+) {
     let already = START_STATE.with(|c| c.borrow().is_some());
     if already {
         return;
@@ -1296,11 +1353,13 @@ fn ensure_initialized(material: BackdropMaterial, dark: bool, pinned: &[PinnedAp
         let Ok(d2d): windows::core::Result<ID2D1Factory> =
             D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
         else {
+            let _ = DestroyWindow(hwnd);
             return;
         };
         let Ok(dwrite): windows::core::Result<IDWriteFactory> =
             DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
         else {
+            let _ = DestroyWindow(hwnd);
             return;
         };
 
@@ -1323,6 +1382,7 @@ fn ensure_initialized(material: BackdropMaterial, dark: bool, pinned: &[PinnedAp
             presentOptions: D2D1_PRESENT_OPTIONS_NONE,
         };
         let Ok(rt) = d2d.CreateHwndRenderTarget(&rt_props, &hwnd_props) else {
+            let _ = DestroyWindow(hwnd);
             return;
         };
         rt.SetDpi(dpi, dpi);
@@ -1409,7 +1469,9 @@ fn ensure_initialized(material: BackdropMaterial, dark: bool, pinned: &[PinnedAp
             *cell.borrow_mut() = Some(StartMenuState {
                 hwnd,
                 dpi,
+                ui_scale: 1.0,
                 material,
+                accent,
                 dark,
                 _d2d: d2d,
                 _dwrite: dwrite,
@@ -1425,6 +1487,8 @@ fn ensure_initialized(material: BackdropMaterial, dark: bool, pinned: &[PinnedAp
                 calc_result: None,
                 scroll_row: 0,
                 selected_idx: 0,
+                keyboard_nav: false,
+                pending_power: None,
                 hovered: None,
                 tracking_mouse: false,
                 username,
@@ -1450,13 +1514,16 @@ pub fn is_open() -> bool {
     })
 }
 
-pub fn sync_theme(material: BackdropMaterial, dark: bool) {
+pub fn sync_theme(material: BackdropMaterial, accent: AccentPreset, dark: bool) {
     START_STATE.with(|cell| {
-        if let Some(st) = cell.borrow_mut().as_mut() {
-            st.material = material;
-            st.dark = dark;
-            backdrop::apply_backdrop(st.hwnd, material, BarMode::Floating, dark);
-            st.request_paint();
+        if let Ok(mut b) = cell.try_borrow_mut() {
+            if let Some(st) = b.as_mut() {
+                st.material = material;
+                st.accent = accent;
+                st.dark = dark;
+                backdrop::apply_backdrop(st.hwnd, material, BarMode::Floating, dark);
+                st.request_paint();
+            }
         }
     });
 }
@@ -1464,11 +1531,13 @@ pub fn sync_theme(material: BackdropMaterial, dark: bool) {
 pub fn toggle(
     anchor_center_x: i32,
     bar_top_y: i32,
+    bar_height_dip: i32,
     material: BackdropMaterial,
+    accent: AccentPreset,
     dark: bool,
     pinned: &[PinnedApp],
 ) {
-    ensure_initialized(material, dark, pinned);
+    ensure_initialized(material, accent, dark, pinned);
 
     let show_params: Option<(HWND, i32, i32, i32, i32)> = START_STATE.with(|cell| {
         let Ok(mut b) = cell.try_borrow_mut() else {
@@ -1482,22 +1551,27 @@ pub fn toggle(
             }
 
             let dpi = (GetDpiForWindow(st.hwnd) as f32).max(96.0);
-            let scale = dpi / 96.0;
+            let ui_scale = (bar_height_dip as f32 / 40.0).clamp(0.80, 1.12);
+            let scale = (dpi / 96.0) * ui_scale;
             let px_w = (MENU_W * scale).round() as i32;
             let px_h = (MENU_H * scale).round() as i32;
             st.dpi = dpi;
-            st.rt.SetDpi(dpi, dpi);
+            st.ui_scale = ui_scale;
+            st.rt.SetDpi(dpi * ui_scale, dpi * ui_scale);
             let _ = st.rt.Resize(&D2D_SIZE_U {
                 width: px_w as u32,
                 height: px_h as u32,
             });
 
             st.material = material;
+            st.accent = accent;
             st.dark = dark;
             backdrop::apply_backdrop(st.hwnd, material, BarMode::Floating, dark);
 
             st.query.clear();
             st.hovered = None;
+            st.keyboard_nav = false;
+            st.pending_power = None;
             st.refilter();
 
             let screen_w = GetSystemMetrics(SM_CXSCREEN);
@@ -1525,5 +1599,21 @@ pub fn toggle(
             SetTimer(hwnd, TIMER_START_ANIM, 8, None);
             let _ = InvalidateRect(hwnd, None, false);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_eval_math_expr() {
+        assert_eq!(eval_math_expr("2 + 2").as_deref(), Some("4"));
+        assert_eq!(eval_math_expr("250 * 1.19").as_deref(), Some("297.5"));
+        assert_eq!(eval_math_expr("(1200 + 300) / 4").as_deref(), Some("375"));
+        assert_eq!(eval_math_expr("20% * 500").as_deref(), Some("100"));
+        assert_eq!(eval_math_expr("10 / 0"), None);
+        assert_eq!(eval_math_expr("brave"), None);
+        assert_eq!(eval_math_expr("42"), None);
     }
 }

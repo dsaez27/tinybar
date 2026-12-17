@@ -1,28 +1,38 @@
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
 use windows::core::w;
 use windows::Win32::Foundation::{COLORREF, HWND, RECT};
 use windows::Win32::Graphics::Gdi::{CreateRectRgn, SetWindowRgn, HRGN};
+use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, FindWindowW, GetSystemMetrics, GetWindowLongPtrW, IsWindowVisible,
-    SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW,
-    GWL_EXSTYLE, HWND_BOTTOM, HWND_TOPMOST, LWA_ALPHA, SM_CXSCREEN, SM_CYSCREEN, SPIF_SENDCHANGE,
-    SPI_SETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW,
-    WS_EX_LAYERED, WS_EX_TRANSPARENT,
+    FindWindowExW, FindWindowW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
+    IsWindowVisible, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    SystemParametersInfoW, GWL_EXSTYLE, HWND_BOTTOM, HWND_TOPMOST, LWA_ALPHA, SM_CXSCREEN,
+    SM_CYSCREEN, SPIF_SENDCHANGE, SPI_SETWORKAREA, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOSIZE,
+    SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WS_EX_LAYERED, WS_EX_TRANSPARENT,
 };
 
 use crate::config::BarMode;
 
 static NATIVE_HIDDEN: AtomicBool = AtomicBool::new(false);
+static PRIMARY_TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
+
+pub fn is_native_tray_hwnd(hwnd: HWND) -> bool {
+    let raw = PRIMARY_TRAY_HWND.load(Ordering::Relaxed);
+    raw != 0 && hwnd.0 as isize == raw
+}
 
 unsafe fn make_tray_invisible(hwnd: HWND) {
-    // 1. Apply 0x0 empty window region so DWM renders 0 pixels even if Explorer wakes it up
+    let screen_h = GetSystemMetrics(SM_CYSCREEN);
+    // 1. Disable input & interaction completely on native taskbar while TinyBar runs
+    let _ = EnableWindow(hwnd, false);
+    // 2. Apply 0x0 empty window region so DWM renders 0 pixels
     let empty_rgn = CreateRectRgn(0, 0, 0, 0);
     if !empty_rgn.is_invalid() {
         let _ = SetWindowRgn(hwnd, empty_rgn, true);
     }
-    // 2. Also set 0 alpha + click-through + SW_HIDE + send to bottom
+    // 3. Set 0 alpha + click-through + SW_HIDE + push off-screen to bottom
     let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
     let new_ex = ex | WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0;
     SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex as isize);
@@ -32,19 +42,28 @@ unsafe fn make_tray_invisible(hwnd: HWND) {
         hwnd,
         HWND_BOTTOM,
         0,
+        screen_h + 500,
         0,
         0,
-        0,
-        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+        SWP_NOACTIVATE | SWP_NOSIZE | SWP_HIDEWINDOW,
     );
 }
 
-/// Fast (<5µs) guard: if Explorer tries to re-show the native taskbar, suppress it immediately.
+/// Instant guard called on WinEvents or timer: suppresses Shell_TrayWnd if Explorer wakes it.
 pub fn ensure_native_taskbar_hidden() {
+    if !NATIVE_HIDDEN.load(Ordering::Relaxed) {
+        return;
+    }
     unsafe {
         if let Ok(hwnd) = FindWindowW(w!("Shell_TrayWnd"), None) {
-            if !hwnd.is_invalid() && IsWindowVisible(hwnd).as_bool() {
-                make_tray_invisible(hwnd);
+            if !hwnd.is_invalid() {
+                PRIMARY_TRAY_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+                let mut rc = RECT::default();
+                let _ = GetWindowRect(hwnd, &mut rc);
+                let screen_h = GetSystemMetrics(SM_CYSCREEN);
+                if IsWindowVisible(hwnd).as_bool() || rc.top < screen_h {
+                    make_tray_invisible(hwnd);
+                }
             }
         }
         let mut prev = HWND::default();
@@ -61,8 +80,21 @@ pub fn ensure_native_taskbar_hidden() {
     }
 }
 
+/// Immediately re-hides a specific native tray HWND ONLY if it became visible (prevents loops).
+pub fn suppress_tray_hwnd_now(hwnd: HWND) {
+    if NATIVE_HIDDEN.load(Ordering::Relaxed) {
+        unsafe {
+            if IsWindowVisible(hwnd).as_bool() {
+                make_tray_invisible(hwnd);
+            }
+        }
+    }
+}
+
 unsafe fn make_tray_visible(hwnd: HWND) {
-    // Restore full window region (NULL HRGN)
+    let screen_w = GetSystemMetrics(SM_CXSCREEN);
+    let screen_h = GetSystemMetrics(SM_CYSCREEN);
+    let _ = EnableWindow(hwnd, true);
     let _ = SetWindowRgn(hwnd, HRGN::default(), true);
     let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
     let new_ex = (ex | WS_EX_LAYERED.0) & !WS_EX_TRANSPARENT.0;
@@ -73,19 +105,19 @@ unsafe fn make_tray_visible(hwnd: HWND) {
         hwnd,
         HWND_TOPMOST,
         0,
-        0,
-        0,
-        0,
-        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+        (screen_h - 48).max(0),
+        screen_w,
+        48,
+        SWP_NOACTIVATE | SWP_SHOWWINDOW,
     );
 }
 
-/// Hides the native Windows primary & secondary taskbars using 0-alpha click-through
-/// instead of SW_HIDE, so Windows 11 Start Menu, Win+A, Win+N, and System Tray keep working!
+/// Disables and hides the native Windows primary & secondary taskbars while TinyBar runs.
 pub fn hide_native_taskbar() {
     unsafe {
         if let Ok(hwnd) = FindWindowW(w!("Shell_TrayWnd"), None) {
             if !hwnd.is_invalid() {
+                PRIMARY_TRAY_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
                 make_tray_invisible(hwnd);
             }
         }
@@ -161,6 +193,7 @@ impl AppBarGuard {
 
     /// Reserves screen bottom space via SPI_SETWORKAREA (or full screen when auto_hide is true)
     /// and positions TinyBar.
+    #[allow(clippy::too_many_arguments)]
     pub fn update_position(
         &mut self,
         mode: BarMode,

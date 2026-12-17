@@ -10,7 +10,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
     D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_FACTORY_TYPE_SINGLE_THREADED,
     D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES,
-    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
@@ -23,16 +23,16 @@ use windows::Win32::Graphics::Gdi::{InvalidateRect, ValidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetSystemMetrics, IsWindowVisible, RegisterClassExW,
-    SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, SM_CXSCREEN, SM_CYSCREEN,
-    SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, WM_ERASEBKGND, WM_PAINT, WNDCLASSEXW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetSystemMetrics, IsWindowVisible,
+    RegisterClassExW, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, SM_CXSCREEN,
+    SM_CYSCREEN, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, WM_ERASEBKGND, WM_PAINT, WNDCLASSEXW,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::backdrop;
 use crate::config::{BackdropMaterial, BarMode};
 
-const TIP_H_DIP: f32 = 28.0;
+const TIP_H_DIP: f32 = 25.0;
 
 struct TooltipState {
     hwnd: HWND,
@@ -61,21 +61,45 @@ impl TooltipState {
             match self.material {
                 BackdropMaterial::Solid => {
                     let bg = if dark {
-                        rgba(0.12, 0.12, 0.14, 0.98)
+                        rgba(0.105, 0.108, 0.12, 0.99)
                     } else {
-                        rgba(0.96, 0.96, 0.98, 0.98)
+                        rgba(0.955, 0.96, 0.97, 0.99)
                     };
                     self.rt.Clear(Some(&bg));
                 }
                 _ => {
-                    self.rt.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
+                    let tint = if dark {
+                        rgba(0.055, 0.06, 0.075, 0.34)
+                    } else {
+                        rgba(1.0, 1.0, 1.0, 0.18)
+                    };
+                    self.rt.Clear(Some(&tint));
                 }
             }
 
-            let fg = if dark {
-                rgba(0.96, 0.96, 0.98, 1.0)
+            let border_col = if dark {
+                rgba(1.0, 1.0, 1.0, 0.12)
             } else {
-                rgba(0.10, 0.10, 0.12, 1.0)
+                rgba(0.0, 0.0, 0.0, 0.10)
+            };
+            if let Ok(border_brush) = self.rt.CreateSolidColorBrush(&border_col, None) {
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: 0.5,
+                        top: 0.5,
+                        right: w - 0.5,
+                        bottom: h - 0.5,
+                    },
+                    radiusX: 5.0,
+                    radiusY: 5.0,
+                };
+                self.rt.DrawRoundedRectangle(&rr, &border_brush, 1.0, None);
+            }
+
+            let fg = if dark {
+                rgba(0.96, 0.97, 0.99, 1.0)
+            } else {
+                rgba(0.10, 0.11, 0.13, 1.0)
             };
             if let Ok(brush) = self.rt.CreateSolidColorBrush(&fg, None) {
                 let wide: Vec<u16> = self.text.encode_utf16().collect();
@@ -163,16 +187,19 @@ fn ensure_init(material: BackdropMaterial, dark: bool) {
         };
 
         let dpi = (GetDpiForWindow(hwnd) as f32).max(96.0);
-        backdrop::apply_backdrop(hwnd, material, BarMode::Floating, dark);
+        // Use Edge (DWMWCP_ROUNDSMALL) on tiny tooltips for minimal DWM drop shadow
+        backdrop::apply_backdrop(hwnd, material, BarMode::Edge, dark);
 
         let Ok(d2d): windows::core::Result<ID2D1Factory> =
             D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
         else {
+            let _ = DestroyWindow(hwnd);
             return;
         };
         let Ok(dwrite): windows::core::Result<IDWriteFactory> =
             DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
         else {
+            let _ = DestroyWindow(hwnd);
             return;
         };
 
@@ -195,6 +222,7 @@ fn ensure_init(material: BackdropMaterial, dark: bool) {
             presentOptions: D2D1_PRESENT_OPTIONS_NONE,
         };
         let Ok(rt) = d2d.CreateHwndRenderTarget(&rt_props, &hwnd_props) else {
+            let _ = DestroyWindow(hwnd);
             return;
         };
         rt.SetDpi(dpi, dpi);
@@ -256,20 +284,25 @@ pub fn show(
             let dpi = (GetDpiForWindow(st.hwnd) as f32).max(96.0);
             let scale = dpi / 96.0;
 
-            let char_count = text.chars().count();
-            let dip_w = (char_count as f32 * 6.8 + 24.0).clamp(58.0, 260.0);
+            let clean: String = if text.chars().count() > 28 {
+                format!("{}…", text.chars().take(27).collect::<String>())
+            } else {
+                text.to_string()
+            };
+            let char_count = clean.chars().count();
+            let dip_w = (char_count as f32 * 6.8 + 22.0).clamp(52.0, 230.0);
             let px_w = (dip_w * scale).round() as i32;
             let px_h = (TIP_H_DIP * scale).round() as i32;
 
             let theme_changed = st.material != material || st.dark != dark;
             st.dpi = dpi;
             st.dip_w = dip_w;
-            st.text = text.to_string();
+            st.text = clean;
             st.material = material;
             st.dark = dark;
 
             if theme_changed {
-                backdrop::apply_backdrop(st.hwnd, material, BarMode::Floating, dark);
+                backdrop::apply_backdrop(st.hwnd, material, BarMode::Edge, dark);
             }
 
             st.rt.SetDpi(dpi, dpi);

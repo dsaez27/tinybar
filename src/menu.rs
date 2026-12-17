@@ -45,6 +45,7 @@ const ID_MOD_VOL: usize = 404;
 const ID_MOD_NET: usize = 405;
 const ID_MOD_BAT: usize = 406;
 const ID_MOD_CLOCK: usize = 407;
+const ID_MOD_DESKTOP: usize = 408;
 
 const ID_APP_PIN: usize = 501;
 const ID_APP_CLOSE: usize = 502;
@@ -155,8 +156,8 @@ pub fn show_context_menu(
 
             for (id, h, label) in [
                 (ID_H_32, 36, "Altura: Compacta (36px)"),
-                (ID_H_36, 42, "Altura: Equilibrada (42px)"),
-                (ID_H_42, 46, "Altura: Cómoda (46px)"),
+                (ID_H_36, 40, "Altura: Equilibrada (40px)"),
+                (ID_H_42, 44, "Altura: Cómoda (44px)"),
             ] {
                 let w = wide(label);
                 let _ = AppendMenuW(
@@ -185,6 +186,7 @@ pub fn show_context_menu(
                 (ID_MOD_NET, cfg.modules.network, "Red"),
                 (ID_MOD_BAT, cfg.modules.battery, "Batería (si aplica)"),
                 (ID_MOD_CLOCK, cfg.modules.clock, "Reloj"),
+                (ID_MOD_DESKTOP, cfg.modules.show_desktop, "Mostrar escritorio"),
             ] {
                 let w = wide(label);
                 let _ = AppendMenuW(
@@ -236,8 +238,8 @@ pub fn show_context_menu(
             ID_TOGGLE_COMPACT => MenuAction::ToggleCompactWidth,
             ID_TOGGLE_AUTOHIDE => MenuAction::ToggleAutoHide,
             ID_H_32 => MenuAction::SetHeight(36),
-            ID_H_36 => MenuAction::SetHeight(42),
-            ID_H_42 => MenuAction::SetHeight(46),
+            ID_H_36 => MenuAction::SetHeight(40),
+            ID_H_42 => MenuAction::SetHeight(44),
             ID_MOD_START => MenuAction::ToggleModule("start"),
             ID_MOD_APPS => MenuAction::ToggleModule("apps"),
             ID_MOD_TRAY => MenuAction::ToggleModule("system_tray"),
@@ -245,6 +247,7 @@ pub fn show_context_menu(
             ID_MOD_NET => MenuAction::ToggleModule("network"),
             ID_MOD_BAT => MenuAction::ToggleModule("battery"),
             ID_MOD_CLOCK => MenuAction::ToggleModule("clock"),
+            ID_MOD_DESKTOP => MenuAction::ToggleModule("show_desktop"),
             ID_APP_PIN => app_target
                 .map(|(idx, _)| MenuAction::PinOrUnpinApp(idx))
                 .unwrap_or(MenuAction::None),

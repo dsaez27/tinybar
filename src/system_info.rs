@@ -14,7 +14,7 @@ use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_A,
-    VK_LWIN, VK_N,
+    VK_D, VK_LWIN, VK_N,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -105,6 +105,11 @@ pub fn open_quick_settings() {
     send_key_combo(&[VK_LWIN, VK_A]);
 }
 
+/// Toggles Show Desktop / Restore Windows (Win + D).
+pub fn show_desktop() {
+    send_key_combo(&[VK_LWIN, VK_D]);
+}
+
 /// Opens a Windows ms-settings URI or executable.
 pub fn open_uri(uri: &str) {
     let wide: Vec<u16> = Path::new(uri)
@@ -136,13 +141,14 @@ fn get_audio_endpoint() -> Option<IAudioEndpointVolume> {
 pub fn get_volume_state() -> VolumeState {
     if let Some(ep) = get_audio_endpoint() {
         unsafe {
-            let level = ep.GetMasterVolumeLevelScalar().unwrap_or(0.0);
-            let muted = ep.GetMute().map(|b| b.as_bool()).unwrap_or(false);
-            return VolumeState {
-                percent: (level * 100.0).round().clamp(0.0, 100.0) as u8,
-                muted,
-                available: true,
-            };
+            if let Ok(level) = ep.GetMasterVolumeLevelScalar() {
+                let muted = ep.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+                return VolumeState {
+                    percent: (level * 100.0).round().clamp(0.0, 100.0) as u8,
+                    muted,
+                    available: true,
+                };
+            }
         }
     }
     VolumeState {
@@ -181,7 +187,7 @@ pub fn get_network_state() -> NetworkState {
         let Ok(mgr): Result<INetworkListManager, _> =
             CoCreateInstance(&NetworkListManager, None, CLSCTX_ALL)
         else {
-            return NetworkState::Connected;
+            return NetworkState::Disconnected;
         };
         let connected = mgr
             .IsConnectedToInternet()

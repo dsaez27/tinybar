@@ -2,10 +2,9 @@ use std::cell::RefCell;
 use std::mem::size_of;
 
 use windows::core::w;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
-    D2D_SIZE_U,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
@@ -29,19 +28,23 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetSystemMetrics, IsWindowVisible, LoadCursorW, PostMessageW,
-    RegisterClassExW, SetForegroundWindow, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW,
-    HTCAPTION, HTCLIENT, HWND_TOP, IDC_ARROW, SM_CXSCREEN, SM_CYSCREEN, SWP_SHOWWINDOW, SW_HIDE,
-    SW_SHOW, WM_CLOSE, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST,
-    WM_PAINT, WNDCLASSEXW, WS_EX_APPWINDOW, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetSystemMetrics, IsWindowVisible, LoadCursorW,
+    PostMessageW, RegisterClassExW, SetForegroundWindow, SetWindowPos, ShowWindow, CS_HREDRAW,
+    CS_VREDRAW, HTCAPTION, HTCLIENT, HWND_TOP, IDC_ARROW, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WNDCLASSEXW, WS_EX_APPWINDOW,
+    WS_POPUP,
 };
 
 use crate::backdrop;
-use crate::config::{is_startup_enabled, set_startup_enabled, BackdropMaterial, BarMode, Config};
+use crate::config::{
+    is_startup_enabled, set_startup_enabled, AccentPreset, BackdropMaterial, BarMode, Config,
+};
 use crate::system_info::open_uri;
+use crate::theme::{accent_color, palette};
 
 const WIN_W: f32 = 760.0;
-const WIN_H: f32 = 500.0;
+const WIN_H: f32 = 572.0;
 const TITLE_H: f32 = 42.0;
 const SIDEBAR_W: f32 = 186.0;
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -86,6 +89,7 @@ enum Action {
     OpenConfigFile,
     ResetDefaults,
     SetMaterial(BackdropMaterial),
+    SetAccent(AccentPreset),
     SetMode(BarMode),
     ToggleCompactWidth,
     ToggleAutoHide,
@@ -184,6 +188,9 @@ impl SettingsState {
                 self.cfg.material = m;
                 backdrop::apply_backdrop(self.hwnd, m, BarMode::Floating, self.dark);
             }
+            Action::SetAccent(a) => {
+                self.cfg.accent = a;
+            }
             Action::SetMode(m) => {
                 self.cfg.mode = m;
             }
@@ -204,6 +211,7 @@ impl SettingsState {
                 "network" => self.cfg.modules.network = !self.cfg.modules.network,
                 "battery" => self.cfg.modules.battery = !self.cfg.modules.battery,
                 "clock" => self.cfg.modules.clock = !self.cfg.modules.clock,
+                "show_desktop" => self.cfg.modules.show_desktop = !self.cfg.modules.show_desktop,
                 _ => {}
             },
         }
@@ -230,62 +238,28 @@ impl SettingsState {
         let w = WIN_W;
         let h = WIN_H;
 
+        let pal = palette(self.cfg.accent, dark);
         unsafe {
             self.rt.BeginDraw();
 
-            // Arke-inspired deep translucent dark glass surface
             match self.cfg.material {
                 BackdropMaterial::Solid => {
-                    let bg = if dark {
-                        rgba(0.105, 0.108, 0.12, 0.99)
-                    } else {
-                        rgba(0.955, 0.96, 0.97, 0.99)
-                    };
-                    self.rt.Clear(Some(&bg));
+                    self.rt.Clear(Some(&pal.solid_bg));
                 }
                 _ => {
-                    let tint = if dark {
-                        rgba(0.06, 0.065, 0.08, 0.62)
-                    } else {
-                        rgba(0.97, 0.97, 0.99, 0.55)
-                    };
-                    self.rt.Clear(Some(&tint));
+                    self.rt.Clear(Some(&pal.settings_tint));
                 }
             }
 
-            let fg = if dark {
-                rgba(0.95, 0.96, 0.98, 1.0)
-            } else {
-                rgba(0.10, 0.11, 0.13, 1.0)
-            };
-            let muted = if dark {
-                rgba(0.62, 0.64, 0.70, 1.0)
-            } else {
-                rgba(0.40, 0.42, 0.47, 1.0)
-            };
-            let card_bg = if dark {
-                rgba(1.0, 1.0, 1.0, 0.045)
-            } else {
-                rgba(1.0, 1.0, 1.0, 0.65)
-            };
-            let hover_bg = if dark {
-                rgba(1.0, 1.0, 1.0, 0.085)
-            } else {
-                rgba(0.0, 0.0, 0.0, 0.06)
-            };
-            let border_col = if dark {
-                rgba(1.0, 1.0, 1.0, 0.09)
-            } else {
-                rgba(0.0, 0.0, 0.0, 0.10)
-            };
-            let green = rgba(0.16, 0.76, 0.42, 1.0); // Arke-style emerald green toggle
-            let switch_off = if dark {
-                rgba(1.0, 1.0, 1.0, 0.16)
-            } else {
-                rgba(0.0, 0.0, 0.0, 0.18)
-            };
-            let white = rgba(1.0, 1.0, 1.0, 1.0);
-            let danger_hover = rgba(0.85, 0.22, 0.25, 0.85);
+            let fg = pal.fg;
+            let muted = pal.muted;
+            let card_bg = pal.card_bg;
+            let hover_bg = pal.hover_bg;
+            let border_col = pal.border;
+            let green = pal.accent;
+            let switch_off = pal.switch_off;
+            let white = pal.accent_fg;
+            let danger_hover = pal.danger_hover;
 
             let Ok(fg_b) = self.rt.CreateSolidColorBrush(&fg, None) else {
                 let _ = self.rt.EndDraw(None, None);
@@ -323,6 +297,19 @@ impl SettingsState {
                 let _ = self.rt.EndDraw(None, None);
                 return;
             };
+
+            // Crisp 1px specular glass rim
+            let outer_rr = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: 0.5,
+                    top: 0.5,
+                    right: w - 0.5,
+                    bottom: h - 0.5,
+                },
+                radiusX: 8.0,
+                radiusY: 8.0,
+            };
+            self.rt.DrawRoundedRectangle(&outer_rr, &border_b, 1.0, None);
 
             // Titlebar
             draw_text(
@@ -750,10 +737,8 @@ impl SettingsState {
                         };
                         self.rt.FillRoundedRectangle(
                             &rr,
-                            if active {
+                            if active || self.hovered == Some(act) {
                                 &hover_b
-                            } else if self.hovered == Some(act) {
-                                &card_b
                             } else {
                                 &card_b
                             },
@@ -766,7 +751,86 @@ impl SettingsState {
                         );
                         draw_text(&self.rt, &self.pill_fmt, mat.label(), pr, &fg_b);
                     }
-                    y += 82.0;
+                    y += 78.0;
+
+                    // Accent color selector card (Windows + 5 curated 2026 presets)
+                    draw_text(
+                        &self.rt,
+                        &self.section_fmt,
+                        "Color de acento",
+                        D2D_RECT_F {
+                            left: cx + 2.0,
+                            top: y,
+                            right: cx + cw,
+                            bottom: y + 20.0,
+                        },
+                        &muted_b,
+                    );
+                    y += 24.0;
+                    draw_card(&self.rt, cx, y, cw, 58.0, &card_b, &border_b);
+                    let presets = AccentPreset::all();
+                    let sw_w = (cw - 28.0 - 30.0) / 6.0;
+                    for (i, preset) in presets.iter().enumerate() {
+                        let px = cx + 14.0 + i as f32 * (sw_w + 6.0);
+                        let pr = D2D_RECT_F {
+                            left: px,
+                            top: y + 12.0,
+                            right: px + sw_w,
+                            bottom: y + 46.0,
+                        };
+                        let act = Action::SetAccent(*preset);
+                        self.zones.push(HitZone {
+                            rect: pr,
+                            action: act,
+                        });
+                        let active = self.cfg.accent == *preset;
+                        let rr = D2D1_ROUNDED_RECT {
+                            rect: pr,
+                            radiusX: 8.0,
+                            radiusY: 8.0,
+                        };
+                        self.rt.FillRoundedRectangle(
+                            &rr,
+                            if active || self.hovered == Some(act) {
+                                &hover_b
+                            } else {
+                                &card_b
+                            },
+                        );
+                        self.rt.DrawRoundedRectangle(
+                            &rr,
+                            if active { &green_b } else { &border_b },
+                            if active { 1.5 } else { 1.0 },
+                            None,
+                        );
+                        let dot_col = accent_color(*preset, dark);
+                        if let Ok(dot_b) = self.rt.CreateSolidColorBrush(&dot_col, None) {
+                            self.rt.FillEllipse(
+                                &D2D1_ELLIPSE {
+                                    point: D2D_POINT_2F {
+                                        x: pr.left + 13.0,
+                                        y: (pr.top + pr.bottom) * 0.5,
+                                    },
+                                    radiusX: 5.0,
+                                    radiusY: 5.0,
+                                },
+                                &dot_b,
+                            );
+                        }
+                        draw_text(
+                            &self.rt,
+                            &self.pill_fmt,
+                            preset.label(),
+                            D2D_RECT_F {
+                                left: pr.left + 20.0,
+                                top: pr.top,
+                                right: pr.right - 3.0,
+                                bottom: pr.bottom,
+                            },
+                            &fg_b,
+                        );
+                    }
+                    y += 74.0;
 
                     // Mode & Compact width
                     draw_text(
@@ -813,7 +877,11 @@ impl SettingsState {
                         };
                         self.rt.FillRoundedRectangle(
                             &rr,
-                            if active { &hover_b } else { &card_b },
+                            if active || self.hovered == Some(act) {
+                                &hover_b
+                            } else {
+                                &card_b
+                            },
                         );
                         self.rt.DrawRoundedRectangle(
                             &rr,
@@ -952,8 +1020,8 @@ impl SettingsState {
                     draw_card(&self.rt, cx, y, cw, 62.0, &card_b, &border_b);
                     let heights = [
                         (36, "Compacta (36 px)"),
-                        (42, "Equilibrada (42 px)"),
-                        (46, "Cómoda (46 px)"),
+                        (40, "Equilibrada (40 px)"),
+                        (44, "Cómoda (44 px)"),
                     ];
                     let hw = (cw - 28.0 - 16.0) / 3.0;
                     for (i, (hv, label)) in heights.iter().enumerate() {
@@ -977,7 +1045,11 @@ impl SettingsState {
                         };
                         self.rt.FillRoundedRectangle(
                             &rr,
-                            if active { &hover_b } else { &card_b },
+                            if active || self.hovered == Some(act) {
+                                &hover_b
+                            } else {
+                                &card_b
+                            },
                         );
                         self.rt.DrawRoundedRectangle(
                             &rr,
@@ -1005,6 +1077,11 @@ impl SettingsState {
                             self.cfg.modules.battery,
                         ),
                         ("clock", "Reloj", self.cfg.modules.clock),
+                        (
+                            "show_desktop",
+                            "Mostrar escritorio (botón derecho)",
+                            self.cfg.modules.show_desktop,
+                        ),
                     ];
                     let row_h = 48.0_f32;
                     let card_h = row_h * mods.len() as f32;
@@ -1211,10 +1288,6 @@ unsafe fn draw_text(
     );
 }
 
-fn rgba(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
-    D2D1_COLOR_F { r, g, b, a }
-}
-
 fn loword(val: usize) -> i16 {
     (val & 0xFFFF) as i16
 }
@@ -1261,6 +1334,35 @@ unsafe extern "system" fn settings_wndproc(
             } else {
                 HTCLIENT as isize
             });
+        }
+        WM_DPICHANGED => {
+            let new_dpi = (loword(wparam.0) as f32).max(96.0);
+            let suggested = *(lparam.0 as *const RECT);
+            let px_w = (suggested.right - suggested.left).max(200);
+            let px_h = (suggested.bottom - suggested.top).max(200);
+            SETTINGS_STATE.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(st) = b.as_mut() {
+                        st.dpi = new_dpi;
+                        st.rt.SetDpi(new_dpi, new_dpi);
+                        let _ = st.rt.Resize(&D2D_SIZE_U {
+                            width: px_w as u32,
+                            height: px_h as u32,
+                        });
+                    }
+                }
+            });
+            let _ = SetWindowPos(
+                hwnd,
+                HWND::default(),
+                suggested.left,
+                suggested.top,
+                px_w,
+                px_h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            let _ = InvalidateRect(hwnd, None, false);
+            return LRESULT(0);
         }
         WM_PAINT => {
             SETTINGS_STATE.with(|cell| {
@@ -1379,11 +1481,13 @@ fn ensure_init(owner_hwnd: HWND, notify_msg: u32, cfg: &Config, dark: bool) {
         let Ok(d2d): windows::core::Result<ID2D1Factory> =
             D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
         else {
+            let _ = DestroyWindow(hwnd);
             return;
         };
         let Ok(dwrite): windows::core::Result<IDWriteFactory> =
             DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
         else {
+            let _ = DestroyWindow(hwnd);
             return;
         };
 
@@ -1406,8 +1510,19 @@ fn ensure_init(owner_hwnd: HWND, notify_msg: u32, cfg: &Config, dark: bool) {
             presentOptions: D2D1_PRESENT_OPTIONS_NONE,
         };
         let Ok(rt) = d2d.CreateHwndRenderTarget(&rt_props, &hwnd_props) else {
+            let _ = DestroyWindow(hwnd);
             return;
         };
+        // Keep physical window dimensions matched to the scaled render target from creation
+        let _ = SetWindowPos(
+            hwnd,
+            HWND::default(),
+            0,
+            0,
+            px_w as i32,
+            px_h as i32,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
         rt.SetDpi(dpi, dpi);
         rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);

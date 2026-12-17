@@ -39,12 +39,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, EnumWindows, GetSystemMetrics, GetWindowThreadProcessId,
-    IsIconic, IsWindowVisible, KillTimer, LoadCursorW, RegisterClassExW, SetForegroundWindow,
-    SetTimer, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW,
-    SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE,
-    SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_PAINT, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, GetSystemMetrics,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, KillTimer, LoadCursorW, RegisterClassExW,
+    SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST,
+    IDC_ARROW, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE,
+    SW_RESTORE, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_PAINT, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::backdrop;
@@ -121,16 +121,16 @@ fn get_running_processes() -> HashMap<String, (u32, String)> {
     let mut map = HashMap::new();
     let mut pids = vec![0u32; 2048];
     let mut bytes_returned: u32 = 0;
-    unsafe {
-        if EnumProcesses(
-            pids.as_mut_ptr(),
-            (pids.len() * size_of::<u32>()) as u32,
-            &mut bytes_returned,
-        )
-        .is_err()
-        {
+    loop {
+        let buf_bytes = (pids.len() * size_of::<u32>()) as u32;
+        let ok = unsafe { EnumProcesses(pids.as_mut_ptr(), buf_bytes, &mut bytes_returned).is_ok() };
+        if !ok {
             return map;
         }
+        if (bytes_returned as usize) < pids.len() * size_of::<u32>() || pids.len() >= 16384 {
+            break;
+        }
+        pids.resize(pids.len() * 2, 0);
     }
     let count = (bytes_returned as usize) / size_of::<u32>();
     for &pid in &pids[..count] {
@@ -311,7 +311,7 @@ fn collect_tray_entries() -> Vec<TrayEntry> {
         let _ = RegCloseKey(root_key);
     }
 
-    entries.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    entries.sort_by_key(|a| a.name.to_lowercase());
     entries
 }
 
@@ -454,14 +454,19 @@ impl TrayFlyoutState {
                 rgba(0.36, 0.37, 0.42, 0.90)
             };
             let hover_bg = if dark {
-                rgba(1.0, 1.0, 1.0, 0.13)
-            } else {
-                rgba(0.0, 0.0, 0.0, 0.08)
-            };
-            let badge_bg = if dark {
-                rgba(1.0, 1.0, 1.0, 0.09)
+                rgba(1.0, 1.0, 1.0, 0.085)
             } else {
                 rgba(0.0, 0.0, 0.0, 0.06)
+            };
+            let badge_bg = if dark {
+                rgba(1.0, 1.0, 1.0, 0.08)
+            } else {
+                rgba(0.0, 0.0, 0.0, 0.055)
+            };
+            let border_col = if dark {
+                rgba(1.0, 1.0, 1.0, 0.12)
+            } else {
+                rgba(0.0, 0.0, 0.0, 0.09)
             };
 
             let Ok(fg_brush) = self.rt.CreateSolidColorBrush(&fg, None) else {
@@ -480,6 +485,19 @@ impl TrayFlyoutState {
                 let _ = self.rt.EndDraw(None, None);
                 return;
             };
+            if let Ok(border_brush) = self.rt.CreateSolidColorBrush(&border_col, None) {
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: 0.5,
+                        top: 0.5,
+                        right: w - 0.5,
+                        bottom: h - 0.5,
+                    },
+                    radiusX: 8.0,
+                    radiusY: 8.0,
+                };
+                self.rt.DrawRoundedRectangle(&rr, &border_brush, 1.0, None);
+            }
 
             if self.entries.is_empty() {
                 draw_text(
@@ -511,7 +529,7 @@ impl TrayFlyoutState {
                     self.rt.FillRoundedRectangle(&rr, &hover_brush);
                 }
 
-                let icon_sz = if is_hov { 19.5_f32 } else { 18.0_f32 };
+                let icon_sz = if is_hov { 19.0_f32 } else { 18.0_f32 };
                 let ix = r.left + ((r.right - r.left) - icon_sz) * 0.5;
                 let iy = r.top + ((r.bottom - r.top) - icon_sz) * 0.5;
 
@@ -765,11 +783,13 @@ fn ensure_initialized(material: BackdropMaterial, dark: bool) {
         let Ok(d2d): windows::core::Result<ID2D1Factory> =
             D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
         else {
+            let _ = DestroyWindow(hwnd);
             return;
         };
         let Ok(dwrite): windows::core::Result<IDWriteFactory> =
             DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
         else {
+            let _ = DestroyWindow(hwnd);
             return;
         };
 
@@ -792,6 +812,7 @@ fn ensure_initialized(material: BackdropMaterial, dark: bool) {
             presentOptions: D2D1_PRESENT_OPTIONS_NONE,
         };
         let Ok(rt) = d2d.CreateHwndRenderTarget(&rt_props, &hwnd_props) else {
+            let _ = DestroyWindow(hwnd);
             return;
         };
         rt.SetDpi(dpi, dpi);
@@ -896,6 +917,11 @@ pub fn toggle_system_tray(anchor_x: i32, bar_top_y: i32, material: BackdropMater
             }
 
             st.entries = collect_tray_entries();
+            // Prune stale bitmaps for apps that exited
+            let active_paths: HashSet<&str> =
+                st.entries.iter().map(|e| e.exe_path.as_str()).collect();
+            st.bitmaps
+                .retain(|k, _| active_paths.contains(k.as_str()));
             st.hovered = None;
             st.material = material;
             st.dark = dark;
@@ -962,5 +988,18 @@ pub fn toggle_system_tray(anchor_x: i32, bar_top_y: i32, material: BackdropMater
             SetTimer(hwnd, TIMER_TRAY_ANIM, 8, None);
             let _ = InvalidateRect(hwnd, None, false);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_resolve_known_folder_and_tooltip() {
+        let p = resolve_known_folder_path("{6D809377-6AF0-444B-8957-A3773F02200E}\\Argus\\argus.exe");
+        assert_eq!(p, "C:\\Program Files\\Argus\\argus.exe");
+        assert_eq!(clean_tooltip("\u{202A}Spotify\u{202C}\nPlaying", "C:\\Spotify.exe"), "Spotify");
+        assert_eq!(clean_tooltip("", "C:\\Tools\\PowerToys.exe"), "PowerToys");
     }
 }

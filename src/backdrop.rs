@@ -10,7 +10,8 @@ use windows::Win32::Graphics::Dwm::{
     DWMWCP_ROUNDSMALL, DWMWA_COLOR_NONE, DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE,
 };
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD,
+    REG_VALUE_TYPE,
 };
 use windows::Win32::UI::Controls::MARGINS;
 
@@ -24,16 +25,17 @@ pub fn is_dark_mode() -> bool {
         if RegOpenKeyExW(HKEY_CURRENT_USER, subkey, 0, KEY_READ, &mut hkey).is_ok() {
             let mut value: u32 = 0;
             let mut size = size_of::<u32>() as u32;
+            let mut reg_type = REG_VALUE_TYPE::default();
             let res = RegQueryValueExW(
                 hkey,
                 w!("SystemUsesLightTheme"),
                 None,
-                None,
+                Some(&mut reg_type),
                 Some(&mut value as *mut u32 as *mut u8),
                 Some(&mut size),
             );
             let _ = RegCloseKey(hkey);
-            if res.is_ok() {
+            if res.is_ok() && reg_type == REG_DWORD && size == size_of::<u32>() as u32 {
                 return value == 0;
             }
         }
@@ -76,17 +78,9 @@ pub fn apply_backdrop(hwnd: HWND, material: BackdropMaterial, mode: BarMode, dar
             size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
         );
 
-        // Remove harsh default DWM border so we draw our own crisp subtle hairline
-        let border_color: u32 = match mode {
-            BarMode::Floating => {
-                if dark {
-                    0x003A3A3A
-                } else {
-                    0x00CFCFCF
-                }
-            }
-            BarMode::Edge => DWMWA_COLOR_NONE,
-        };
+        // Always disable opaque DWM outer border so our crisp 1px Direct2D specular rim
+        // defines the glass edge cleanly (Fluent 2 / Liquid Glass style, no muddy grey frame).
+        let border_color: u32 = DWMWA_COLOR_NONE;
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_BORDER_COLOR,
