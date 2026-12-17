@@ -260,7 +260,7 @@ impl Renderer {
         sys: &SystemSnapshot,
         anim: &BarAnimState,
     ) {
-        let pal = palette(cfg.accent, dark);
+        let pal = palette(cfg.accent, dark, cfg.glass_opacity);
         unsafe {
             self.rt.BeginDraw();
 

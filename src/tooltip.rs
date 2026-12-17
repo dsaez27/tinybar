@@ -30,7 +30,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::backdrop;
-use crate::config::{BackdropMaterial, BarMode};
+use crate::config::{AccentPreset, BackdropMaterial, BarMode};
+use crate::theme::palette;
 
 const TIP_H_DIP: f32 = 25.0;
 
@@ -38,6 +39,7 @@ struct TooltipState {
     hwnd: HWND,
     dpi: f32,
     material: BackdropMaterial,
+    glass_opacity: u8,
     dark: bool,
     _d2d: ID2D1Factory,
     _dwrite: IDWriteFactory,
@@ -56,24 +58,15 @@ impl TooltipState {
         let dark = self.dark;
         let w = self.dip_w;
         let h = TIP_H_DIP;
+        let pal = palette(AccentPreset::Monochrome, dark, self.glass_opacity);
         unsafe {
             self.rt.BeginDraw();
             match self.material {
                 BackdropMaterial::Solid => {
-                    let bg = if dark {
-                        rgba(0.105, 0.108, 0.12, 0.99)
-                    } else {
-                        rgba(0.955, 0.96, 0.97, 0.99)
-                    };
-                    self.rt.Clear(Some(&bg));
+                    self.rt.Clear(Some(&pal.solid_bg));
                 }
                 _ => {
-                    let tint = if dark {
-                        rgba(0.055, 0.06, 0.075, 0.34)
-                    } else {
-                        rgba(1.0, 1.0, 1.0, 0.18)
-                    };
-                    self.rt.Clear(Some(&tint));
+                    self.rt.Clear(Some(&pal.glass_tint));
                 }
             }
 
@@ -152,7 +145,7 @@ unsafe extern "system" fn tip_wndproc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
-fn ensure_init(material: BackdropMaterial, dark: bool) {
+fn ensure_init(material: BackdropMaterial, glass_opacity: u8, dark: bool) {
     if TIP_STATE.with(|c| c.borrow().is_some()) {
         return;
     }
@@ -249,6 +242,7 @@ fn ensure_init(material: BackdropMaterial, dark: bool) {
                 hwnd,
                 dpi,
                 material,
+                glass_opacity,
                 dark,
                 _d2d: d2d,
                 _dwrite: dwrite,
@@ -267,13 +261,14 @@ pub fn show(
     anchor_x_px: i32,
     bar_top_y_px: i32,
     material: BackdropMaterial,
+    glass_opacity: u8,
     dark: bool,
 ) {
     if text.trim().is_empty() {
         hide();
         return;
     }
-    ensure_init(material, dark);
+    ensure_init(material, glass_opacity, dark);
 
     let show_params: Option<(HWND, i32, i32, i32, i32)> = TIP_STATE.with(|cell| {
         let Ok(mut b) = cell.try_borrow_mut() else {
@@ -299,6 +294,7 @@ pub fn show(
             st.dip_w = dip_w;
             st.text = clean;
             st.material = material;
+            st.glass_opacity = glass_opacity;
             st.dark = dark;
 
             if theme_changed {

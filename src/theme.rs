@@ -94,7 +94,14 @@ pub fn accent_color(preset: AccentPreset, dark: bool) -> D2D1_COLOR_F {
             if dark {
                 rgba(0.30, 0.76, 1.0, 1.0) // #4CC2FF
             } else {
-                rgba(0.0, 0.40, 0.75, 1.0) // #0067C0
+                rgba(0.0, 0.40, 0.75, 1.0)
+            }
+        }
+        AccentPreset::Cyan => {
+            if dark {
+                rgba(0.13, 0.83, 0.93, 1.0) // #22D3EE
+            } else {
+                rgba(0.03, 0.57, 0.70, 1.0)
             }
         }
         AccentPreset::Emerald => {
@@ -104,11 +111,11 @@ pub fn accent_color(preset: AccentPreset, dark: bool) -> D2D1_COLOR_F {
                 rgba(0.09, 0.62, 0.34, 1.0)
             }
         }
-        AccentPreset::Violet => {
+        AccentPreset::Lime => {
             if dark {
-                rgba(0.68, 0.42, 0.98, 1.0) // #AE6BFA
+                rgba(0.64, 0.90, 0.21, 1.0) // #A3E635
             } else {
-                rgba(0.49, 0.23, 0.84, 1.0)
+                rgba(0.38, 0.64, 0.05, 1.0)
             }
         }
         AccentPreset::Amber => {
@@ -116,6 +123,27 @@ pub fn accent_color(preset: AccentPreset, dark: bool) -> D2D1_COLOR_F {
                 rgba(0.98, 0.66, 0.16, 1.0) // #FAA829
             } else {
                 rgba(0.82, 0.46, 0.04, 1.0)
+            }
+        }
+        AccentPreset::Coral => {
+            if dark {
+                rgba(0.98, 0.45, 0.24, 1.0) // #FA733D
+            } else {
+                rgba(0.85, 0.32, 0.10, 1.0)
+            }
+        }
+        AccentPreset::Rose => {
+            if dark {
+                rgba(0.98, 0.36, 0.52, 1.0) // #FA5C85
+            } else {
+                rgba(0.84, 0.16, 0.35, 1.0)
+            }
+        }
+        AccentPreset::Violet => {
+            if dark {
+                rgba(0.68, 0.42, 0.98, 1.0) // #AE6BFA
+            } else {
+                rgba(0.49, 0.23, 0.84, 1.0)
             }
         }
         AccentPreset::Monochrome => {
@@ -128,7 +156,7 @@ pub fn accent_color(preset: AccentPreset, dark: bool) -> D2D1_COLOR_F {
     }
 }
 
-pub fn palette(preset: AccentPreset, dark: bool) -> ThemePalette {
+pub fn palette(preset: AccentPreset, dark: bool, glass_opacity: u8) -> ThemePalette {
     let accent = accent_color(preset, dark);
     let accent_lum = 0.2126 * accent.r + 0.7152 * accent.g + 0.0722 * accent.b;
     let accent_fg = if accent_lum > 0.62 {
@@ -136,15 +164,16 @@ pub fn palette(preset: AccentPreset, dark: bool) -> ThemePalette {
     } else {
         rgba(0.98, 0.99, 1.0, 1.0)
     };
+    let op = (glass_opacity.min(95) as f32) / 100.0;
 
     if dark {
         ThemePalette {
-            fg: rgba(0.955, 0.965, 0.98, 1.0),          // #F4F6FA (anti-halation OLED white)
-            muted: rgba(0.66, 0.685, 0.73, 1.0),        // #A8AEBA (WCAG AA on dark glass)
+            fg: rgba(0.955, 0.965, 0.98, 1.0),
+            muted: rgba(0.66, 0.685, 0.73, 1.0),
             dim: rgba(0.45, 0.47, 0.53, 0.80),
             solid_bg: rgba(0.105, 0.108, 0.122, 0.99),
-            glass_tint: rgba(0.055, 0.06, 0.075, 0.32),
-            settings_tint: rgba(0.06, 0.065, 0.08, 0.60),
+            glass_tint: rgba(0.05, 0.055, 0.07, op),
+            settings_tint: rgba(0.055, 0.06, 0.075, (op + 0.22).min(0.92)),
             card_bg: rgba(1.0, 1.0, 1.0, 0.05),
             footer_bg: rgba(0.0, 0.0, 0.0, 0.18),
             hover_bg: rgba(1.0, 1.0, 1.0, 0.075),
@@ -154,16 +183,16 @@ pub fn palette(preset: AccentPreset, dark: bool) -> ThemePalette {
             accent,
             accent_fg,
             switch_off: rgba(1.0, 1.0, 1.0, 0.16),
-            danger_hover: rgba(0.88, 0.32, 0.32, 0.34), // #E05252 soft danger
+            danger_hover: rgba(0.88, 0.32, 0.32, 0.34),
         }
     } else {
         ThemePalette {
-            fg: rgba(0.085, 0.095, 0.115, 1.0),         // #16181D
-            muted: rgba(0.345, 0.365, 0.41, 1.0),       // #585D68
+            fg: rgba(0.085, 0.095, 0.115, 1.0),
+            muted: rgba(0.345, 0.365, 0.41, 1.0),
             dim: rgba(0.56, 0.58, 0.63, 0.80),
             solid_bg: rgba(0.955, 0.96, 0.972, 0.99),
-            glass_tint: rgba(1.0, 1.0, 1.0, 0.18),
-            settings_tint: rgba(0.97, 0.975, 0.99, 0.56),
+            glass_tint: rgba(0.98, 0.985, 1.0, (op * 0.85).min(0.90)),
+            settings_tint: rgba(0.97, 0.975, 0.99, (op * 0.85 + 0.22).min(0.92)),
             card_bg: rgba(1.0, 1.0, 1.0, 0.65),
             footer_bg: rgba(0.0, 0.0, 0.0, 0.04),
             hover_bg: rgba(0.0, 0.0, 0.0, 0.055),

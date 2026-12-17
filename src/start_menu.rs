@@ -117,6 +117,7 @@ struct StartMenuState {
     ui_scale: f32,
     material: BackdropMaterial,
     accent: AccentPreset,
+    glass_opacity: u8,
     dark: bool,
     _d2d: ID2D1Factory,
     _dwrite: IDWriteFactory,
@@ -659,7 +660,7 @@ impl StartMenuState {
             }
         }
 
-        let pal = palette(self.accent, dark);
+        let pal = palette(self.accent, dark, self.glass_opacity);
         unsafe {
             self.rt.BeginDraw();
 
@@ -1304,6 +1305,7 @@ unsafe extern "system" fn start_wndproc(
 fn ensure_initialized(
     material: BackdropMaterial,
     accent: AccentPreset,
+    glass_opacity: u8,
     dark: bool,
     pinned: &[PinnedApp],
 ) {
@@ -1472,6 +1474,7 @@ fn ensure_initialized(
                 ui_scale: 1.0,
                 material,
                 accent,
+                glass_opacity,
                 dark,
                 _d2d: d2d,
                 _dwrite: dwrite,
@@ -1514,12 +1517,18 @@ pub fn is_open() -> bool {
     })
 }
 
-pub fn sync_theme(material: BackdropMaterial, accent: AccentPreset, dark: bool) {
+pub fn sync_theme(
+    material: BackdropMaterial,
+    accent: AccentPreset,
+    glass_opacity: u8,
+    dark: bool,
+) {
     START_STATE.with(|cell| {
         if let Ok(mut b) = cell.try_borrow_mut() {
             if let Some(st) = b.as_mut() {
                 st.material = material;
                 st.accent = accent;
+                st.glass_opacity = glass_opacity;
                 st.dark = dark;
                 backdrop::apply_backdrop(st.hwnd, material, BarMode::Floating, dark);
                 st.request_paint();
@@ -1528,16 +1537,18 @@ pub fn sync_theme(material: BackdropMaterial, accent: AccentPreset, dark: bool) 
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn toggle(
     anchor_center_x: i32,
     bar_top_y: i32,
     bar_height_dip: i32,
     material: BackdropMaterial,
     accent: AccentPreset,
+    glass_opacity: u8,
     dark: bool,
     pinned: &[PinnedApp],
 ) {
-    ensure_initialized(material, accent, dark, pinned);
+    ensure_initialized(material, accent, glass_opacity, dark, pinned);
 
     let show_params: Option<(HWND, i32, i32, i32, i32)> = START_STATE.with(|cell| {
         let Ok(mut b) = cell.try_borrow_mut() else {
@@ -1565,6 +1576,7 @@ pub fn toggle(
 
             st.material = material;
             st.accent = accent;
+            st.glass_opacity = glass_opacity;
             st.dark = dark;
             backdrop::apply_backdrop(st.hwnd, material, BarMode::Floating, dark);
 

@@ -71,6 +71,7 @@ struct CalendarState {
     ui_scale: f32,
     material: BackdropMaterial,
     accent: AccentPreset,
+    glass_opacity: u8,
     dark: bool,
     _d2d: ID2D1Factory,
     _dwrite: IDWriteFactory,
@@ -352,7 +353,7 @@ impl CalendarState {
         let w = CAL_W;
         let h = CAL_H;
 
-        let pal = palette(self.accent, dark);
+        let pal = palette(self.accent, dark, self.glass_opacity);
         unsafe {
             self.rt.BeginDraw();
 
@@ -850,7 +851,12 @@ unsafe extern "system" fn cal_wndproc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
-fn ensure_init(material: BackdropMaterial, accent: AccentPreset, dark: bool) {
+fn ensure_init(
+    material: BackdropMaterial,
+    accent: AccentPreset,
+    glass_opacity: u8,
+    dark: bool,
+) {
     if CAL_STATE.with(|c| c.borrow().is_some()) {
         return;
     }
@@ -1017,6 +1023,7 @@ fn ensure_init(material: BackdropMaterial, accent: AccentPreset, dark: bool) {
                 ui_scale: 1.0,
                 material,
                 accent,
+                glass_opacity,
                 dark,
                 _d2d: d2d,
                 _dwrite: dwrite,
@@ -1058,12 +1065,18 @@ pub fn is_open() -> bool {
     })
 }
 
-pub fn sync_theme(material: BackdropMaterial, accent: AccentPreset, dark: bool) {
+pub fn sync_theme(
+    material: BackdropMaterial,
+    accent: AccentPreset,
+    glass_opacity: u8,
+    dark: bool,
+) {
     CAL_STATE.with(|cell| {
         if let Ok(mut b) = cell.try_borrow_mut() {
             if let Some(st) = b.as_mut() {
                 st.material = material;
                 st.accent = accent;
+                st.glass_opacity = glass_opacity;
                 st.dark = dark;
                 backdrop::apply_backdrop(st.hwnd, material, BarMode::Floating, dark);
                 st.request_paint();
@@ -1078,9 +1091,10 @@ pub fn toggle(
     bar_height_dip: i32,
     material: BackdropMaterial,
     accent: AccentPreset,
+    glass_opacity: u8,
     dark: bool,
 ) {
-    ensure_init(material, accent, dark);
+    ensure_init(material, accent, glass_opacity, dark);
 
     let show_params: Option<(HWND, i32, i32, i32, i32)> = CAL_STATE.with(|cell| {
         let Ok(mut b) = cell.try_borrow_mut() else {
@@ -1100,6 +1114,7 @@ pub fn toggle(
             st.hovered = None;
             st.material = material;
             st.accent = accent;
+            st.glass_opacity = glass_opacity;
             st.dark = dark;
 
             let dpi = (GetDpiForWindow(st.hwnd) as f32).max(96.0);

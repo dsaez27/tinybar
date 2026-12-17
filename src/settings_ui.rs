@@ -44,7 +44,7 @@ use crate::system_info::open_uri;
 use crate::theme::{accent_color, palette};
 
 const WIN_W: f32 = 760.0;
-const WIN_H: f32 = 572.0;
+const WIN_H: f32 = 640.0;
 const TITLE_H: f32 = 42.0;
 const SIDEBAR_W: f32 = 186.0;
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -90,6 +90,7 @@ enum Action {
     ResetDefaults,
     SetMaterial(BackdropMaterial),
     SetAccent(AccentPreset),
+    SetOpacity(u8),
     SetMode(BarMode),
     ToggleCompactWidth,
     ToggleAutoHide,
@@ -191,6 +192,9 @@ impl SettingsState {
             Action::SetAccent(a) => {
                 self.cfg.accent = a;
             }
+            Action::SetOpacity(op) => {
+                self.cfg.glass_opacity = op;
+            }
             Action::SetMode(m) => {
                 self.cfg.mode = m;
             }
@@ -238,7 +242,7 @@ impl SettingsState {
         let w = WIN_W;
         let h = WIN_H;
 
-        let pal = palette(self.cfg.accent, dark);
+        let pal = palette(self.cfg.accent, dark, self.cfg.glass_opacity);
         unsafe {
             self.rt.BeginDraw();
 
@@ -751,9 +755,75 @@ impl SettingsState {
                         );
                         draw_text(&self.rt, &self.pill_fmt, mat.label(), pr, &fg_b);
                     }
-                    y += 78.0;
+                    y += 74.0;
 
-                    // Accent color selector card (Windows + 5 curated 2026 presets)
+                    // Glass Transparency / Opacity selector (0% crystal -> 90% matte)
+                    let op_title = format!(
+                        "Transparencia del vidrio ({}% opacidad)",
+                        self.cfg.glass_opacity
+                    );
+                    draw_text(
+                        &self.rt,
+                        &self.section_fmt,
+                        &op_title,
+                        D2D_RECT_F {
+                            left: cx + 2.0,
+                            top: y,
+                            right: cx + cw,
+                            bottom: y + 20.0,
+                        },
+                        &muted_b,
+                    );
+                    y += 22.0;
+                    draw_card(&self.rt, cx, y, cw, 50.0, &card_b, &border_b);
+                    let steps: [(u8, &str); 7] = [
+                        (0, "0%"),
+                        (10, "10%"),
+                        (25, "25%"),
+                        (40, "40%"),
+                        (60, "60%"),
+                        (75, "75%"),
+                        (90, "90%"),
+                    ];
+                    let op_w = (cw - 28.0 - 36.0) / 7.0;
+                    for (i, (val, lbl)) in steps.iter().enumerate() {
+                        let px = cx + 14.0 + i as f32 * (op_w + 6.0);
+                        let pr = D2D_RECT_F {
+                            left: px,
+                            top: y + 10.0,
+                            right: px + op_w,
+                            bottom: y + 40.0,
+                        };
+                        let act = Action::SetOpacity(*val);
+                        self.zones.push(HitZone {
+                            rect: pr,
+                            action: act,
+                        });
+                        let active = self.cfg.glass_opacity == *val;
+                        let rr = D2D1_ROUNDED_RECT {
+                            rect: pr,
+                            radiusX: 7.0,
+                            radiusY: 7.0,
+                        };
+                        self.rt.FillRoundedRectangle(
+                            &rr,
+                            if active || self.hovered == Some(act) {
+                                &hover_b
+                            } else {
+                                &card_b
+                            },
+                        );
+                        self.rt.DrawRoundedRectangle(
+                            &rr,
+                            if active { &green_b } else { &border_b },
+                            if active { 1.5 } else { 1.0 },
+                            None,
+                        );
+                        draw_text(&self.rt, &self.pill_fmt, lbl, pr, &fg_b);
+                    }
+                    y += 64.0;
+
+                    // Accent color selector card (10 presets in 2 rows of 5)
                     draw_text(
                         &self.rt,
                         &self.section_fmt,
@@ -766,17 +836,20 @@ impl SettingsState {
                         },
                         &muted_b,
                     );
-                    y += 24.0;
-                    draw_card(&self.rt, cx, y, cw, 58.0, &card_b, &border_b);
+                    y += 22.0;
+                    draw_card(&self.rt, cx, y, cw, 88.0, &card_b, &border_b);
                     let presets = AccentPreset::all();
-                    let sw_w = (cw - 28.0 - 30.0) / 6.0;
+                    let sw_w = (cw - 28.0 - 24.0) / 5.0;
                     for (i, preset) in presets.iter().enumerate() {
-                        let px = cx + 14.0 + i as f32 * (sw_w + 6.0);
+                        let col = i % 5;
+                        let row = i / 5;
+                        let px = cx + 14.0 + col as f32 * (sw_w + 6.0);
+                        let py = y + 10.0 + row as f32 * 36.0;
                         let pr = D2D_RECT_F {
                             left: px,
-                            top: y + 12.0,
+                            top: py,
                             right: px + sw_w,
-                            bottom: y + 46.0,
+                            bottom: py + 30.0,
                         };
                         let act = Action::SetAccent(*preset);
                         self.zones.push(HitZone {
@@ -786,8 +859,8 @@ impl SettingsState {
                         let active = self.cfg.accent == *preset;
                         let rr = D2D1_ROUNDED_RECT {
                             rect: pr,
-                            radiusX: 8.0,
-                            radiusY: 8.0,
+                            radiusX: 7.0,
+                            radiusY: 7.0,
                         };
                         self.rt.FillRoundedRectangle(
                             &rr,
@@ -808,7 +881,7 @@ impl SettingsState {
                             self.rt.FillEllipse(
                                 &D2D1_ELLIPSE {
                                     point: D2D_POINT_2F {
-                                        x: pr.left + 13.0,
+                                        x: pr.left + 12.0,
                                         y: (pr.top + pr.bottom) * 0.5,
                                     },
                                     radiusX: 5.0,
@@ -824,13 +897,13 @@ impl SettingsState {
                             D2D_RECT_F {
                                 left: pr.left + 20.0,
                                 top: pr.top,
-                                right: pr.right - 3.0,
+                                right: pr.right - 4.0,
                                 bottom: pr.bottom,
                             },
                             &fg_b,
                         );
                     }
-                    y += 74.0;
+                    y += 102.0;
 
                     // Mode & Compact width
                     draw_text(

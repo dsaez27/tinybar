@@ -34,20 +34,28 @@ impl BackdropMaterial {
 pub enum AccentPreset {
     Windows,
     FluentBlue,
+    Cyan,
     Emerald,
-    Violet,
+    Lime,
     Amber,
+    Coral,
+    Rose,
+    Violet,
     Monochrome,
 }
 
 impl AccentPreset {
-    pub fn all() -> [Self; 6] {
+    pub fn all() -> [Self; 10] {
         [
             Self::Windows,
             Self::FluentBlue,
+            Self::Cyan,
             Self::Emerald,
-            Self::Violet,
+            Self::Lime,
             Self::Amber,
+            Self::Coral,
+            Self::Rose,
+            Self::Violet,
             Self::Monochrome,
         ]
     }
@@ -56,9 +64,13 @@ impl AccentPreset {
         match self {
             Self::Windows => "Windows",
             Self::FluentBlue => "Azul",
+            Self::Cyan => "Cian",
             Self::Emerald => "Esmeralda",
-            Self::Violet => "Violeta",
+            Self::Lime => "Lima",
             Self::Amber => "Ámbar",
+            Self::Coral => "Coral",
+            Self::Rose => "Rosa",
+            Self::Violet => "Violeta",
             Self::Monochrome => "Neutro",
         }
     }
@@ -111,6 +123,8 @@ pub struct PinnedApp {
 pub struct Config {
     pub material: BackdropMaterial,
     pub accent: AccentPreset,
+    /// Glass tint opacity 0..=100 (0 = ultra-clear crystal glass, 95 = deep matte)
+    pub glass_opacity: u8,
     pub mode: BarMode,
     /// Height in logical pixels (4px grid: 36 / 40 / 44)
     pub height: i32,
@@ -135,6 +149,7 @@ impl Default for Config {
         Self {
             material: BackdropMaterial::Acrylic,
             accent: AccentPreset::Windows,
+            glass_opacity: 25,
             mode: BarMode::Floating,
             height: 40,
             floating_margin: 8,

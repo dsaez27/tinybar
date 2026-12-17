@@ -72,8 +72,19 @@ type StartToggleInfo = (
     i32,
     config::BackdropMaterial,
     config::AccentPreset,
+    u8,
     bool,
     Vec<PinnedApp>,
+);
+
+type CalToggleInfo = (
+    i32,
+    i32,
+    i32,
+    config::BackdropMaterial,
+    config::AccentPreset,
+    u8,
+    bool,
 );
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -231,7 +242,14 @@ impl AppState {
         }
         let sc = self.scale();
         let center_x_px = self.win_x + ((item.x + item.width * 0.5) * sc).round() as i32;
-        tooltip::show(&label, center_x_px, self.win_y, self.cfg.material, self.dark);
+        tooltip::show(
+            &label,
+            center_x_px,
+            self.win_y,
+            self.cfg.material,
+            self.cfg.glass_opacity,
+            self.dark,
+        );
     }
 
     fn scale(&self) -> f32 {
@@ -241,9 +259,19 @@ impl AppState {
     fn apply_theme_and_backdrop(&mut self) {
         self.dark = backdrop::is_dark_mode();
         backdrop::apply_backdrop(self.hwnd, self.cfg.material, self.cfg.mode, self.dark);
-        start_menu::sync_theme(self.cfg.material, self.cfg.accent, self.dark);
-        tray::sync_theme(self.cfg.material, self.dark);
-        calendar::sync_theme(self.cfg.material, self.cfg.accent, self.dark);
+        start_menu::sync_theme(
+            self.cfg.material,
+            self.cfg.accent,
+            self.cfg.glass_opacity,
+            self.dark,
+        );
+        tray::sync_theme(self.cfg.material, self.cfg.glass_opacity, self.dark);
+        calendar::sync_theme(
+            self.cfg.material,
+            self.cfg.accent,
+            self.cfg.glass_opacity,
+            self.dark,
+        );
     }
 
     fn relayout_and_reposition(&mut self) {
@@ -776,14 +804,15 @@ unsafe extern "system" fn wndproc(
                             st.cfg.height,
                             st.cfg.material,
                             st.cfg.accent,
+                            st.cfg.glass_opacity,
                             st.dark,
                             st.cfg.pinned.clone(),
                         ));
                     }
                 }
             });
-            if let Some((ax, bar_y, bar_h, mat, acc, dark, pinned)) = start_info {
-                start_menu::toggle(ax, bar_y, bar_h, mat, acc, dark, &pinned);
+            if let Some((ax, bar_y, bar_h, mat, acc, op, dark, pinned)) = start_info {
+                start_menu::toggle(ax, bar_y, bar_h, mat, acc, op, dark, &pinned);
             }
             return LRESULT(0);
         }
@@ -883,15 +912,8 @@ unsafe extern "system" fn wndproc(
             tooltip::hide();
             let px = loword(lparam.0 as usize) as f32;
             let py = hiword(lparam.0 as usize) as f32;
-            let mut tray_info: Option<(i32, i32, config::BackdropMaterial, bool)> = None;
-            let mut cal_info: Option<(
-                i32,
-                i32,
-                i32,
-                config::BackdropMaterial,
-                config::AccentPreset,
-                bool,
-            )> = None;
+            let mut tray_info: Option<(i32, i32, config::BackdropMaterial, u8, bool)> = None;
+            let mut cal_info: Option<CalToggleInfo> = None;
             let mut start_info: Option<StartToggleInfo> = None;
             let mut app_to_activate: Option<AppItem> = None;
             let mut clicked_kind: Option<ElementKind> = None;
@@ -912,6 +934,7 @@ unsafe extern "system" fn wndproc(
                             st.cfg.height,
                             st.cfg.material,
                             st.cfg.accent,
+                            st.cfg.glass_opacity,
                             st.dark,
                             st.cfg.pinned.clone(),
                         ));
@@ -922,6 +945,7 @@ unsafe extern "system" fn wndproc(
                             st.win_x + px as i32,
                             st.win_y,
                             st.cfg.material,
+                            st.cfg.glass_opacity,
                             st.dark,
                         ));
                     } else if let Some(ElementKind::Clock) = clicked_kind {
@@ -931,6 +955,7 @@ unsafe extern "system" fn wndproc(
                             st.cfg.height,
                             st.cfg.material,
                             st.cfg.accent,
+                            st.cfg.glass_opacity,
                             st.dark,
                         ));
                     }
@@ -939,8 +964,8 @@ unsafe extern "system" fn wndproc(
 
             match clicked_kind {
                 Some(ElementKind::Start) => {
-                    if let Some((ax, bar_y, bar_h, mat, acc, dark, pinned)) = start_info {
-                        start_menu::toggle(ax, bar_y, bar_h, mat, acc, dark, &pinned);
+                    if let Some((ax, bar_y, bar_h, mat, acc, op, dark, pinned)) = start_info {
+                        start_menu::toggle(ax, bar_y, bar_h, mat, acc, op, dark, &pinned);
                     }
                 }
                 Some(ElementKind::App(_)) => {
@@ -949,8 +974,8 @@ unsafe extern "system" fn wndproc(
                     }
                 }
                 Some(ElementKind::SystemTray) => {
-                    if let Some((ax, bar_y, mat, dark)) = tray_info {
-                        toggle_system_tray(ax, bar_y, mat, dark);
+                    if let Some((ax, bar_y, mat, op, dark)) = tray_info {
+                        toggle_system_tray(ax, bar_y, mat, op, dark);
                     }
                 }
                 Some(ElementKind::Volume) => {
@@ -965,8 +990,8 @@ unsafe extern "system" fn wndproc(
                     open_quick_settings();
                 }
                 Some(ElementKind::Clock) => {
-                    if let Some((ax, bar_y, bar_h, mat, acc, dark)) = cal_info {
-                        calendar::toggle(ax, bar_y, bar_h, mat, acc, dark);
+                    if let Some((ax, bar_y, bar_h, mat, acc, op, dark)) = cal_info {
+                        calendar::toggle(ax, bar_y, bar_h, mat, acc, op, dark);
                     }
                 }
                 Some(ElementKind::ShowDesktop) => {

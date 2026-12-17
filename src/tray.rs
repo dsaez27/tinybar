@@ -48,8 +48,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::backdrop;
-use crate::config::{BackdropMaterial, BarMode};
+use crate::config::{AccentPreset, BackdropMaterial, BarMode};
 use crate::icons::extract_icon_from_path;
+use crate::theme::palette;
 use crate::tooltip;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -69,6 +70,7 @@ struct TrayFlyoutState {
     hwnd: HWND,
     dpi: f32,
     material: BackdropMaterial,
+    glass_opacity: u8,
     dark: bool,
     _d2d: ID2D1Factory,
     _dwrite: IDWriteFactory,
@@ -420,26 +422,16 @@ impl TrayFlyoutState {
         let w = self.dip_w;
         let h = self.dip_h;
 
+        let pal = palette(AccentPreset::Monochrome, dark, self.glass_opacity);
         unsafe {
             self.rt.BeginDraw();
 
             match self.material {
                 BackdropMaterial::Solid => {
-                    let bg = if dark {
-                        rgba(0.11, 0.11, 0.13, 0.98)
-                    } else {
-                        rgba(0.96, 0.96, 0.98, 0.98)
-                    };
-                    self.rt.Clear(Some(&bg));
+                    self.rt.Clear(Some(&pal.solid_bg));
                 }
                 _ => {
-                    // Match TinyBar's darker resting glass tone on active popup windows
-                    let tint = if dark {
-                        rgba(0.05, 0.05, 0.07, 0.34)
-                    } else {
-                        rgba(1.0, 1.0, 1.0, 0.12)
-                    };
-                    self.rt.Clear(Some(&tint));
+                    self.rt.Clear(Some(&pal.glass_tint));
                 }
             }
 
@@ -581,7 +573,14 @@ impl TrayFlyoutState {
                 let r = self.cell_rect(idx);
                 let sc = self.scale();
                 let cx = self.win_x + (((r.left + r.right) * 0.5) * sc).round() as i32;
-                tooltip::show(&entry.name, cx, self.win_y, self.material, self.dark);
+                tooltip::show(
+                    &entry.name,
+                    cx,
+                    self.win_y,
+                    self.material,
+                    self.glass_opacity,
+                    self.dark,
+                );
                 return;
             }
         }
@@ -740,7 +739,7 @@ unsafe extern "system" fn tray_wndproc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
-fn ensure_initialized(material: BackdropMaterial, dark: bool) {
+fn ensure_initialized(material: BackdropMaterial, glass_opacity: u8, dark: bool) {
     let already = TRAY_STATE.with(|c| c.borrow().is_some());
     if already {
         return;
@@ -853,6 +852,7 @@ fn ensure_initialized(material: BackdropMaterial, dark: bool) {
                 hwnd,
                 dpi,
                 material,
+                glass_opacity,
                 dark,
                 _d2d: d2d,
                 _dwrite: dwrite,
@@ -885,13 +885,16 @@ pub fn is_open() -> bool {
     })
 }
 
-pub fn sync_theme(material: BackdropMaterial, dark: bool) {
+pub fn sync_theme(material: BackdropMaterial, glass_opacity: u8, dark: bool) {
     TRAY_STATE.with(|cell| {
-        if let Some(st) = cell.borrow_mut().as_mut() {
-            st.material = material;
-            st.dark = dark;
-            backdrop::apply_backdrop(st.hwnd, material, BarMode::Floating, dark);
-            st.request_paint();
+        if let Ok(mut b) = cell.try_borrow_mut() {
+            if let Some(st) = b.as_mut() {
+                st.material = material;
+                st.glass_opacity = glass_opacity;
+                st.dark = dark;
+                backdrop::apply_backdrop(st.hwnd, material, BarMode::Floating, dark);
+                st.request_paint();
+            }
         }
     });
 }
@@ -902,8 +905,14 @@ pub fn count_active_tray_apps() -> usize {
 }
 
 /// Toggles the glass System Tray icon grid flyout with hover tooltips right above `^`.
-pub fn toggle_system_tray(anchor_x: i32, bar_top_y: i32, material: BackdropMaterial, dark: bool) {
-    ensure_initialized(material, dark);
+pub fn toggle_system_tray(
+    anchor_x: i32,
+    bar_top_y: i32,
+    material: BackdropMaterial,
+    glass_opacity: u8,
+    dark: bool,
+) {
+    ensure_initialized(material, glass_opacity, dark);
 
     let show_params: Option<(HWND, i32, i32, i32, i32)> = TRAY_STATE.with(|cell| {
         let Ok(mut b) = cell.try_borrow_mut() else {
@@ -924,6 +933,7 @@ pub fn toggle_system_tray(anchor_x: i32, bar_top_y: i32, material: BackdropMater
                 .retain(|k, _| active_paths.contains(k.as_str()));
             st.hovered = None;
             st.material = material;
+            st.glass_opacity = glass_opacity;
             st.dark = dark;
 
             let count = st.entries.len();
