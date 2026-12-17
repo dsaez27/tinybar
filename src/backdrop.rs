@@ -1,14 +1,15 @@
 use std::ffi::c_void;
 use std::mem::size_of;
 
-use windows::core::w;
+use windows::core::{s, w};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_MAINWINDOW, DWMSBT_NONE,
-    DWMSBT_TABBEDWINDOW, DWMSBT_TRANSIENTWINDOW, DWMWA_BORDER_COLOR, DWMWA_SYSTEMBACKDROP_TYPE,
+    DWMSBT_TABBEDWINDOW, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_SYSTEMBACKDROP_TYPE,
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND,
-    DWMWCP_ROUNDSMALL, DWMWA_COLOR_NONE, DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE,
+    DWMWCP_ROUNDSMALL, DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE,
 };
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD,
     REG_VALUE_TYPE,
@@ -17,7 +18,51 @@ use windows::Win32::UI::Controls::MARGINS;
 
 use crate::config::{BackdropMaterial, BarMode};
 
-/// Reads Windows 11 system dark mode preference from Registry.
+#[repr(C)]
+struct AccentPolicy {
+    accent_state: u32,
+    accent_flags: u32,
+    gradient_color: u32,
+    animation_id: u32,
+}
+
+#[repr(C)]
+struct WindowCompositionAttribData {
+    attrib: u32,
+    pv_data: *mut c_void,
+    cb_data: usize,
+}
+
+const WCA_ACCENT_POLICY: u32 = 19;
+const ACCENT_DISABLED: u32 = 0;
+const ACCENT_ENABLE_ACRYLICBLURBEHIND: u32 = 4;
+
+type SetWindowCompositionAttributeFn =
+    unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> i32;
+
+unsafe fn set_accent_policy(hwnd: HWND, state: u32, gradient_abgr: u32) {
+    let Ok(user32) = GetModuleHandleW(w!("user32.dll")) else {
+        return;
+    };
+    let Some(proc) = GetProcAddress(user32, s!("SetWindowCompositionAttribute")) else {
+        return;
+    };
+    let func: SetWindowCompositionAttributeFn = std::mem::transmute(proc);
+    let mut policy = AccentPolicy {
+        accent_state: state,
+        accent_flags: 2, // draw all borders / full client blur
+        gradient_color: gradient_abgr,
+        animation_id: 0,
+    };
+    let mut data = WindowCompositionAttribData {
+        attrib: WCA_ACCENT_POLICY,
+        pv_data: &mut policy as *mut AccentPolicy as *mut c_void,
+        cb_data: size_of::<AccentPolicy>(),
+    };
+    let _ = func(hwnd, &mut data);
+}
+
+/// Reads Windows 11 system dark mode preference from Registry (strictly validates REG_DWORD).
 pub fn is_dark_mode() -> bool {
     unsafe {
         let mut hkey = HKEY::default();
@@ -43,12 +88,18 @@ pub fn is_dark_mode() -> bool {
     true
 }
 
-/// Applies DWM backdrop material (Acrylic, Mica, Mica Alt, or Solid),
-/// rounded corners, and dark/light mode to the taskbar HWND.
-pub fn apply_backdrop(hwnd: HWND, material: BackdropMaterial, mode: BarMode, dark: bool) {
+/// Applies true adjustable DWM translucency:
+/// - **Acrylic:** uses `SetWindowCompositionAttribute(ACCENT_ENABLE_ACRYLICBLURBEHIND)` so
+///   `glass_opacity` (0..=90%) gives genuine crystal-clear frosted glass even when unfocused!
+/// - **Mica / Mica Alt / Solid:** uses Windows 11 `DWMWA_SYSTEMBACKDROP_TYPE`.
+pub fn apply_backdrop(
+    hwnd: HWND,
+    material: BackdropMaterial,
+    mode: BarMode,
+    dark: bool,
+    glass_opacity: u8,
+) {
     unsafe {
-        // Extend DWM glass frame across the entire client area so Acrylic/Mica/MicaAlt
-        // render cleanly behind our Direct2D premultiplied-alpha surface.
         let margins = MARGINS {
             cxLeftWidth: -1,
             cxRightWidth: -1,
@@ -57,7 +108,6 @@ pub fn apply_backdrop(hwnd: HWND, material: BackdropMaterial, mode: BarMode, dar
         };
         let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
 
-        // Dark / Light immersive mode (controls Mica/Acrylic tint)
         let dark_val: u32 = if dark { 1 } else { 0 };
         let _ = DwmSetWindowAttribute(
             hwnd,
@@ -66,7 +116,6 @@ pub fn apply_backdrop(hwnd: HWND, material: BackdropMaterial, mode: BarMode, dar
             size_of::<u32>() as u32,
         );
 
-        // Rounded corners via hardware DWM clipping (clean AA on Acrylic/Mica)
         let corner_pref: DWM_WINDOW_CORNER_PREFERENCE = match mode {
             BarMode::Floating => DWMWCP_ROUND,
             BarMode::Edge => DWMWCP_ROUNDSMALL,
@@ -78,8 +127,6 @@ pub fn apply_backdrop(hwnd: HWND, material: BackdropMaterial, mode: BarMode, dar
             size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
         );
 
-        // Always disable opaque DWM outer border so our crisp 1px Direct2D specular rim
-        // defines the glass edge cleanly (Fluent 2 / Liquid Glass style, no muddy grey frame).
         let border_color: u32 = DWMWA_COLOR_NONE;
         let _ = DwmSetWindowAttribute(
             hwnd,
@@ -88,19 +135,41 @@ pub fn apply_backdrop(hwnd: HWND, material: BackdropMaterial, mode: BarMode, dar
             size_of::<u32>() as u32,
         );
 
-        // Native Windows 11 backdrop material
-        let backdrop_type: DWM_SYSTEMBACKDROP_TYPE = match material {
-            BackdropMaterial::Acrylic => DWMSBT_TRANSIENTWINDOW,
-            BackdropMaterial::Mica => DWMSBT_MAINWINDOW,
-            BackdropMaterial::MicaAlt => DWMSBT_TABBEDWINDOW,
-            BackdropMaterial::Solid => DWMSBT_NONE,
-        };
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_SYSTEMBACKDROP_TYPE,
-            &backdrop_type as *const DWM_SYSTEMBACKDROP_TYPE as *const c_void,
-            size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
-        );
+        match material {
+            BackdropMaterial::Acrylic => {
+                // Disable DWMWA_SYSTEMBACKDROP_TYPE so it doesn't override our true Acrylic blur
+                let none_bt: DWM_SYSTEMBACKDROP_TYPE = DWMSBT_NONE;
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_SYSTEMBACKDROP_TYPE,
+                    &none_bt as *const DWM_SYSTEMBACKDROP_TYPE as *const c_void,
+                    size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
+                );
+                // Minimum alpha 0x01 keeps Windows 11 Acrylic blur active at 0% (0x00 disables blur!)
+                let alpha = ((glass_opacity.min(95) as f32 / 100.0) * 255.0)
+                    .round()
+                    .clamp(1.0, 245.0) as u32;
+                // ABGR color: subtle dark slate in dark mode, clean frosted white in light mode
+                let bgr: u32 = if dark { 0x0018_1412 } else { 0x00FA_F8F6 };
+                let abgr = (alpha << 24) | bgr;
+                set_accent_policy(hwnd, ACCENT_ENABLE_ACRYLICBLURBEHIND, abgr);
+            }
+            BackdropMaterial::Mica | BackdropMaterial::MicaAlt | BackdropMaterial::Solid => {
+                // Clear any previous AccentPolicy before applying native DWMWA_SYSTEMBACKDROP_TYPE
+                set_accent_policy(hwnd, ACCENT_DISABLED, 0);
+                let backdrop_type: DWM_SYSTEMBACKDROP_TYPE = match material {
+                    BackdropMaterial::Mica => DWMSBT_MAINWINDOW,
+                    BackdropMaterial::MicaAlt => DWMSBT_TABBEDWINDOW,
+                    _ => DWMSBT_NONE,
+                };
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_SYSTEMBACKDROP_TYPE,
+                    &backdrop_type as *const DWM_SYSTEMBACKDROP_TYPE as *const c_void,
+                    size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
+                );
+            }
+        }
     }
 }
 

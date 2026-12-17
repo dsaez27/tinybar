@@ -430,7 +430,10 @@ impl TrayFlyoutState {
                 BackdropMaterial::Solid => {
                     self.rt.Clear(Some(&pal.solid_bg));
                 }
-                _ => {
+                BackdropMaterial::Acrylic => {
+                    self.rt.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
+                }
+                BackdropMaterial::Mica | BackdropMaterial::MicaAlt => {
                     self.rt.Clear(Some(&pal.glass_tint));
                 }
             }
@@ -777,7 +780,7 @@ fn ensure_initialized(material: BackdropMaterial, glass_opacity: u8, dark: bool)
         };
 
         let dpi = (GetDpiForWindow(hwnd) as f32).max(96.0);
-        backdrop::apply_backdrop(hwnd, material, BarMode::Floating, dark);
+        backdrop::apply_backdrop(hwnd, material, BarMode::Floating, dark, glass_opacity);
 
         let Ok(d2d): windows::core::Result<ID2D1Factory> =
             D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
@@ -892,7 +895,7 @@ pub fn sync_theme(material: BackdropMaterial, glass_opacity: u8, dark: bool) {
                 st.material = material;
                 st.glass_opacity = glass_opacity;
                 st.dark = dark;
-                backdrop::apply_backdrop(st.hwnd, material, BarMode::Floating, dark);
+                backdrop::apply_backdrop(st.hwnd, material, BarMode::Floating, dark, glass_opacity);
                 st.request_paint();
             }
         }
@@ -973,7 +976,7 @@ pub fn toggle_system_tray(
                 height: px_h as u32,
             });
 
-            backdrop::apply_backdrop(st.hwnd, material, BarMode::Floating, dark);
+            backdrop::apply_backdrop(st.hwnd, material, BarMode::Floating, dark, glass_opacity);
 
             let screen_w = GetSystemMetrics(SM_CXSCREEN);
             let screen_h = GetSystemMetrics(SM_CYSCREEN);

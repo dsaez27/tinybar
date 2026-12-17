@@ -264,12 +264,15 @@ impl Renderer {
         unsafe {
             self.rt.BeginDraw();
 
-            // Clear background: unified 2026/27 glass tint or Solid
+            // Clear background: pure transparent for true DWM Acrylic blur, optional tint for Mica, opaque for Solid
             match cfg.material {
                 BackdropMaterial::Solid => {
                     self.rt.Clear(Some(&pal.solid_bg));
                 }
-                _ => {
+                BackdropMaterial::Acrylic => {
+                    self.rt.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
+                }
+                BackdropMaterial::Mica | BackdropMaterial::MicaAlt => {
                     self.rt.Clear(Some(&pal.glass_tint));
                 }
             }

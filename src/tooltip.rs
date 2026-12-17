@@ -65,7 +65,10 @@ impl TooltipState {
                 BackdropMaterial::Solid => {
                     self.rt.Clear(Some(&pal.solid_bg));
                 }
-                _ => {
+                BackdropMaterial::Acrylic => {
+                    self.rt.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
+                }
+                BackdropMaterial::Mica | BackdropMaterial::MicaAlt => {
                     self.rt.Clear(Some(&pal.glass_tint));
                 }
             }
@@ -181,7 +184,7 @@ fn ensure_init(material: BackdropMaterial, glass_opacity: u8, dark: bool) {
 
         let dpi = (GetDpiForWindow(hwnd) as f32).max(96.0);
         // Use Edge (DWMWCP_ROUNDSMALL) on tiny tooltips for minimal DWM drop shadow
-        backdrop::apply_backdrop(hwnd, material, BarMode::Edge, dark);
+        backdrop::apply_backdrop(hwnd, material, BarMode::Edge, dark, glass_opacity);
 
         let Ok(d2d): windows::core::Result<ID2D1Factory> =
             D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
@@ -289,7 +292,8 @@ pub fn show(
             let px_w = (dip_w * scale).round() as i32;
             let px_h = (TIP_H_DIP * scale).round() as i32;
 
-            let theme_changed = st.material != material || st.dark != dark;
+            let theme_changed =
+                st.material != material || st.dark != dark || st.glass_opacity != glass_opacity;
             st.dpi = dpi;
             st.dip_w = dip_w;
             st.text = clean;
@@ -298,7 +302,7 @@ pub fn show(
             st.dark = dark;
 
             if theme_changed {
-                backdrop::apply_backdrop(st.hwnd, material, BarMode::Edge, dark);
+                backdrop::apply_backdrop(st.hwnd, material, BarMode::Edge, dark, glass_opacity);
             }
 
             st.rt.SetDpi(dpi, dpi);

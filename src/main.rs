@@ -258,7 +258,13 @@ impl AppState {
 
     fn apply_theme_and_backdrop(&mut self) {
         self.dark = backdrop::is_dark_mode();
-        backdrop::apply_backdrop(self.hwnd, self.cfg.material, self.cfg.mode, self.dark);
+        backdrop::apply_backdrop(
+            self.hwnd,
+            self.cfg.material,
+            self.cfg.mode,
+            self.dark,
+            self.cfg.glass_opacity,
+        );
         start_menu::sync_theme(
             self.cfg.material,
             self.cfg.accent,
@@ -1184,7 +1190,7 @@ fn main() {
 
         let dpi = (GetDpiForWindow(hwnd) as f32).max(96.0);
         let dark = backdrop::is_dark_mode();
-        backdrop::apply_backdrop(hwnd, cfg.material, cfg.mode, dark);
+        backdrop::apply_backdrop(hwnd, cfg.material, cfg.mode, dark, cfg.glass_opacity);
 
         if cfg.replace_native_taskbar {
             hide_native_taskbar();

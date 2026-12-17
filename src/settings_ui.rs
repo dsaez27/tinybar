@@ -183,17 +183,30 @@ impl SettingsState {
             }
             Action::ResetDefaults => {
                 self.cfg = Config::default();
-                backdrop::apply_backdrop(self.hwnd, self.cfg.material, BarMode::Floating, self.dark);
+                backdrop::apply_backdrop(
+                    self.hwnd,
+                    self.cfg.material,
+                    BarMode::Floating,
+                    self.dark,
+                    self.cfg.glass_opacity,
+                );
             }
             Action::SetMaterial(m) => {
                 self.cfg.material = m;
-                backdrop::apply_backdrop(self.hwnd, m, BarMode::Floating, self.dark);
+                backdrop::apply_backdrop(
+                    self.hwnd,
+                    m,
+                    BarMode::Floating,
+                    self.dark,
+                    self.cfg.glass_opacity,
+                );
             }
             Action::SetAccent(a) => {
                 self.cfg.accent = a;
             }
             Action::SetOpacity(op) => {
                 self.cfg.glass_opacity = op;
+                backdrop::apply_backdrop(self.hwnd, self.cfg.material, BarMode::Floating, self.dark, op);
             }
             Action::SetMode(m) => {
                 self.cfg.mode = m;
@@ -250,7 +263,10 @@ impl SettingsState {
                 BackdropMaterial::Solid => {
                     self.rt.Clear(Some(&pal.solid_bg));
                 }
-                _ => {
+                BackdropMaterial::Acrylic => {
+                    self.rt.Clear(Some(&crate::theme::rgba(0.0, 0.0, 0.0, 0.0)));
+                }
+                BackdropMaterial::Mica | BackdropMaterial::MicaAlt => {
                     self.rt.Clear(Some(&pal.settings_tint));
                 }
             }
@@ -823,7 +839,7 @@ impl SettingsState {
                     }
                     y += 64.0;
 
-                    // Accent color selector card (10 presets in 2 rows of 5)
+                    // Accent color selector (Arke-style: row of color circles, ring on selected)
                     draw_text(
                         &self.rt,
                         &self.section_fmt,
@@ -837,73 +853,74 @@ impl SettingsState {
                         &muted_b,
                     );
                     y += 22.0;
-                    draw_card(&self.rt, cx, y, cw, 88.0, &card_b, &border_b);
+                    draw_card(&self.rt, cx, y, cw, 78.0, &card_b, &border_b);
                     let presets = AccentPreset::all();
-                    let sw_w = (cw - 28.0 - 24.0) / 5.0;
+                    let n = presets.len() as f32;
+                    let cell_w = (cw - 28.0) / n;
+                    let cy = y + 28.0;
                     for (i, preset) in presets.iter().enumerate() {
-                        let col = i % 5;
-                        let row = i / 5;
-                        let px = cx + 14.0 + col as f32 * (sw_w + 6.0);
-                        let py = y + 10.0 + row as f32 * 36.0;
-                        let pr = D2D_RECT_F {
-                            left: px,
-                            top: py,
-                            right: px + sw_w,
-                            bottom: py + 30.0,
-                        };
+                        let ccx = cx + 14.0 + (i as f32 + 0.5) * cell_w;
                         let act = Action::SetAccent(*preset);
                         self.zones.push(HitZone {
-                            rect: pr,
+                            rect: D2D_RECT_F {
+                                left: ccx - 18.0,
+                                top: cy - 18.0,
+                                right: ccx + 18.0,
+                                bottom: cy + 18.0,
+                            },
                             action: act,
                         });
                         let active = self.cfg.accent == *preset;
-                        let rr = D2D1_ROUNDED_RECT {
-                            rect: pr,
-                            radiusX: 7.0,
-                            radiusY: 7.0,
-                        };
-                        self.rt.FillRoundedRectangle(
-                            &rr,
-                            if active || self.hovered == Some(act) {
-                                &hover_b
-                            } else {
-                                &card_b
-                            },
-                        );
-                        self.rt.DrawRoundedRectangle(
-                            &rr,
-                            if active { &green_b } else { &border_b },
-                            if active { 1.5 } else { 1.0 },
-                            None,
-                        );
+                        let is_hover = self.hovered == Some(act);
                         let dot_col = accent_color(*preset, dark);
                         if let Ok(dot_b) = self.rt.CreateSolidColorBrush(&dot_col, None) {
                             self.rt.FillEllipse(
                                 &D2D1_ELLIPSE {
-                                    point: D2D_POINT_2F {
-                                        x: pr.left + 12.0,
-                                        y: (pr.top + pr.bottom) * 0.5,
-                                    },
-                                    radiusX: 5.0,
-                                    radiusY: 5.0,
+                                    point: D2D_POINT_2F { x: ccx, y: cy },
+                                    radiusX: 11.0,
+                                    radiusY: 11.0,
                                 },
                                 &dot_b,
                             );
                         }
-                        draw_text(
-                            &self.rt,
-                            &self.pill_fmt,
-                            preset.label(),
-                            D2D_RECT_F {
-                                left: pr.left + 20.0,
-                                top: pr.top,
-                                right: pr.right - 4.0,
-                                bottom: pr.bottom,
-                            },
-                            &fg_b,
-                        );
+                        if active {
+                            self.rt.DrawEllipse(
+                                &D2D1_ELLIPSE {
+                                    point: D2D_POINT_2F { x: ccx, y: cy },
+                                    radiusX: 14.5,
+                                    radiusY: 14.5,
+                                },
+                                &fg_b,
+                                2.0,
+                                None,
+                            );
+                        } else if is_hover {
+                            self.rt.DrawEllipse(
+                                &D2D1_ELLIPSE {
+                                    point: D2D_POINT_2F { x: ccx, y: cy },
+                                    radiusX: 14.5,
+                                    radiusY: 14.5,
+                                },
+                                &muted_b,
+                                1.5,
+                                None,
+                            );
+                        }
                     }
-                    y += 102.0;
+                    draw_text(
+                        &self.rt,
+                        &self.row_sub_fmt,
+                        self.cfg.accent.label(),
+                        D2D_RECT_F {
+                            left: cx,
+                            top: y + 52.0,
+                            right: cx + cw,
+                            bottom: y + 70.0,
+                        },
+                        &muted_b,
+                    );
+                    y += 92.0;
+
 
                     // Mode & Compact width
                     draw_text(
@@ -1549,7 +1566,7 @@ fn ensure_init(owner_hwnd: HWND, notify_msg: u32, cfg: &Config, dark: bool) {
         let px_w = (WIN_W * scale).round() as u32;
         let px_h = (WIN_H * scale).round() as u32;
 
-        backdrop::apply_backdrop(hwnd, cfg.material, BarMode::Floating, dark);
+        backdrop::apply_backdrop(hwnd, cfg.material, BarMode::Floating, dark, cfg.glass_opacity);
 
         let Ok(d2d): windows::core::Result<ID2D1Factory> =
             D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
@@ -1735,7 +1752,13 @@ pub fn open(owner_hwnd: HWND, notify_msg: u32, cfg: &Config, dark: bool) {
                 width: px_w as u32,
                 height: px_h as u32,
             });
-            backdrop::apply_backdrop(st.hwnd, st.cfg.material, BarMode::Floating, dark);
+            backdrop::apply_backdrop(
+                st.hwnd,
+                st.cfg.material,
+                BarMode::Floating,
+                dark,
+                st.cfg.glass_opacity,
+            );
             Some((st.hwnd, px_w, px_h))
         }
     });

@@ -361,7 +361,10 @@ impl CalendarState {
                 BackdropMaterial::Solid => {
                     self.rt.Clear(Some(&pal.solid_bg));
                 }
-                _ => {
+                BackdropMaterial::Acrylic => {
+                    self.rt.Clear(Some(&crate::theme::rgba(0.0, 0.0, 0.0, 0.0)));
+                }
+                BackdropMaterial::Mica | BackdropMaterial::MicaAlt => {
                     self.rt.Clear(Some(&pal.glass_tint));
                 }
             }
@@ -896,7 +899,7 @@ fn ensure_init(
         let px_w = (CAL_W * scale).round() as u32;
         let px_h = (CAL_H * scale).round() as u32;
 
-        backdrop::apply_backdrop(hwnd, material, BarMode::Floating, dark);
+        backdrop::apply_backdrop(hwnd, material, BarMode::Floating, dark, glass_opacity);
 
         let Ok(d2d): windows::core::Result<ID2D1Factory> =
             D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
@@ -1078,7 +1081,7 @@ pub fn sync_theme(
                 st.accent = accent;
                 st.glass_opacity = glass_opacity;
                 st.dark = dark;
-                backdrop::apply_backdrop(st.hwnd, material, BarMode::Floating, dark);
+                backdrop::apply_backdrop(st.hwnd, material, BarMode::Floating, dark, glass_opacity);
                 st.request_paint();
             }
         }
@@ -1129,7 +1132,7 @@ pub fn toggle(
                 width: px_w as u32,
                 height: px_h as u32,
             });
-            backdrop::apply_backdrop(st.hwnd, material, BarMode::Floating, dark);
+            backdrop::apply_backdrop(st.hwnd, material, BarMode::Floating, dark, glass_opacity);
 
             let screen_w = GetSystemMetrics(SM_CXSCREEN);
             let screen_h = GetSystemMetrics(SM_CYSCREEN);
