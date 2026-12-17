@@ -1,16 +1,18 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use windows::core::w;
 use windows::Win32::Foundation::{COLORREF, HWND, RECT};
-use windows::Win32::Graphics::Gdi::{CreateRectRgn, SetWindowRgn, HRGN};
-use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+use windows::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, SetWindowRgn, HGDIOBJ, HRGN};
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, FindWindowW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
-    IsWindowVisible, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    SystemParametersInfoW, GWL_EXSTYLE, HWND_BOTTOM, HWND_TOPMOST, LWA_ALPHA, SM_CXSCREEN,
-    SM_CYSCREEN, SPIF_SENDCHANGE, SPI_SETWORKAREA, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOSIZE,
-    SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WS_EX_LAYERED, WS_EX_TRANSPARENT,
+    FindWindowExW, FindWindowW, GetClassNameW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
+    IsWindow, IsWindowVisible, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, SystemParametersInfoW, GWL_EXSTYLE, HWND_BOTTOM, HWND_TOPMOST, LWA_ALPHA,
+    SM_CXSCREEN, SM_CYSCREEN, SPIF_SENDCHANGE, SPI_GETWORKAREA, SPI_SETWORKAREA,
+    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WS_EX_LAYERED, WS_EX_TRANSPARENT,
 };
 
 use crate::config::BarMode;
@@ -18,19 +20,139 @@ use crate::config::BarMode;
 static NATIVE_HIDDEN: AtomicBool = AtomicBool::new(false);
 static PRIMARY_TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
 
+/// Serializes hide/restore/ensure/suppress so a panic-hook restore cannot race
+/// with a WinEvent suppress on another path (check-then-act must be atomic).
+fn tray_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+/// try_lock (never blocks): if another path on this same thread already holds
+/// it (e.g. panic during hide), restoring must proceed unlocked rather than
+/// deadlock. Poisoned locks are recovered via into_inner.
+fn lock_trays() -> Option<MutexGuard<'static, ()>> {
+    use std::sync::TryLockError;
+    match tray_lock().try_lock() {
+        Ok(g) => Some(g),
+        Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
+
+/// Original state of a native tray window, captured before the first hide so
+/// restore can put back exactly what was there (position/size/style/visibility).
+struct SavedTray {
+    raw: isize,
+    rect: RECT,
+    exstyle: isize,
+    visible: bool,
+    enabled: bool,
+}
+
+fn saved_trays() -> &'static Mutex<Vec<SavedTray>> {
+    static SAVED: OnceLock<Mutex<Vec<SavedTray>>> = OnceLock::new();
+    SAVED.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn saved_workarea() -> &'static Mutex<Option<RECT>> {
+    static WA: OnceLock<Mutex<Option<RECT>>> = OnceLock::new();
+    WA.get_or_init(|| Mutex::new(None))
+}
+
+unsafe fn save_tray_state(hwnd: HWND) {
+    let raw = hwnd.0 as isize;
+    let mut list = saved_trays().lock().unwrap_or_else(|e| e.into_inner());
+    if list.iter().any(|s| s.raw == raw) {
+        return;
+    }
+    let mut rect = RECT::default();
+    let _ = GetWindowRect(hwnd, &mut rect);
+    list.push(SavedTray {
+        raw,
+        rect,
+        exstyle: GetWindowLongPtrW(hwnd, GWL_EXSTYLE),
+        visible: IsWindowVisible(hwnd).as_bool(),
+        enabled: IsWindowEnabled(hwnd).as_bool(),
+    });
+}
+
+fn take_saved_tray(raw: isize) -> Option<SavedTray> {
+    let mut list = saved_trays().lock().unwrap_or_else(|e| e.into_inner());
+    list.iter()
+        .position(|s| s.raw == raw)
+        .map(|i| list.remove(i))
+}
+
+unsafe fn save_workarea_once() {
+    let mut slot = saved_workarea().lock().unwrap_or_else(|e| e.into_inner());
+    if slot.is_none() {
+        let mut rc = RECT::default();
+        if SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some(&mut rc as *mut RECT as *mut c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_ok()
+        {
+            *slot = Some(rc);
+        }
+    }
+}
+
+unsafe fn restore_saved_workarea() {
+    let saved = {
+        let mut slot = saved_workarea().lock().unwrap_or_else(|e| e.into_inner());
+        slot.take()
+    };
+    if let Some(mut rc) = saved {
+        let _ = SystemParametersInfoW(
+            SPI_SETWORKAREA,
+            0,
+            Some(&mut rc as *mut RECT as *mut c_void),
+            SPIF_SENDCHANGE,
+        );
+    }
+    // No saved work area (e.g. --restore from a fresh process): leave it alone
+    // instead of forcing a 48px reservation the user never asked for.
+}
+
 pub fn is_native_tray_hwnd(hwnd: HWND) -> bool {
     let raw = PRIMARY_TRAY_HWND.load(Ordering::Relaxed);
-    raw != 0 && hwnd.0 as isize == raw
+    raw != 0
+        && hwnd.0 as isize == raw
+        && unsafe { IsWindow(hwnd).as_bool() }
+}
+
+unsafe fn tray_class_is_native(hwnd: HWND) -> bool {
+    let mut buf = [0u16; 64];
+    let len = GetClassNameW(hwnd, &mut buf);
+    if len <= 0 {
+        return false;
+    }
+    let class = String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())]);
+    class == "Shell_TrayWnd" || class == "Shell_SecondaryTrayWnd"
+}
+
+unsafe fn tray_needs_hide(hwnd: HWND) -> bool {
+    let mut rc = RECT::default();
+    let _ = GetWindowRect(hwnd, &mut rc);
+    let screen_h = GetSystemMetrics(SM_CYSCREEN);
+    IsWindowVisible(hwnd).as_bool() || rc.top < screen_h
 }
 
 unsafe fn make_tray_invisible(hwnd: HWND) {
     let screen_h = GetSystemMetrics(SM_CYSCREEN);
+    // Capture original state BEFORE first hide so restore is faithful
+    save_tray_state(hwnd);
+    save_workarea_once();
     // 1. Disable input & interaction completely on native taskbar while TinyBar runs
     let _ = EnableWindow(hwnd, false);
-    // 2. Apply 0x0 empty window region so DWM renders 0 pixels
+    // 2. Apply 0x0 empty window region so DWM renders 0 pixels.
+    //    SetWindowRgn takes ownership only on success; free the HRGN on failure.
     let empty_rgn = CreateRectRgn(0, 0, 0, 0);
-    if !empty_rgn.is_invalid() {
-        let _ = SetWindowRgn(hwnd, empty_rgn, true);
+    if !empty_rgn.is_invalid() && SetWindowRgn(hwnd, empty_rgn, true) == 0 {
+        let _ = DeleteObject(HGDIOBJ(empty_rgn.0));
     }
     // 3. Set 0 alpha + click-through + SW_HIDE + push off-screen to bottom
     let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
@@ -51,17 +173,15 @@ unsafe fn make_tray_invisible(hwnd: HWND) {
 
 /// Instant guard called on WinEvents or timer: suppresses Shell_TrayWnd if Explorer wakes it.
 pub fn ensure_native_taskbar_hidden() {
-    if !NATIVE_HIDDEN.load(Ordering::Relaxed) {
+    let _guard = lock_trays();
+    if !NATIVE_HIDDEN.load(Ordering::SeqCst) {
         return;
     }
     unsafe {
         if let Ok(hwnd) = FindWindowW(w!("Shell_TrayWnd"), None) {
             if !hwnd.is_invalid() {
-                PRIMARY_TRAY_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
-                let mut rc = RECT::default();
-                let _ = GetWindowRect(hwnd, &mut rc);
-                let screen_h = GetSystemMetrics(SM_CYSCREEN);
-                if IsWindowVisible(hwnd).as_bool() || rc.top < screen_h {
+                PRIMARY_TRAY_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
+                if tray_needs_hide(hwnd) {
                     make_tray_invisible(hwnd);
                 }
             }
@@ -72,7 +192,7 @@ pub fn ensure_native_taskbar_hidden() {
             if hwnd.is_invalid() {
                 break;
             }
-            if IsWindowVisible(hwnd).as_bool() {
+            if tray_needs_hide(hwnd) {
                 make_tray_invisible(hwnd);
             }
             prev = hwnd;
@@ -82,38 +202,58 @@ pub fn ensure_native_taskbar_hidden() {
 
 /// Immediately re-hides a specific native tray HWND ONLY if it became visible (prevents loops).
 pub fn suppress_tray_hwnd_now(hwnd: HWND) {
-    if NATIVE_HIDDEN.load(Ordering::Relaxed) {
-        unsafe {
-            if IsWindowVisible(hwnd).as_bool() {
-                make_tray_invisible(hwnd);
-            }
+    let _guard = lock_trays();
+    if !NATIVE_HIDDEN.load(Ordering::SeqCst) {
+        return;
+    }
+    unsafe {
+        // Revalidate: a recycled HWND must never be hidden by mistake
+        if IsWindow(hwnd).as_bool() && tray_class_is_native(hwnd) && tray_needs_hide(hwnd) {
+            make_tray_invisible(hwnd);
         }
     }
 }
 
 unsafe fn make_tray_visible(hwnd: HWND) {
-    let screen_w = GetSystemMetrics(SM_CXSCREEN);
-    let screen_h = GetSystemMetrics(SM_CYSCREEN);
-    let _ = EnableWindow(hwnd, true);
+    let saved = take_saved_tray(hwnd.0 as isize);
+    let _ = EnableWindow(hwnd, saved.as_ref().map(|s| s.enabled).unwrap_or(true));
     let _ = SetWindowRgn(hwnd, HRGN::default(), true);
-    let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-    let new_ex = (ex | WS_EX_LAYERED.0) & !WS_EX_TRANSPARENT.0;
-    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex as isize);
-    let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
-    let _ = ShowWindow(hwnd, SW_SHOW);
-    let _ = SetWindowPos(
-        hwnd,
-        HWND_TOPMOST,
-        0,
-        (screen_h - 48).max(0),
-        screen_w,
-        48,
-        SWP_NOACTIVATE | SWP_SHOWWINDOW,
-    );
+    if let Some(s) = &saved {
+        // Faithful restore: exact style, visibility and geometry captured before hiding
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, s.exstyle);
+        if (s.exstyle as u32 & WS_EX_LAYERED.0) != 0 {
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+        }
+        let _ = ShowWindow(hwnd, if s.visible { SW_SHOW } else { SW_HIDE });
+        let mut flags = SWP_NOACTIVATE | SWP_NOZORDER;
+        if s.visible {
+            flags |= SWP_SHOWWINDOW;
+        } else {
+            flags |= SWP_HIDEWINDOW;
+        }
+        let _ = SetWindowPos(
+            hwnd,
+            HWND::default(),
+            s.rect.left,
+            s.rect.top,
+            s.rect.right - s.rect.left,
+            s.rect.bottom - s.rect.top,
+            flags,
+        );
+    } else {
+        // No saved state (e.g. `tinybar.exe --restore` from a fresh process):
+        // unhide in place only — never move/resize a bar we never hid.
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let new_ex = (ex | WS_EX_LAYERED.0) & !WS_EX_TRANSPARENT.0;
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex as isize);
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+        let _ = ShowWindow(hwnd, SW_SHOW);
+    }
 }
 
 /// Disables and hides the native Windows primary & secondary taskbars while TinyBar runs.
 pub fn hide_native_taskbar() {
+    let _guard = lock_trays();
     unsafe {
         if let Ok(hwnd) = FindWindowW(w!("Shell_TrayWnd"), None) {
             if !hwnd.is_invalid() {
@@ -136,7 +276,11 @@ pub fn hide_native_taskbar() {
 
 /// Always restores the native Windows taskbars and desktop work area.
 pub fn restore_native_taskbar() {
+    let _guard = lock_trays();
     unsafe {
+        // Flip state FIRST so concurrent ensure/suppress cannot re-hide mid-restore
+        NATIVE_HIDDEN.store(false, Ordering::SeqCst);
+        PRIMARY_TRAY_HWND.store(0, Ordering::SeqCst);
         if let Ok(hwnd) = FindWindowW(w!("Shell_TrayWnd"), None) {
             if !hwnd.is_invalid() {
                 make_tray_visible(hwnd);
@@ -151,22 +295,8 @@ pub fn restore_native_taskbar() {
             make_tray_visible(hwnd);
             prev = hwnd;
         }
-        // Restore standard work area (leaving 48px for Windows 11 taskbar)
-        let screen_w = GetSystemMetrics(SM_CXSCREEN);
-        let screen_h = GetSystemMetrics(SM_CYSCREEN);
-        let mut rc = RECT {
-            left: 0,
-            top: 0,
-            right: screen_w,
-            bottom: (screen_h - 48).max(200),
-        };
-        let _ = SystemParametersInfoW(
-            SPI_SETWORKAREA,
-            0,
-            Some(&mut rc as *mut RECT as *mut c_void),
-            SPIF_SENDCHANGE,
-        );
-        NATIVE_HIDDEN.store(false, Ordering::SeqCst);
+        // Restore the exact work area captured before hiding (no-op if none saved)
+        restore_saved_workarea();
     }
 }
 
@@ -179,6 +309,8 @@ pub fn is_native_hidden() -> bool {
 pub struct AppBarGuard {
     hwnd: HWND,
     last_reserve_h: i32,
+    last_screen_w: i32,
+    last_screen_h: i32,
 }
 
 impl AppBarGuard {
@@ -186,10 +318,21 @@ impl AppBarGuard {
         Self {
             hwnd,
             last_reserve_h: -1,
+            last_screen_w: -1,
+            last_screen_h: -1,
         }
     }
 
-    pub fn unregister(&mut self) {}
+    pub fn unregister(&mut self) {
+        // Undo the work-area reservation with the value captured before we
+        // ever touched it (no-op when nothing was reserved/saved).
+        unsafe {
+            restore_saved_workarea();
+        }
+        self.last_reserve_h = -1;
+        self.last_screen_w = -1;
+        self.last_screen_h = -1;
+    }
 
     /// Reserves screen bottom space via SPI_SETWORKAREA (or full screen when auto_hide is true)
     /// and positions TinyBar.
@@ -217,8 +360,14 @@ impl AppBarGuard {
                 }
             };
 
-            if reserve_h != self.last_reserve_h {
+            if reserve_h != self.last_reserve_h
+                || screen_w != self.last_screen_w
+                || screen_h != self.last_screen_h
+            {
                 self.last_reserve_h = reserve_h;
+                self.last_screen_w = screen_w;
+                self.last_screen_h = screen_h;
+                save_workarea_once();
                 let mut work = RECT {
                     left: 0,
                     top: 0,

@@ -40,10 +40,10 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent,
-    TME_LEAVE, TRACKMOUSEEVENT,
-    VK_BACK, VK_CONTROL, VK_DOWN,
-    VK_END, VK_ESCAPE, VK_HOME, VK_NEXT, VK_PRIOR, VK_RETURN, VK_TAB, VK_UP,
+    GetAsyncKeyState, ReleaseCapture, SendInput, SetCapture, SetFocus, TrackMouseEvent, INPUT,
+    INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK,
+    VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN,
+    VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{
     BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, SHGetKnownFolderItem,
@@ -93,6 +93,8 @@ const ACTION_STEP: f32 = 44.0;
 const MAX_SCAN_DEPTH: usize = 5;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_DPICHANGED: u32 = 0x02E0;
+const WM_MOUSEACTIVATE: u32 = 0x0021;
+const MA_ACTIVATE: isize = 1;
 const TIMER_START_ANIM: usize = 10;
 
 #[derive(Clone)]
@@ -329,6 +331,9 @@ struct StartMenuState {
     slide_px: i32,
     palette_position: PalettePosition,
     custom_pos: Option<(i32, i32)>,
+    drag_armed: bool,
+    drag_start_x: i32,
+    drag_start_y: i32,
     dragging: bool,
     drag_off_x: i32,
     drag_off_y: i32,
@@ -1040,16 +1045,25 @@ impl StartMenuState {
                 self.push_section("Comando", &items, &mut seen);
             }
 
-            // Aplicaciones coincidentes (prefijo primero, luego contiene)
+            // Aplicaciones coincidentes (prefijo, luego subcadena, luego multi-palabra)
             let mut matched: Vec<usize> = Vec::new();
+            let mut matched_set: HashSet<usize> = HashSet::new();
             for (i, app) in self.all_apps.iter().enumerate() {
-                if app.name_lower.starts_with(&q) {
+                if app.name_lower.starts_with(&q) && matched_set.insert(i) {
                     matched.push(i);
                 }
             }
             for (i, app) in self.all_apps.iter().enumerate() {
-                if !app.name_lower.starts_with(&q) && app.name_lower.contains(&q) {
+                if app.name_lower.contains(&q) && matched_set.insert(i) {
                     matched.push(i);
+                }
+            }
+            let words: Vec<&str> = q.split_whitespace().collect();
+            if words.len() > 1 {
+                for (i, app) in self.all_apps.iter().enumerate() {
+                    if words.iter().all(|w| app.name_lower.contains(w)) && matched_set.insert(i) {
+                        matched.push(i);
+                    }
                 }
             }
             let app_items: Vec<PaletteItem> = matched.iter().map(|&i| self.app_item(i)).collect();
@@ -1444,7 +1458,8 @@ impl StartMenuState {
                 radiusY: crate::theme::RADIUS_LG,
             };
             self.rt.FillRoundedRectangle(&search_rr, &surface_brush);
-            self.rt.DrawRoundedRectangle(&search_rr, &border_brush, 1.0, None);
+            self.rt
+                .DrawRoundedRectangle(&search_rr, &accent_brush, 1.25, None);
 
             draw_text(
                 &self.rt,
@@ -1972,6 +1987,55 @@ fn hiword(val: usize) -> i16 {
     ((val >> 16) & 0xFFFF) as i16
 }
 
+unsafe fn force_foreground(hwnd: HWND) {
+    let fg = GetForegroundWindow();
+    let fg_thread = if fg.is_invalid() {
+        0
+    } else {
+        GetWindowThreadProcessId(fg, None)
+    };
+    let cur_thread = GetCurrentThreadId();
+    let attached = fg_thread != 0
+        && fg_thread != cur_thread
+        && AttachThreadInput(cur_thread, fg_thread, true).as_bool();
+    let _ = BringWindowToTop(hwnd);
+    let _ = SetForegroundWindow(hwnd);
+    let _ = SetFocus(hwnd);
+    if attached {
+        let _ = AttachThreadInput(cur_thread, fg_thread, false);
+    }
+    // If Windows' foreground lock still denied focus (e.g. opened from a NOACTIVATE
+    // taskbar or over an elevated window), a synthetic Alt tap unlocks foreground
+    // activation cleanly and our LL hook ignores LLKHF_INJECTED events.
+    if GetForegroundWindow() != hwnd {
+        let unlock = [
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VK_MENU,
+                        ..Default::default()
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VK_MENU,
+                        dwFlags: KEYEVENTF_KEYUP,
+                        ..Default::default()
+                    },
+                },
+            },
+        ];
+        SendInput(&unlock, size_of::<INPUT>() as i32);
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetFocus(hwnd);
+    }
+}
+
 unsafe extern "system" fn start_wndproc(
     hwnd: HWND,
     msg: u32,
@@ -1980,6 +2044,7 @@ unsafe extern "system" fn start_wndproc(
 ) -> LRESULT {
     match msg {
         WM_ERASEBKGND => return LRESULT(1),
+        WM_MOUSEACTIVATE => return LRESULT(MA_ACTIVATE),
         WM_PAINT => {
             START_STATE.with(|cell| {
                 if let Ok(mut b) = cell.try_borrow_mut() {
@@ -2068,6 +2133,7 @@ unsafe extern "system" fn start_wndproc(
             let py = hiword(lparam.0 as usize) as f32;
             // Invariant 1 (AGENTS.md): SetWindowPos only after dropping the borrow
             let mut pending_move: Option<(i32, i32)> = None;
+            let mut began_drag = false;
             START_STATE.with(|cell| {
                 if let Ok(mut b) = cell.try_borrow_mut() {
                     if let Some(st) = b.as_mut() {
@@ -2080,6 +2146,17 @@ unsafe extern "system" fn start_wndproc(
                             };
                             let _ = TrackMouseEvent(&mut tme);
                             st.tracking_mouse = true;
+                        }
+                        if st.drag_armed && !st.dragging {
+                            let mut cur = POINT::default();
+                            let _ = GetCursorPos(&mut cur);
+                            if (cur.x - st.drag_start_x).abs() >= 5
+                                || (cur.y - st.drag_start_y).abs() >= 5
+                            {
+                                st.dragging = true;
+                                st.anim_running = false;
+                                began_drag = true;
+                            }
                         }
                         if st.dragging {
                             let mut cur = POINT::default();
@@ -2112,6 +2189,11 @@ unsafe extern "system" fn start_wndproc(
                     }
                 }
             });
+            if began_drag {
+                let _ = SetCapture(hwnd);
+                let _ = KillTimer(hwnd, TIMER_START_ANIM);
+                let _ = SetCursor(LoadCursorW(None, IDC_SIZEALL).unwrap_or_default());
+            }
             if let Some((nx, ny)) = pending_move {
                 let _ = SetWindowPos(
                     hwnd,
@@ -2158,35 +2240,32 @@ unsafe extern "system" fn start_wndproc(
             return LRESULT(0);
         }
         WM_LBUTTONDOWN => {
+            force_foreground(hwnd);
             let px = loword(lparam.0 as usize) as f32;
             let py = hiword(lparam.0 as usize) as f32;
-            let mut start_drag = false;
             START_STATE.with(|cell| {
                 if let Ok(mut b) = cell.try_borrow_mut() {
                     if let Some(st) = b.as_mut() {
                         let sc = st.scale();
                         let dip_x = px / sc;
                         let dip_y = py / sc;
-                        // Drag the palette by its search bar (header area)
+                        // Arm drag only if user presses in the search header and moves >= 5px,
+                        // so a normal click focuses the search bar without showing drag cursors.
                         if (MARGIN..=MENU_W - MARGIN).contains(&dip_x)
                             && (SEARCH_TOP..=SEARCH_TOP + SEARCH_H).contains(&dip_y)
                         {
                             let mut cur = POINT::default();
                             let _ = GetCursorPos(&mut cur);
+                            st.drag_start_x = cur.x;
+                            st.drag_start_y = cur.y;
                             st.drag_off_x = cur.x - st.target_x;
                             st.drag_off_y = cur.y - st.target_y;
-                            st.dragging = true;
-                            st.anim_running = false;
-                            start_drag = true;
+                            st.drag_armed = true;
+                            st.dragging = false;
                         }
                     }
                 }
             });
-            if start_drag {
-                let _ = SetCapture(hwnd);
-                let _ = KillTimer(hwnd, TIMER_START_ANIM);
-                let _ = SetCursor(LoadCursorW(None, IDC_SIZEALL).unwrap_or_default());
-            }
             return LRESULT(0);
         }
         WM_LBUTTONUP => {
@@ -2200,6 +2279,7 @@ unsafe extern "system" fn start_wndproc(
                 if let Ok(mut b) = cell.try_borrow_mut() {
                     if let Some(st) = b.as_mut() {
                         let sc = st.scale();
+                        st.drag_armed = false;
                         if st.dragging {
                             st.dragging = false;
                             st.custom_pos = Some((st.target_x, st.target_y));
@@ -2718,6 +2798,9 @@ fn ensure_initialized(
                 slide_px: 14,
                 palette_position: PalettePosition::Centered,
                 custom_pos: load_palette_pos(),
+                drag_armed: false,
+                drag_start_x: 0,
+                drag_start_y: 0,
                 dragging: false,
                 drag_off_x: 0,
                 drag_off_y: 0,
@@ -2893,25 +2976,7 @@ pub fn toggle(
         unsafe {
             let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, px_w, px_h, SWP_SHOWWINDOW);
             let _ = ShowWindow(hwnd, SW_SHOW);
-            // Keyboard focus fix: plain SetForegroundWindow is often denied by the
-            // foreground lock when triggered from the LL keyboard hook / NOACTIVATE
-            // bar. Temporarily attach to the foreground thread's input queue.
-            let fg = GetForegroundWindow();
-            let fg_thread = if fg.is_invalid() {
-                0
-            } else {
-                GetWindowThreadProcessId(fg, None)
-            };
-            let cur_thread = GetCurrentThreadId();
-            let attached = fg_thread != 0
-                && fg_thread != cur_thread
-                && AttachThreadInput(cur_thread, fg_thread, true).as_bool();
-            let _ = BringWindowToTop(hwnd);
-            let _ = SetForegroundWindow(hwnd);
-            let _ = SetFocus(hwnd);
-            if attached {
-                let _ = AttachThreadInput(cur_thread, fg_thread, false);
-            }
+            force_foreground(hwnd);
             SetTimer(hwnd, TIMER_START_ANIM, 8, None);
             let _ = InvalidateRect(hwnd, None, false);
         }
