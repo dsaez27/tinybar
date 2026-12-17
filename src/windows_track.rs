@@ -116,12 +116,17 @@ pub fn get_window_title(hwnd: HWND) -> String {
 }
 
 pub fn get_window_exe_path(hwnd: HWND) -> String {
+    let mut pid: u32 = 0;
     unsafe {
-        let mut pid: u32 = 0;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid == 0 {
-            return String::new();
-        }
+    }
+    if pid == 0 {
+        return String::new();
+    }
+    if let Some(cached) = PID_EXE_CACHE.with(|c| c.borrow().get(&pid).cloned()) {
+        return cached;
+    }
+    let resolved = unsafe {
         let Ok(proc_handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
             return String::new();
         };
@@ -140,7 +145,13 @@ pub fn get_window_exe_path(hwnd: HWND) -> String {
         } else {
             String::new()
         }
+    };
+    if !resolved.is_empty() {
+        PID_EXE_CACHE.with(|c| {
+            c.borrow_mut().insert(pid, resolved.clone());
+        });
     }
+    resolved
 }
 
 type WinTuple = (HWND, String, String, bool);
@@ -149,11 +160,17 @@ struct EnumCtx {
     own_hwnd: HWND,
     foreground: HWND,
     windows: Vec<WinTuple>,
+    seen_pids: std::collections::HashSet<u32>,
 }
 
 unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let ctx = &mut *(lparam.0 as *mut EnumCtx);
     if is_taskbar_window(hwnd, ctx.own_hwnd) {
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid != 0 {
+            ctx.seen_pids.insert(pid);
+        }
         let title = get_window_title(hwnd);
         let exe = get_window_exe_path(hwnd);
         let active = hwnd == ctx.foreground;
@@ -165,6 +182,8 @@ unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
 thread_local! {
     /// Preserves stable icon ordering across Z-order changes when switching windows.
     static STABLE_ORDER: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// Caches PID -> executable path across EnumWindows polls to avoid repeated OpenProcess calls.
+    static PID_EXE_CACHE: RefCell<std::collections::HashMap<u32, String>> = RefCell::new(std::collections::HashMap::new());
 }
 
 /// Collects pinned apps + open top-level windows, grouping multiple windows of the same app
@@ -175,10 +194,15 @@ pub fn collect_app_items(own_hwnd: HWND, pinned: &[PinnedApp]) -> Vec<AppItem> {
         own_hwnd,
         foreground,
         windows: Vec::new(),
+        seen_pids: std::collections::HashSet::new(),
     };
     unsafe {
         let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut EnumCtx as isize));
     }
+    // Prune exited PIDs so recycled PIDs never return stale paths
+    PID_EXE_CACHE.with(|c| {
+        c.borrow_mut().retain(|pid, _| ctx.seen_pids.contains(pid));
+    });
 
     // Group open windows by lowercase exe_path (keep UWP ApplicationFrameHost windows distinct)
     let mut groups: Vec<(String, Vec<WinTuple>)> = Vec::new();

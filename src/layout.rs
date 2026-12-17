@@ -238,6 +238,7 @@ pub fn compute_layout(
                 display: Display::Flex,
                 flex_direction: FlexDirection::Row,
                 align_items: Some(AlignItems::Center),
+                flex_shrink: 0.0,
                 gap: Size {
                     width: length(2.0_f32),
                     height: length(0.0_f32),
@@ -306,7 +307,7 @@ pub fn compute_layout(
                 bottom: length(pad_y),
             },
             size: Size {
-                width: length(container_width.max(content_width)),
+                width: length(container_width),
                 height: length(container_height),
             },
             ..Default::default()

@@ -438,31 +438,11 @@ impl TrayFlyoutState {
                 }
             }
 
-            let fg = if dark {
-                rgba(0.96, 0.96, 0.98, 1.0)
-            } else {
-                rgba(0.10, 0.10, 0.12, 1.0)
-            };
-            let muted = if dark {
-                rgba(0.68, 0.70, 0.75, 0.90)
-            } else {
-                rgba(0.36, 0.37, 0.42, 0.90)
-            };
-            let hover_bg = if dark {
-                rgba(1.0, 1.0, 1.0, 0.085)
-            } else {
-                rgba(0.0, 0.0, 0.0, 0.06)
-            };
-            let badge_bg = if dark {
-                rgba(1.0, 1.0, 1.0, 0.08)
-            } else {
-                rgba(0.0, 0.0, 0.0, 0.055)
-            };
-            let border_col = if dark {
-                rgba(1.0, 1.0, 1.0, 0.12)
-            } else {
-                rgba(0.0, 0.0, 0.0, 0.09)
-            };
+            let fg = pal.fg;
+            let muted = pal.muted;
+            let hover_bg = pal.hover_bg;
+            let badge_bg = pal.card_bg;
+            let border_col = pal.border;
 
             let Ok(fg_brush) = self.rt.CreateSolidColorBrush(&fg, None) else {
                 let _ = self.rt.EndDraw(None, None);
@@ -680,9 +660,52 @@ unsafe extern "system" fn tray_wndproc(
             return LRESULT(0);
         }
         WM_KEYDOWN => {
-            if wparam.0 as u16 == VK_ESCAPE.0 {
+            let vk = wparam.0 as u16;
+            if vk == VK_ESCAPE.0 {
                 tooltip::hide();
                 let _ = ShowWindow(hwnd, SW_HIDE);
+            } else if vk == 0x0D {
+                // Enter activates the highlighted tray app
+                let mut chosen: Option<TrayEntry> = None;
+                TRAY_STATE.with(|cell| {
+                    if let Ok(b) = cell.try_borrow() {
+                        if let Some(st) = b.as_ref() {
+                            if let Some(idx) = st.hovered {
+                                chosen = st.entries.get(idx).cloned();
+                            }
+                        }
+                    }
+                });
+                if let Some(entry) = chosen {
+                    tooltip::hide();
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                    activate_tray_entry(&entry);
+                }
+            } else if matches!(vk, 0x25..=0x28) {
+                // Arrow key navigation (Left/Up/Right/Down)
+                TRAY_STATE.with(|cell| {
+                    if let Ok(mut b) = cell.try_borrow_mut() {
+                        if let Some(st) = b.as_mut() {
+                            if st.entries.is_empty() {
+                                return;
+                            }
+                            let len = st.entries.len();
+                            let cols = TRAY_COLS;
+                            let cur = st.hovered.unwrap_or(0);
+                            let next = match vk {
+                                0x25 => cur.saturating_sub(1),
+                                0x27 => (cur + 1).min(len - 1),
+                                0x26 => cur.saturating_sub(cols),
+                                _ => (cur + cols).min(len - 1),
+                            };
+                            if st.hovered != Some(next) {
+                                st.hovered = Some(next);
+                                st.update_hover_tooltip();
+                                st.request_paint();
+                            }
+                        }
+                    }
+                });
             }
             return LRESULT(0);
         }

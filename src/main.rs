@@ -90,6 +90,7 @@ type CalToggleInfo = (
 );
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_DPICHANGED: u32 = 0x02E0;
 const WM_DWMCOLORIZATIONCOLORCHANGED: u32 = 0x0320;
 const WM_APPBAR_CALLBACK: u32 = WM_APP + 1;
 const WM_REFRESH_WINDOWS: u32 = WM_APP + 2;
@@ -100,6 +101,7 @@ const LLKHF_ALTDOWN_BIT: u32 = 0x20;
 const TIMER_STATUS_ID: usize = 1;
 const TIMER_ANIM_ID: usize = 2;
 const TIMER_AUTOHIDE_ID: usize = 3;
+const TIMER_REFRESH_ID: usize = 4;
 const VK_MASK_KEY: u16 = 0xE8; // Unassigned virtual key to suppress native Start on solo Win tap
 
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -841,14 +843,8 @@ unsafe extern "system" fn wndproc(
             return LRESULT(0);
         }
         WM_REFRESH_WINDOWS => {
-            REFRESH_PENDING.store(false, Ordering::Release);
-            STATE.with(|cell| {
-                if let Ok(mut b) = cell.try_borrow_mut() {
-                    if let Some(st) = b.as_mut() {
-                        st.refresh_windows_only();
-                    }
-                }
-            });
+            // Coalesce rapid WinEvent bursts (e.g. browser title updates) into a single 45ms refresh
+            SetTimer(hwnd, TIMER_REFRESH_ID, 45, None);
             return LRESULT(0);
         }
         WM_TOGGLE_START => {
@@ -937,6 +933,16 @@ unsafe extern "system" fn wndproc(
                     if let Ok(mut b) = cell.try_borrow_mut() {
                         if let Some(st) = b.as_mut() {
                             st.poll_autohide();
+                        }
+                    }
+                });
+            } else if wparam.0 == TIMER_REFRESH_ID {
+                let _ = KillTimer(hwnd, TIMER_REFRESH_ID);
+                REFRESH_PENDING.store(false, Ordering::Release);
+                STATE.with(|cell| {
+                    if let Ok(mut b) = cell.try_borrow_mut() {
+                        if let Some(st) = b.as_mut() {
+                            st.refresh_windows_only();
                         }
                     }
                 });
@@ -1158,10 +1164,31 @@ unsafe extern "system" fn wndproc(
             }
             return LRESULT(0);
         }
-        WM_SETTINGCHANGE
-        | WM_DWMCOLORIZATIONCOLORCHANGED
-        | WM_DISPLAYCHANGE
-        | WM_APPBAR_CALLBACK => {
+        WM_DPICHANGED => {
+            let new_dpi = ((wparam.0 & 0xFFFF) as f32).max(96.0);
+            STATE.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(st) = b.as_mut() {
+                        st.dpi = new_dpi;
+                        st.relayout_and_reposition();
+                        st.request_paint();
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_APPBAR_CALLBACK => {
+            STATE.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(st) = b.as_mut() {
+                        st.relayout_and_reposition();
+                        st.request_paint();
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_SETTINGCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED | WM_DISPLAYCHANGE => {
             STATE.with(|cell| {
                 if let Ok(mut b) = cell.try_borrow_mut() {
                     if let Some(st) = b.as_mut() {
