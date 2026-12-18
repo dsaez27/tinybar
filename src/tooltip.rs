@@ -4,7 +4,7 @@ use std::mem::size_of;
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
@@ -17,7 +17,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_MEDIUM,
     DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
-    DWRITE_TEXT_METRICS, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_TEXT_METRICS,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
@@ -35,7 +35,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::backdrop;
 use crate::config::{AccentPreset, BackdropMaterial, BarMode};
-use crate::theme::palette;
+use crate::theme::{apply_ellipsis_trimming, palette, rgba};
 
 const TIP_H_DIP: f32 = 25.0;
 
@@ -110,10 +110,6 @@ impl TooltipState {
             let _ = self.rt.EndDraw(None, None);
         }
     }
-}
-
-fn rgba(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
-    D2D1_COLOR_F { r, g, b, a }
 }
 
 unsafe extern "system" fn tip_wndproc(
@@ -231,7 +227,7 @@ fn ensure_init(material: BackdropMaterial, glass_opacity: u8, dark: bool) {
         };
         let _ = text_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
         let _ = text_fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        let _ = text_fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        apply_ellipsis_trimming(&dwrite, &text_fmt);
 
         let zero = rgba(0.0, 0.0, 0.0, 0.0);
         let (Ok(border_brush), Ok(fg_brush)) = (
@@ -286,15 +282,11 @@ pub fn show(
             let dpi = (GetDpiForWindow(st.hwnd) as f32).max(96.0);
             let scale = dpi / 96.0;
 
-            let clean: String = if text.chars().count() > 34 {
-                format!("{}…", text.chars().take(33).collect::<String>())
-            } else {
-                text.to_string()
-            };
+            let clean = text.trim().to_string();
             let wide: Vec<u16> = clean.encode_utf16().collect();
             let measured_w = st
                 .dwrite
-                .CreateTextLayout(&wide, &st.text_fmt, 260.0, TIP_H_DIP)
+                .CreateTextLayout(&wide, &st.text_fmt, 240.0, TIP_H_DIP)
                 .ok()
                 .and_then(|layout| {
                     let mut m = DWRITE_TEXT_METRICS::default();
@@ -351,8 +343,9 @@ pub fn show(
                 )
             };
             let gap = (8.0 * scale).round() as i32;
-            let x = (anchor_x_px - px_w / 2).clamp(ml + 8, (mr - px_w - 8).max(ml + 8));
-            let y = (bar_top_y_px - px_h - gap).clamp(mt + 8, (mb - px_h - 8).max(mt + 8));
+            let margin = (8.0 * scale).round() as i32;
+            let x = (anchor_x_px - px_w / 2).clamp(ml + margin, (mr - px_w - margin).max(ml + margin));
+            let y = (bar_top_y_px - px_h - gap).clamp(mt + margin, (mb - px_h - margin).max(mt + margin));
 
             Some((st.hwnd, x, y, px_w, px_h))
         }

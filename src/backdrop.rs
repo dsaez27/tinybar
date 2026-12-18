@@ -293,6 +293,55 @@ pub fn apply_backdrop(
     }
 }
 
+/// Applies native Windows 11 frosted Acrylic (`DWMSBT_TRANSIENTWINDOW`) with rounded corners
+/// and no system border. Pair with a D2D translucent tint fill in `paint()` so opacity stays
+/// silky-smooth and legible across all Windows 11 builds (no low-alpha WCA bleed-through).
+pub fn apply_frosted_window_backdrop(hwnd: HWND, dark: bool) {
+    unsafe {
+        let margins = MARGINS {
+            cxLeftWidth: -1,
+            cxRightWidth: -1,
+            cyTopHeight: -1,
+            cyBottomHeight: -1,
+        };
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+
+        let dark_val: u32 = if dark { 1 } else { 0 };
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark_val as *const u32 as *const c_void,
+            size_of::<u32>() as u32,
+        );
+
+        let corner_pref: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner_pref as *const DWM_WINDOW_CORNER_PREFERENCE as *const c_void,
+            size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+        );
+
+        let border_color: u32 = DWMWA_COLOR_NONE;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            &border_color as *const u32 as *const c_void,
+            size_of::<u32>() as u32,
+        );
+
+        // Disable legacy WCA accent so native DWM frosted Acrylic shines cleanly
+        set_accent_policy(hwnd, ACCENT_DISABLED, 0);
+        let backdrop_type: DWM_SYSTEMBACKDROP_TYPE = DWMSBT_TRANSIENTWINDOW;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            &backdrop_type as *const DWM_SYSTEMBACKDROP_TYPE as *const c_void,
+            size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
+        );
+    }
+}
+
 #[allow(dead_code)]
 pub fn disable_rounding(hwnd: HWND) {
     unsafe {

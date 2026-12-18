@@ -168,6 +168,7 @@ pub fn is_foreground_fullscreen(own_hwnd: HWND, mon_rc: RECT) -> bool {
                     | "Shell_SecondaryTrayWnd"
                     | "TinyStartPaletteClass"
                     | "TinySettingsWindowClass"
+                    | "TinyQuickSettingsClass"
             ) {
                 return false;
             }
@@ -176,10 +177,13 @@ pub fn is_foreground_fullscreen(own_hwnd: HWND, mon_rc: RECT) -> bool {
         if GetWindowRect(fg, &mut rc).is_err() {
             return false;
         }
-        rc.left <= mon_rc.left
-            && rc.top <= mon_rc.top
-            && rc.right >= mon_rc.right
-            && rc.bottom >= mon_rc.bottom
+        // Only treat the foreground window as fullscreen if it actually covers `mon_rc`
+        // (1px tolerance handles DPI-rounded borderless fullscreen windows; maximized windows
+        // stop at the work area bottom above TinyBar so they are never hidden).
+        rc.left <= mon_rc.left + 1
+            && rc.top <= mon_rc.top + 1
+            && rc.right >= mon_rc.right - 1
+            && rc.bottom >= mon_rc.bottom - 1
     }
 }
 
@@ -440,6 +444,7 @@ impl AppBarGuard {
         auto_hide: bool,
         hide_offset_px: i32,
         mon_rc: RECT,
+        keep_hidden_fullscreen: bool,
     ) -> (i32, i32, i32, i32) {
         unsafe {
             let screen_w = (mon_rc.right - mon_rc.left).max(320);
@@ -504,6 +509,12 @@ impl AppBarGuard {
             };
 
             let win_y = base_y + hide_offset_px;
+            // Never pass SWP_SHOWWINDOW while hidden behind a fullscreen app!
+            let flags = if keep_hidden_fullscreen {
+                SWP_NOACTIVATE | SWP_HIDEWINDOW
+            } else {
+                SWP_NOACTIVATE | SWP_SHOWWINDOW
+            };
             let _ = SetWindowPos(
                 self.hwnd,
                 HWND_TOPMOST,
@@ -511,7 +522,7 @@ impl AppBarGuard {
                 win_y,
                 win_w,
                 win_h,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                flags,
             );
 
             (win_x, win_y, win_w, win_h)

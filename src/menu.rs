@@ -18,7 +18,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_MEDIUM,
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_TEXT_ALIGNMENT_LEADING,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{InvalidateRect, ValidateRect};
@@ -38,11 +38,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::backdrop;
 use crate::config::{BackdropMaterial, BarMode, BlurLevel, Config};
 use crate::taskbar_native;
-use crate::theme::{palette, rgba};
+use crate::theme::{apply_ellipsis_trimming, palette, rgba};
 use crate::windows_track::AppItem;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
-const MENU_W: f32 = 274.0;
+const MENU_W: f32 = 276.0;
 const PAD: f32 = 10.0;
 
 #[derive(Clone, PartialEq, Eq)]
@@ -379,12 +379,15 @@ impl GlassMenuState {
                     bottom: y + 26.0,
                 };
                 let act = MenuAction::SetBlur(*b);
-                self.zones.push(MenuZone {
-                    rect: pr,
-                    action: act.clone(),
-                });
                 let is_glass = self.cfg.material == BackdropMaterial::Glass;
+                if is_glass {
+                    self.zones.push(MenuZone {
+                        rect: pr,
+                        action: act.clone(),
+                    });
+                }
                 let active = is_glass && self.cfg.blur_level == *b;
+                let hovered = is_glass && self.hovered.as_ref() == Some(&act);
                 let rr = D2D1_ROUNDED_RECT {
                     rect: pr,
                     radiusX: 6.0,
@@ -392,7 +395,7 @@ impl GlassMenuState {
                 };
                 self.rt.FillRoundedRectangle(
                     &rr,
-                    if active || self.hovered.as_ref() == Some(&act) {
+                    if active || hovered {
                         &hover_b
                     } else {
                         &card_b
@@ -563,13 +566,28 @@ impl GlassMenuState {
             );
             y += 7.0;
 
-            // Action rows
+            // Action rows (with crisp Segoe Fluent Icons)
             let rows = [
-                (MenuAction::OpenSettings, "Configuración de TinyBar...", false),
-                (MenuAction::OpenConfig, "Abrir config.toml", false),
-                (MenuAction::Quit, "Salir (restaurar barra de Windows)", true),
+                (MenuAction::OpenSettings, "\u{E713}", "Configuración de TinyBar…", false),
+                (MenuAction::OpenConfig, "\u{E8E5}", "Abrir config.toml", false),
+                (MenuAction::Quit, "\u{E7E8}", "Salir (restaurar barra de Windows)", true),
             ];
-            for (act, lbl, is_danger) in rows {
+            let icon_fmt_opt = self._dwrite
+                .CreateTextFormat(
+                    w!("Segoe Fluent Icons"),
+                    None,
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    12.5,
+                    w!(""),
+                )
+                .ok();
+            if let Some(ref ifmt) = icon_fmt_opt {
+                let _ = ifmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                let _ = ifmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            }
+            for (act, glyph, lbl, is_danger) in rows {
                 let rr_box = D2D_RECT_F {
                     left: PAD,
                     top: y,
@@ -591,12 +609,25 @@ impl GlassMenuState {
                         if is_danger { &danger_b } else { &hover_b },
                     );
                 }
+                if let Some(ref ifmt) = icon_fmt_opt {
+                    draw_text(
+                        &self.rt,
+                        ifmt,
+                        glyph,
+                        D2D_RECT_F {
+                            left: rr_box.left + 6.0,
+                            right: rr_box.left + 26.0,
+                            ..rr_box
+                        },
+                        &muted_b,
+                    );
+                }
                 draw_text(
                     &self.rt,
                     &self.row_fmt,
                     lbl,
                     D2D_RECT_F {
-                        left: rr_box.left + 8.0,
+                        left: rr_box.left + 28.0,
                         ..rr_box
                     },
                     &fg_b,
@@ -762,7 +793,7 @@ pub fn show_context_menu(
         None => 0.0_f32,
     };
     let dip_w = MENU_W;
-    let dip_h = PAD * 2.0 + app_extra_h + 156.0 + 44.0 + 98.0;
+    let dip_h = PAD * 2.0 + app_extra_h + 295.0;
 
     unsafe {
         let hinstance = GetModuleHandleW(None).unwrap_or_default();
@@ -856,7 +887,7 @@ pub fn show_context_menu(
         };
         let _ = sec_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
         let _ = sec_fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        let _ = sec_fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        apply_ellipsis_trimming(&dwrite, &sec_fmt);
 
         let Ok(row_fmt) = dwrite.CreateTextFormat(
             w!("Segoe UI Variable Text"),
@@ -872,7 +903,7 @@ pub fn show_context_menu(
         };
         let _ = row_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
         let _ = row_fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        let _ = row_fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        apply_ellipsis_trimming(&dwrite, &row_fmt);
 
         let Ok(pill_fmt) = dwrite.CreateTextFormat(
             w!("Segoe UI Variable Text"),
@@ -888,7 +919,7 @@ pub fn show_context_menu(
         };
         let _ = pill_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
         let _ = pill_fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        let _ = pill_fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        apply_ellipsis_trimming(&dwrite, &pill_fmt);
 
         MENU_STATE.with(|cell| {
             *cell.borrow_mut() = Some(GlassMenuState {
@@ -917,14 +948,16 @@ pub fn show_context_menu(
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
         let mon = taskbar_native::monitor_rect_at(pt.x, pt.y);
+        let margin = (10.0 * sc).round() as i32;
+        let gap = (6.0 * sc).round() as i32;
         let x = pt
             .x
-            .clamp(mon.left + 10, (mon.right - px_w - 10).max(mon.left + 10));
+            .clamp(mon.left + margin, (mon.right - px_w - margin).max(mon.left + margin));
         // Prefer above cursor; flip below cursor if near top of monitor
-        let y = if pt.y - px_h - 6 >= mon.top + 10 {
-            pt.y - px_h - 6
+        let y = if pt.y - px_h - gap >= mon.top + margin {
+            pt.y - px_h - gap
         } else {
-            (pt.y + 6).clamp(mon.top + 10, (mon.bottom - px_h - 10).max(mon.top + 10))
+            (pt.y + gap).clamp(mon.top + margin, (mon.bottom - px_h - margin).max(mon.top + margin))
         };
 
         let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, px_w, px_h, SWP_SHOWWINDOW);

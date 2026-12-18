@@ -3,6 +3,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use windows::core::w;
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
+use windows::Win32::Graphics::DirectWrite::{
+    IDWriteFactory, IDWriteTextFormat, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWRITE_WORD_WRAPPING_NO_WRAP,
+};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD,
     REG_VALUE_TYPE,
@@ -34,6 +38,44 @@ pub struct ThemePalette {
 
 pub fn rgba(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F { r, g, b, a }
+}
+
+/// Applies single-line `NO_WRAP` and character-level ellipsis (`…`) trimming to a DirectWrite text format.
+pub fn apply_ellipsis_trimming(dwrite: &IDWriteFactory, fmt: &IDWriteTextFormat) {
+    unsafe {
+        let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        if let Ok(ellipsis) = dwrite.CreateEllipsisTrimmingSign(fmt) {
+            let trimming = DWRITE_TRIMMING {
+                granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                delimiter: 0,
+                delimiterCount: 0,
+            };
+            let _ = fmt.SetTrimming(&trimming, Some(&ellipsis));
+        }
+    }
+}
+
+/// WCAG 2.x relative luminance for an sRGB color (ignores alpha).
+#[cfg(test)]
+fn relative_luminance(c: D2D1_COLOR_F) -> f32 {
+    fn lin(v: f32) -> f32 {
+        let v = v.clamp(0.0, 1.0);
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+}
+
+/// WCAG 2.x contrast ratio between two opaque sRGB colors (`1.0..=21.0`).
+#[cfg(test)]
+pub fn contrast_ratio(a: D2D1_COLOR_F, b: D2D1_COLOR_F) -> f32 {
+    let l1 = relative_luminance(a);
+    let l2 = relative_luminance(b);
+    let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (hi + 0.05) / (lo + 0.05)
 }
 
 /// 2026/27 spacing scale (4px grid — Fluent 2 + Liquid Glass + GNOME HIG).
@@ -146,7 +188,7 @@ pub fn accent_color(preset: AccentPreset, dark: bool) -> D2D1_COLOR_F {
             if dark {
                 rgba(0.64, 0.90, 0.21, 1.0) // #A3E635
             } else {
-                rgba(0.38, 0.64, 0.05, 1.0)
+                rgba(0.32, 0.56, 0.04, 1.0) // WCAG >= 3:1 UI contrast on light surfaces
             }
         }
         AccentPreset::Amber => {
@@ -223,7 +265,7 @@ pub fn palette(preset: AccentPreset, dark: bool, glass_opacity: u8) -> ThemePale
         ThemePalette {
             fg: rgba(0.085, 0.095, 0.115, 1.0),
             muted: rgba(0.345, 0.365, 0.41, 1.0),
-            dim: rgba(0.56, 0.58, 0.63, 0.80),
+            dim: rgba(0.47, 0.49, 0.54, 0.92),
             solid_bg: rgba(0.955, 0.96, 0.972, 0.99),
             glass_tint: rgba(0.98, 0.985, 1.0, light_op),
             settings_tint: rgba(0.97, 0.975, 0.99, settings_op),
@@ -237,6 +279,53 @@ pub fn palette(preset: AccentPreset, dark: bool, glass_opacity: u8) -> ThemePale
             accent_fg,
             switch_off: rgba(0.0, 0.0, 0.0, 0.18),
             danger_hover: rgba(0.88, 0.32, 0.32, 0.24),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_wcag_core_text_contrast() {
+        for dark in [true, false] {
+            let pal = palette(AccentPreset::FluentBlue, dark, 100);
+            let fg_ratio = contrast_ratio(pal.fg, pal.solid_bg);
+            let muted_ratio = contrast_ratio(pal.muted, pal.solid_bg);
+            assert!(
+                fg_ratio >= 7.0,
+                "dark={dark}: fg contrast {fg_ratio:.2} < 7.0 (AAA)"
+            );
+            assert!(
+                muted_ratio >= 4.5,
+                "dark={dark}: muted contrast {muted_ratio:.2} < 4.5 (AA)"
+            );
+        }
+    }
+
+    #[test]
+    fn test_wcag_accent_ui_contrast() {
+        let presets = [
+            AccentPreset::FluentBlue,
+            AccentPreset::Cyan,
+            AccentPreset::Emerald,
+            AccentPreset::Lime,
+            AccentPreset::Amber,
+            AccentPreset::Coral,
+            AccentPreset::Rose,
+            AccentPreset::Violet,
+            AccentPreset::Monochrome,
+        ];
+        for dark in [true, false] {
+            for p in presets {
+                let pal = palette(p, dark, 100);
+                let r = contrast_ratio(pal.accent, pal.solid_bg);
+                assert!(
+                    r >= 3.0,
+                    "dark={dark} preset={p:?}: accent contrast {r:.2} < 3.0"
+                );
+            }
         }
     }
 }

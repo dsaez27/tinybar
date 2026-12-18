@@ -17,7 +17,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_MEDIUM,
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
 };
 use windows::Win32::Graphics::Dwm::{
     DwmQueryThumbnailSourceSize, DwmRegisterThumbnail, DwmUnregisterThumbnail,
@@ -43,7 +43,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::backdrop;
 use crate::config::{AccentPreset, BackdropMaterial, BarMode};
 use crate::taskbar_native;
-use crate::theme::{palette, rgba};
+use crate::theme::{apply_ellipsis_trimming, palette, rgba};
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_PREVIEW_LEAVE: usize = 21;
@@ -469,7 +469,7 @@ fn ensure_init(material: BackdropMaterial, glass_opacity: u8, dark: bool) {
         };
         let _ = title_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
         let _ = title_fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        let _ = title_fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        apply_ellipsis_trimming(&dwrite, &title_fmt);
 
         let Ok(icon_fmt) = dwrite.CreateTextFormat(
             w!("Segoe Fluent Icons"),
@@ -510,6 +510,18 @@ fn ensure_init(material: BackdropMaterial, glass_opacity: u8, dark: bool) {
     }
 }
 
+/// Fits source dimensions `(sw, sh)` inside `(max_w, max_h)` while preserving true aspect ratio
+/// (letterbox instead of stretching ultra-wide or ultra-tall windows).
+fn fit_thumb_size(sw: f32, sh: f32, max_w: f32, max_h: f32) -> (f32, f32) {
+    let (sw, sh) = if sw > 0.0 && sh > 0.0 {
+        (sw, sh)
+    } else {
+        (16.0, 9.0)
+    };
+    let scale = (max_w / sw).min(max_h / sh);
+    ((sw * scale).max(1.0), (sh * scale).max(1.0))
+}
+
 /// Shows a side-by-side live GPU DWM thumbnail carousel for 1..=4 windows of an app.
 pub fn show_windows(
     targets: &[(HWND, String)],
@@ -530,6 +542,7 @@ pub fn show_windows(
     }
     ensure_init(material, glass_opacity, dark);
 
+    let mut pos_cmd: Option<(HWND, i32, i32, i32, i32)> = None;
     PREVIEW_STATE.with(|cell| {
         let Ok(mut b) = cell.try_borrow_mut() else {
             return;
@@ -544,6 +557,7 @@ pub fn show_windows(
             st.dark = dark;
             st.hovered_card = None;
             st.hovered_close = None;
+            st.pressed_card = None;
 
             let dpi = (GetDpiForWindow(st.hwnd) as f32).max(96.0);
             let sc = dpi / 96.0;
@@ -567,17 +581,7 @@ pub fn show_windows(
                     continue;
                 };
                 let src_sz = DwmQueryThumbnailSourceSize(hthumb).unwrap_or_default();
-                let (sw, sh) = if src_sz.cx > 0 && src_sz.cy > 0 {
-                    (src_sz.cx as f32, src_sz.cy as f32)
-                } else {
-                    (16.0, 9.0)
-                };
-                let aspect = (sw / sh).clamp(0.7, 2.3);
-                let (tw, th) = if aspect >= max_w / max_h {
-                    (max_w, (max_w / aspect).max(68.0))
-                } else {
-                    ((max_h * aspect).max(108.0), max_h)
-                };
+                let (tw, th) = fit_thumb_size(src_sz.cx as f32, src_sz.cy as f32, max_w, max_h);
                 row_h = row_h.max(th);
                 pending.push(PendingCard {
                     target_hwnd,
@@ -600,26 +604,28 @@ pub fn show_windows(
                 if i > 0 {
                     cur_x += CARD_GAP;
                 }
-                let card_w = pc.tw + 8.0;
+                let card_w = pc.tw.max(108.0) + 8.0;
                 let card_rect = D2D_RECT_F {
                     left: cur_x,
                     top: PAD - 2.0,
                     right: cur_x + card_w,
                     bottom: PAD - 2.0 + card_h,
                 };
+                // WCAG 2.2 SC 2.5.8 minimum 24x24 DIP target size for close button
                 let close_rect = D2D_RECT_F {
-                    left: card_rect.right - 24.0,
-                    top: card_rect.top + 3.0,
-                    right: card_rect.right - 3.0,
-                    bottom: card_rect.top + HEADER_H - 2.0,
+                    left: card_rect.right - 26.0,
+                    top: card_rect.top + 1.0,
+                    right: card_rect.right - 2.0,
+                    bottom: card_rect.top + 25.0,
                 };
 
-                // Center thumbnail vertically inside row_h
+                // Center thumbnail both horizontally and vertically inside card
+                let thumb_left = card_rect.left + (card_w - pc.tw) * 0.5;
                 let thumb_top = card_rect.top + HEADER_H + (row_h - pc.th) * 0.5;
                 let dest = RECT {
-                    left: ((card_rect.left + 4.0) * sc).round() as i32,
+                    left: (thumb_left * sc).round() as i32,
                     top: (thumb_top * sc).round() as i32,
-                    right: ((card_rect.left + 4.0 + pc.tw) * sc).round() as i32,
+                    right: ((thumb_left + pc.tw) * sc).round() as i32,
                     bottom: ((thumb_top + pc.th) * sc).round() as i32,
                 };
                 let props = DWM_THUMBNAIL_PROPERTIES {
@@ -663,15 +669,22 @@ pub fn show_windows(
             backdrop::apply_popup_backdrop(st.hwnd, material, BarMode::Floating, dark, glass_opacity);
 
             let mon = taskbar_native::monitor_rect_at(anchor_center_x, bar_top_y);
+            let margin = (8.0 * sc).round() as i32;
             let gap = (8.0 * sc).round() as i32;
             let x = (anchor_center_x - px_w / 2)
-                .clamp(mon.left + 8, (mon.right - px_w - 8).max(mon.left + 8));
+                .clamp(mon.left + margin, (mon.right - px_w - margin).max(mon.left + margin));
             let y = (bar_top_y - px_h - gap)
-                .clamp(mon.top + 8, (mon.bottom - px_h - 8).max(mon.top + 8));
+                .clamp(mon.top + margin, (mon.bottom - px_h - margin).max(mon.top + margin));
 
             let _ = KillTimer(st.hwnd, TIMER_PREVIEW_LEAVE);
+            pos_cmd = Some((st.hwnd, x, y, px_w, px_h));
+        }
+    });
+    // Invariant 1: call SetWindowPos only after releasing PREVIEW_STATE borrow
+    if let Some((hwnd, x, y, px_w, px_h)) = pos_cmd {
+        unsafe {
             let _ = SetWindowPos(
-                st.hwnd,
+                hwnd,
                 HWND_TOPMOST,
                 x,
                 y,
@@ -679,19 +692,38 @@ pub fn show_windows(
                 px_h,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
-            let _ = InvalidateRect(st.hwnd, None, false);
+            let _ = InvalidateRect(hwnd, None, false);
         }
-    });
+    }
 }
 
 pub fn hide() {
+    let mut hide_hwnd: Option<HWND> = None;
     PREVIEW_STATE.with(|cell| {
         if let Ok(mut b) = cell.try_borrow_mut() {
             if let Some(st) = b.as_mut() {
                 st.unregister_all_thumbs();
+                st.pressed_card = None;
+                st.hovered_card = None;
+                st.hovered_close = None;
                 unsafe {
+                    let _ = KillTimer(st.hwnd, TIMER_PREVIEW_LEAVE);
                     if IsWindowVisible(st.hwnd).as_bool() {
-                        let _ = ShowWindow(st.hwnd, SW_HIDE);
+                        hide_hwnd = Some(st.hwnd);
+                    }
+                }
+            }
+        }
+    });
+    // Invariant 1: ShowWindow(SW_HIDE) dispatches synchronous messages; drop borrow first
+    if let Some(hwnd) = hide_hwnd {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+        PREVIEW_STATE.with(|cell| {
+            if let Ok(mut b) = cell.try_borrow_mut() {
+                if let Some(st) = b.as_mut() {
+                    unsafe {
                         let _ = st.rt.Resize(&D2D_SIZE_U {
                             width: 1,
                             height: 1,
@@ -699,8 +731,8 @@ pub fn hide() {
                     }
                 }
             }
-        }
-    });
+        });
+    }
 }
 
 pub fn is_open() -> bool {
@@ -735,4 +767,27 @@ pub fn is_cursor_inside() -> bool {
         }
         false
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_fit_thumb_size_preserves_aspect_ratio() {
+        let (w, h) = fit_thumb_size(1920.0, 1080.0, 216.0, 126.0);
+        assert!((w - 216.0).abs() < 0.01);
+        assert!((w / h - (16.0 / 9.0)).abs() < 0.01);
+
+        // Ultrawide stays letterboxed inside bounds (not stretched)
+        let (uw, uh) = fit_thumb_size(3440.0, 1080.0, 216.0, 126.0);
+        assert!((uw - 216.0).abs() < 0.01);
+        assert!(uh <= 126.0);
+        assert!((uw / uh - (3440.0 / 1080.0)).abs() < 0.01);
+
+        // Tall portrait stays inside max_h
+        let (pw, ph) = fit_thumb_size(500.0, 1000.0, 216.0, 126.0);
+        assert!((ph - 126.0).abs() < 0.01);
+        assert!((pw - 63.0).abs() < 0.01);
+    }
 }

@@ -54,7 +54,7 @@ pub fn compute_layout(
         + pinned_tray_count as f32 * 28.0
         + if cfg.modules.volume && sys.volume.available { 32.0 } else { 0.0 }
         + if cfg.modules.network { 32.0 } else { 0.0 }
-        + if cfg.modules.battery && sys.battery.is_some() { 50.0 } else { 0.0 }
+        + if cfg.modules.battery && sys.battery.is_some() { 54.0 } else { 0.0 }
         + if cfg.modules.clock { if cfg.clock_24h { 54.0 } else { 76.0 } } else { 0.0 }
         + if cfg.modules.show_desktop { 18.0 } else { 0.0 };
     let start_est = if cfg.modules.start { base_icon_w + 16.0 } else { 0.0 };
@@ -189,7 +189,7 @@ pub fn compute_layout(
         if let Ok(n) = tree.new_leaf_with_context(
             Style {
                 size: Size {
-                    width: length(48.0_f32),
+                    width: length(52.0_f32),
                     height: length(item_h),
                 },
                 ..Default::default()
@@ -410,4 +410,81 @@ pub fn hit_test(layout: &ComputedLayout, x: f32, y: f32) -> Option<ElementKind> 
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::system_info::{BatteryState, NetworkState, VolumeState};
+
+    fn sample_sys(has_battery: bool, tray_count: usize) -> SystemSnapshot {
+        SystemSnapshot {
+            volume: VolumeState {
+                percent: 50,
+                muted: false,
+                available: true,
+            },
+            network: NetworkState::Connected,
+            battery: if has_battery {
+                Some(BatteryState {
+                    percent: 100,
+                    charging: false,
+                })
+            } else {
+                None
+            },
+            time_str: "14:35".to_string(),
+            date_str: "18 dic 2026".to_string(),
+            tray_count,
+        }
+    }
+
+    fn sample_apps(n: usize) -> Vec<AppItem> {
+        (0..n)
+            .map(|i| AppItem {
+                hwnd: None,
+                all_hwnds: Vec::new(),
+                title: format!("App {i}"),
+                exe_path: String::new(),
+                icon_key: format!("key_{i}"),
+                is_active: i == 0,
+                is_pinned: false,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_layout_battery_and_tray_autohide() {
+        let cfg = Config::default();
+        let no_tray = compute_layout(&cfg, &sample_apps(2), 0, &sample_sys(true, 0), 1200.0, 40.0);
+        assert!(no_tray.items.iter().all(|i| i.kind != ElementKind::SystemTray));
+        let bat = no_tray
+            .items
+            .iter()
+            .find(|i| i.kind == ElementKind::Battery)
+            .expect("battery should be present");
+        assert!(bat.width >= 52.0);
+
+        let with_tray =
+            compute_layout(&cfg, &sample_apps(2), 0, &sample_sys(true, 3), 1200.0, 40.0);
+        assert!(with_tray
+            .items
+            .iter()
+            .any(|i| i.kind == ElementKind::SystemTray));
+    }
+
+    #[test]
+    fn test_layout_overflow_clamps_app_width() {
+        let cfg = Config::default();
+        let apps = sample_apps(30);
+        let lay = compute_layout(&cfg, &apps, 0, &sample_sys(false, 2), 600.0, 40.0);
+        let app_widths: Vec<f32> = lay
+            .items
+            .iter()
+            .filter(|i| matches!(i.kind, ElementKind::App(_)))
+            .map(|i| i.width)
+            .collect();
+        assert_eq!(app_widths.len(), 30);
+        assert!(app_widths.iter().all(|&w| (24.0..=38.0).contains(&w)));
+    }
 }

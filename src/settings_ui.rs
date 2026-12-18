@@ -43,7 +43,7 @@ use crate::config::{
 };
 use crate::system_info::open_uri;
 use crate::taskbar_native;
-use crate::theme::{accent_color, palette};
+use crate::theme::{accent_color, palette, rgba};
 
 const WIN_W: f32 = 760.0;
 const WIN_H: f32 = 640.0;
@@ -125,6 +125,7 @@ struct SettingsState {
     dragging_opacity: bool,
     settings_slider_rect: Option<D2D_RECT_F>,
     dragging_settings_opacity: bool,
+    confirm_reset: bool,
     zones: Vec<HitZone>,
     _d2d: ID2D1Factory,
     _dwrite: IDWriteFactory,
@@ -174,6 +175,7 @@ impl SettingsState {
             Action::SelectTab(t) => {
                 self.tab = t;
                 self.scroll_y = 0.0;
+                self.confirm_reset = false;
                 self.request_paint();
                 return;
             }
@@ -198,15 +200,15 @@ impl SettingsState {
                 return;
             }
             Action::ResetDefaults => {
+                if !self.confirm_reset {
+                    self.confirm_reset = true;
+                    self.request_paint();
+                    return;
+                }
+                self.confirm_reset = false;
                 self.cfg = Config::default();
                 backdrop::set_blur_level(self.cfg.blur_level);
-                backdrop::apply_backdrop(
-                    self.hwnd,
-                    BackdropMaterial::Acrylic,
-                    BarMode::Floating,
-                    self.dark,
-                    self.cfg.settings_opacity,
-                );
+                backdrop::apply_frosted_window_backdrop(self.hwnd, self.dark);
             }
             Action::SetMaterial(m) => {
                 self.cfg.material = m;
@@ -226,14 +228,8 @@ impl SettingsState {
                 self.cfg.glass_opacity = op;
             }
             Action::SetSettingsOpacity(op) => {
-                self.cfg.settings_opacity = op;
-                backdrop::apply_backdrop(
-                    self.hwnd,
-                    BackdropMaterial::Acrylic,
-                    BarMode::Floating,
-                    self.dark,
-                    op,
-                );
+                self.cfg.settings_opacity = op.clamp(20, 100);
+                backdrop::apply_frosted_window_backdrop(self.hwnd, self.dark);
             }
             Action::SetPalettePosition(pos) => {
                 self.cfg.palette_position = pos;
@@ -295,8 +291,46 @@ impl SettingsState {
         let pal = palette(self.cfg.accent, dark, self.cfg.settings_opacity);
         unsafe {
             self.rt.BeginDraw();
-            // Settings window always uses its own independent Acrylic translucency
+            // Native Windows 11 frosted Acrylic (DWMSBT_TRANSIENTWINDOW) + smooth D2D frost tint.
+            // Mapping settings_opacity (20..=100) to a readable alpha floor prevents raw bleed-through
+            // of terminal/browser text behind Settings labels.
             self.rt.Clear(Some(&crate::theme::rgba(0.0, 0.0, 0.0, 0.0)));
+            let op_t = ((self.cfg.settings_opacity.clamp(20, 100) - 20) as f32) / 80.0;
+            let tint_col = if dark {
+                let a = 0.72 + op_t * 0.27; // 0.72 (frosted glass) .. 0.99 (solid)
+                rgba(0.095, 0.10, 0.115, a)
+            } else {
+                let a = 0.76 + op_t * 0.23; // 0.76 (frosted light) .. 0.99 (solid)
+                rgba(0.955, 0.96, 0.975, a)
+            };
+            if let Ok(bg_b) = self.rt.CreateSolidColorBrush(&tint_col, None) {
+                self.rt.FillRectangle(
+                    &D2D_RECT_F {
+                        left: 0.0,
+                        top: 0.0,
+                        right: w,
+                        bottom: h,
+                    },
+                    &bg_b,
+                );
+            }
+            // Subtle layered sidebar rail (Arke / Fluent 2 depth)
+            let rail_col = if dark {
+                rgba(0.0, 0.0, 0.0, 0.18)
+            } else {
+                rgba(0.0, 0.0, 0.0, 0.03)
+            };
+            if let Ok(rail_b) = self.rt.CreateSolidColorBrush(&rail_col, None) {
+                self.rt.FillRectangle(
+                    &D2D_RECT_F {
+                        left: 0.0,
+                        top: 0.0,
+                        right: SIDEBAR_W,
+                        bottom: h,
+                    },
+                    &rail_b,
+                );
+            }
 
             let fg = pal.fg;
             let muted = pal.muted;
@@ -657,19 +691,29 @@ impl SettingsState {
                     );
                     y += 26.0;
 
+                    let reset_lbl = if self.confirm_reset {
+                        "¿Confirmar?"
+                    } else {
+                        "Restablecer"
+                    };
+                    let reset_sub = if self.confirm_reset {
+                        "Haz clic de nuevo para restaurar los valores por defecto"
+                    } else {
+                        "Vuelve a Acrylic, modo flotante y módulos por defecto"
+                    };
                     let btn_rows = [
                         (
                             "\u{E8E5}",
                             "Archivo de configuración (config.toml)",
                             "Abre o respalda tu configuración manualmente",
-                            "Abrir...",
+                            "Abrir…",
                             Action::OpenConfigFile,
                         ),
                         (
                             "\u{E72C}", // Refresh (reset defaults)
                             "Restablecer valores predeterminados",
-                            "Vuelve a Acrylic, modo flotante y módulos por defecto",
-                            "Restablecer",
+                            reset_sub,
+                            reset_lbl,
                             Action::ResetDefaults,
                         ),
                     ];
@@ -1019,7 +1063,7 @@ impl SettingsState {
                     draw_text(
                         &self.rt,
                         &self.pill_fmt,
-                        "0%",
+                        "20%",
                         D2D_RECT_F {
                             left: cx + 10.0,
                             top: y + 12.0,
@@ -1051,7 +1095,7 @@ impl SettingsState {
                         radiusY: 2.5,
                     };
                     self.rt.FillRoundedRectangle(&s_track_bg, &sw_off_b);
-                    let s_frac = (self.cfg.settings_opacity.min(100) as f32) / 100.0;
+                    let s_frac = ((self.cfg.settings_opacity.clamp(20, 100) - 20) as f32) / 80.0;
                     let s_thumb_x = track_left + s_frac * (track_right - track_left);
                     if s_thumb_x > track_left + 1.0 {
                         let s_fill = D2D1_ROUNDED_RECT {
@@ -1485,31 +1529,34 @@ impl SettingsState {
                 }
                 Tab::Modules => {
                     let mods = [
-                        ("start", "Botón Inicio (TinyStart)", self.cfg.modules.start),
-                        ("apps", "Apps abiertas y fijadas", self.cfg.modules.apps),
+                        ("\u{E721}", "start", "Botón Inicio (TinyStart)", self.cfg.modules.start),
+                        ("\u{E71D}", "apps", "Apps abiertas y fijadas", self.cfg.modules.apps),
                         (
+                            "\u{E70E}",
                             "system_tray",
-                            "System Tray (se oculta si no hay apps)",
+                            "Bandeja del sistema (auto-oculta si está vacía)",
                             self.cfg.modules.system_tray,
                         ),
-                        ("volume", "Control de Volumen", self.cfg.modules.volume),
-                        ("network", "Estado de Red", self.cfg.modules.network),
+                        ("\u{E767}", "volume", "Control de Volumen", self.cfg.modules.volume),
+                        ("\u{E701}", "network", "Estado de Red", self.cfg.modules.network),
                         (
+                            "\u{E83F}",
                             "battery",
                             "Batería (solo en laptops)",
                             self.cfg.modules.battery,
                         ),
-                        ("clock", "Reloj", self.cfg.modules.clock),
+                        ("\u{E823}", "clock", "Reloj", self.cfg.modules.clock),
                         (
+                            "\u{E7F4}",
                             "show_desktop",
-                            "Mostrar escritorio (botón derecho)",
+                            "Mostrar escritorio (borde derecho)",
                             self.cfg.modules.show_desktop,
                         ),
                     ];
                     let row_h = 48.0_f32;
                     let card_h = row_h * mods.len() as f32;
                     draw_card(&self.rt, cx, y, cw, card_h, &card_b, &border_b);
-                    for (idx, (key, label, val)) in mods.iter().enumerate() {
+                    for (idx, (glyph, key, label, val)) in mods.iter().enumerate() {
                         let ry = y + idx as f32 * row_h;
                         if idx > 0 {
                             self.rt.DrawLine(
@@ -1548,10 +1595,22 @@ impl SettingsState {
                         }
                         draw_text(
                             &self.rt,
+                            &self.icon_fmt,
+                            glyph,
+                            D2D_RECT_F {
+                                left: cx + 14.0,
+                                top: ry,
+                                right: cx + 40.0,
+                                bottom: ry + row_h,
+                            },
+                            &muted_b,
+                        );
+                        draw_text(
+                            &self.rt,
                             &self.row_title_fmt,
                             label,
                             D2D_RECT_F {
-                                left: cx + 18.0,
+                                left: cx + 44.0,
                                 top: ry,
                                 right: cx + cw - 66.0,
                                 bottom: ry + row_h,
@@ -1570,11 +1629,11 @@ impl SettingsState {
                     }
                 }
                 Tab::About => {
-                    draw_card(&self.rt, cx, y, cw, 168.0, &card_b, &border_b);
+                    draw_card(&self.rt, cx, y, cw, 224.0, &card_b, &border_b);
                     draw_text(
                         &self.rt,
                         &self.h1_fmt,
-                        "TinyBar v0.2.0",
+                        concat!("TinyBar v", env!("CARGO_PKG_VERSION")),
                         D2D_RECT_F {
                             left: cx + 20.0,
                             top: y + 18.0,
@@ -1598,7 +1657,7 @@ impl SettingsState {
                     draw_text(
                         &self.rt,
                         &self.row_sub_fmt,
-                        "• Tecla Windows: abre TinyStart (apps + UWP + calculadora + comandos)",
+                        "• Win / Alt+Space: abre TinyStart (apps + UWP + IA + calculadora)",
                         D2D_RECT_F {
                             left: cx + 20.0,
                             top: y + 86.0,
@@ -1610,7 +1669,7 @@ impl SettingsState {
                     draw_text(
                         &self.rt,
                         &self.row_sub_fmt,
-                        "• Rueda sobre Volumen: sube y baja el sonido al instante",
+                        "• Tab / clic derecho en TinyStart: acciones · Alt+Enter: ejecutar como admin",
                         D2D_RECT_F {
                             left: cx + 20.0,
                             top: y + 110.0,
@@ -1622,16 +1681,40 @@ impl SettingsState {
                     draw_text(
                         &self.rt,
                         &self.row_sub_fmt,
-                        "• Recuperación de emergencia: tinybar.exe --restore",
+                        "• Arrastra TinyStart desde la barra de búsqueda para moverlo",
                         D2D_RECT_F {
                             left: cx + 20.0,
                             top: y + 134.0,
                             right: cx + cw - 20.0,
                             bottom: y + 154.0,
                         },
+                        &fg_b,
+                    );
+                    draw_text(
+                        &self.rt,
+                        &self.row_sub_fmt,
+                        "• Rueda sobre Volumen: sube y baja el sonido al instante",
+                        D2D_RECT_F {
+                            left: cx + 20.0,
+                            top: y + 158.0,
+                            right: cx + cw - 20.0,
+                            bottom: y + 178.0,
+                        },
+                        &fg_b,
+                    );
+                    draw_text(
+                        &self.rt,
+                        &self.row_sub_fmt,
+                        "• Recuperación de emergencia: tinybar.exe --restore",
+                        D2D_RECT_F {
+                            left: cx + 20.0,
+                            top: y + 188.0,
+                            right: cx + cw - 20.0,
+                            bottom: y + 208.0,
+                        },
                         &muted_b,
                     );
-                    y += 164.0;
+                    y += 224.0;
                 }
             }
             self.rt.PopAxisAlignedClip();
@@ -1647,17 +1730,24 @@ impl SettingsState {
                 let thumb_h = (track_h * (view_h / content_h)).clamp(28.0, track_h);
                 let ratio = self.scroll_y / self.max_scroll;
                 let ty = clip_top + 4.0 + ratio * (track_h - thumb_h);
-                let sb_rr = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: w - 9.0,
-                        top: ty,
-                        right: w - 5.0,
-                        bottom: ty + thumb_h,
-                    },
-                    radiusX: 2.0,
-                    radiusY: 2.0,
+                let sb_col = if self.dark {
+                    rgba(1.0, 1.0, 1.0, 0.24)
+                } else {
+                    rgba(0.0, 0.0, 0.0, 0.22)
                 };
-                self.rt.FillRoundedRectangle(&sb_rr, &border_b);
+                if let Ok(sb_b) = self.rt.CreateSolidColorBrush(&sb_col, None) {
+                    let sb_rr = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: w - 8.5,
+                            top: ty,
+                            right: w - 4.5,
+                            bottom: ty + thumb_h,
+                        },
+                        radiusX: 2.0,
+                        radiusY: 2.0,
+                    };
+                    self.rt.FillRoundedRectangle(&sb_rr, &sb_b);
+                }
             }
 
             let _ = self.rt.EndDraw(None, None);
@@ -1920,7 +2010,7 @@ unsafe extern "system" fn settings_wndproc(
                         let sc = st.scale();
                         let dx = px / sc;
                         let dy = py / sc;
-                        let in_content_clip = dy >= TITLE_H + 46.0 && dy <= WIN_H - 10.0;
+                        let in_content_clip = (TITLE_H + 46.0..=WIN_H - 10.0).contains(&dy);
                         if in_content_clip {
                             if let Some(r) = st.opacity_slider_rect {
                                 if dx >= r.left - 10.0
@@ -1947,7 +2037,7 @@ unsafe extern "system" fn settings_wndproc(
                                         captured = true;
                                         let frac =
                                             ((dx - r.left) / (r.right - r.left)).clamp(0.0, 1.0);
-                                        let op = (frac * 100.0).round() as u8;
+                                        let op = (20.0 + frac * 80.0).round() as u8;
                                         st.apply_action(Action::SetSettingsOpacity(op));
                                     }
                                 }
@@ -2000,6 +2090,7 @@ unsafe extern "system" fn settings_wndproc(
                                 let op = (frac * 100.0).round() as u8;
                                 if op != st.cfg.glass_opacity {
                                     st.cfg.glass_opacity = op;
+                                    st.notify_owner();
                                     st.request_paint();
                                 }
                             }
@@ -2008,16 +2099,9 @@ unsafe extern "system" fn settings_wndproc(
                         if st.dragging_settings_opacity {
                             if let Some(r) = st.settings_slider_rect {
                                 let frac = ((dx - r.left) / (r.right - r.left)).clamp(0.0, 1.0);
-                                let op = ((frac * 100.0).round() as u8).clamp(20, 100);
+                                let op = (20.0 + frac * 80.0).round() as u8;
                                 if op != st.cfg.settings_opacity {
                                     st.cfg.settings_opacity = op;
-                                    backdrop::apply_backdrop(
-                                        st.hwnd,
-                                        BackdropMaterial::Acrylic,
-                                        BarMode::Floating,
-                                        st.dark,
-                                        op,
-                                    );
                                     st.request_paint();
                                 }
                             }
@@ -2119,13 +2203,7 @@ fn ensure_init(owner_hwnd: HWND, notify_msg: u32, cfg: &Config, dark: bool) {
         let px_w = (WIN_W * scale).round() as u32;
         let px_h = (WIN_H * scale).round() as u32;
 
-        backdrop::apply_backdrop(
-            hwnd,
-            BackdropMaterial::Acrylic,
-            BarMode::Floating,
-            dark,
-            cfg.settings_opacity,
-        );
+        backdrop::apply_frosted_window_backdrop(hwnd, dark);
 
         let Ok(d2d): windows::core::Result<ID2D1Factory> =
             D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
@@ -2281,6 +2359,7 @@ fn ensure_init(owner_hwnd: HWND, notify_msg: u32, cfg: &Config, dark: bool) {
                 dragging_opacity: false,
                 settings_slider_rect: None,
                 dragging_settings_opacity: false,
+                confirm_reset: false,
                 zones: Vec::new(),
                 _d2d: d2d,
                 _dwrite: dwrite,
@@ -2317,13 +2396,7 @@ pub fn open(owner_hwnd: HWND, notify_msg: u32, cfg: &Config, dark: bool) {
                 width: px_w as u32,
                 height: px_h as u32,
             });
-            backdrop::apply_backdrop(
-                st.hwnd,
-                BackdropMaterial::Acrylic,
-                BarMode::Floating,
-                dark,
-                st.cfg.settings_opacity,
-            );
+            backdrop::apply_frosted_window_backdrop(st.hwnd, dark);
             Some((st.hwnd, px_w, px_h))
         }
     });

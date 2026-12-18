@@ -8,6 +8,7 @@ mod icons;
 mod layout;
 mod menu;
 mod preview;
+mod quick_settings;
 mod renderer;
 mod settings_ui;
 mod start_menu;
@@ -62,8 +63,7 @@ use layout::{compute_layout, hit_test, ComputedLayout, ElementKind};
 use menu::{show_context_menu, MenuAction};
 use renderer::{BarAnimState, Renderer};
 use system_info::{
-    adjust_volume, open_quick_settings, open_uri, poll_system_snapshot, show_desktop,
-    toggle_volume_mute, SystemSnapshot,
+    adjust_volume, open_uri, poll_system_snapshot, show_desktop, SystemSnapshot,
 };
 use taskbar_native::{hide_native_taskbar, restore_native_taskbar, AppBarGuard};
 use tray::{toggle_system_tray, TrayEntry};
@@ -192,6 +192,7 @@ impl AppState {
         let is_fs = !self.menu_open
             && !tray::is_open()
             && !calendar::is_open()
+            && !quick_settings::is_open()
             && taskbar_native::is_foreground_fullscreen(self.hwnd, self.active_monitor);
         if is_fs != self.fullscreen_hidden {
             self.fullscreen_hidden = is_fs;
@@ -202,6 +203,13 @@ impl AppState {
                     let _ = ShowWindow(self.hwnd, SW_HIDE);
                 } else {
                     let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                }
+            }
+        } else if is_fs {
+            // Defensively keep bar hidden if any message/reposition tried to reveal it
+            unsafe {
+                if windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(self.hwnd).as_bool() {
+                    let _ = ShowWindow(self.hwnd, SW_HIDE);
                 }
             }
         }
@@ -350,8 +358,19 @@ impl AppState {
             self.cfg.glass_opacity,
             self.dark,
         );
-        tray::sync_theme(self.cfg.material, self.cfg.glass_opacity, self.dark);
+        tray::sync_theme(
+            self.cfg.material,
+            self.cfg.accent,
+            self.cfg.glass_opacity,
+            self.dark,
+        );
         calendar::sync_theme(
+            self.cfg.material,
+            self.cfg.accent,
+            self.cfg.glass_opacity,
+            self.dark,
+        );
+        quick_settings::sync_theme(
             self.cfg.material,
             self.cfg.accent,
             self.cfg.glass_opacity,
@@ -389,6 +408,7 @@ impl AppState {
             self.cfg.auto_hide,
             hide_offset,
             self.active_monitor,
+            self.fullscreen_hidden,
         );
 
         let size_changed = w_px != self.win_w_px || new_h_px != self.win_h_px;
@@ -473,7 +493,12 @@ impl AppState {
         }
         // Never hide while System Tray, Calendar, Preview, or Context Menu is open.
         // (The command palette is independent: the bar may hide behind it.)
-        if self.menu_open || tray::is_open() || calendar::is_open() || preview::is_open() {
+        if self.menu_open
+            || tray::is_open()
+            || calendar::is_open()
+            || quick_settings::is_open()
+            || preview::is_open()
+        {
             self.mouse_away_since = None;
             if self.bar_hidden {
                 self.bar_hidden = false;
@@ -1051,14 +1076,15 @@ unsafe extern "system" fn wndproc(
                 });
             } else if wparam.0 == TIMER_PREVIEW_ID {
                 let _ = KillTimer(hwnd, TIMER_PREVIEW_ID);
-                let mut preview_req: Option<(
+                type PreviewReq = (
                     Vec<(HWND, String)>,
                     i32,
                     i32,
                     config::BackdropMaterial,
                     u8,
                     bool,
-                )> = None;
+                );
+                let mut preview_req: Option<PreviewReq> = None;
                 STATE.with(|cell| {
                     if let Ok(b) = cell.try_borrow() {
                         if let Some(st) = b.as_ref() {
@@ -1282,7 +1308,15 @@ unsafe extern "system" fn wndproc(
             if was_dragging {
                 return LRESULT(0);
             }
-            let mut tray_info: Option<(i32, i32, config::BackdropMaterial, u8, bool)> = None;
+            type TrayInfo = (
+                i32,
+                i32,
+                config::BackdropMaterial,
+                config::AccentPreset,
+                u8,
+                bool,
+            );
+            let mut tray_info: Option<TrayInfo> = None;
             let mut cal_info: Option<CalToggleInfo> = None;
             let mut start_info: Option<StartToggleInfo> = None;
             let mut app_to_activate: Option<AppItem> = None;
@@ -1317,6 +1351,7 @@ unsafe extern "system" fn wndproc(
                             st.win_x + px as i32,
                             st.win_y,
                             st.cfg.material,
+                            st.cfg.accent,
                             st.cfg.glass_opacity,
                             st.dark,
                         ));
@@ -1348,8 +1383,8 @@ unsafe extern "system" fn wndproc(
                     }
                 }
                 Some(ElementKind::SystemTray) => {
-                    if let Some((ax, bar_y, mat, op, dark)) = tray_info {
-                        toggle_system_tray(hwnd, WM_TRAY_ORDER_SAVED, ax, bar_y, mat, op, dark);
+                    if let Some((ax, bar_y, mat, acc, op, dark)) = tray_info {
+                        toggle_system_tray(hwnd, WM_TRAY_ORDER_SAVED, ax, bar_y, mat, acc, op, dark);
                     }
                 }
                 Some(ElementKind::PinnedTray(_)) => {
@@ -1357,16 +1392,47 @@ unsafe extern "system" fn wndproc(
                         tray::activate_tray_entry_pub(&entry);
                     }
                 }
-                Some(ElementKind::Volume) => {
-                    toggle_volume_mute();
+                Some(ElementKind::Volume)
+                | Some(ElementKind::Network)
+                | Some(ElementKind::Battery) => {
+                    type QsReq = (
+                        i32,
+                        i32,
+                        config::BackdropMaterial,
+                        config::AccentPreset,
+                        u8,
+                        bool,
+                        SystemSnapshot,
+                    );
+                    let mut qs_info: Option<QsReq> = None;
                     STATE.with(|cell| {
-                        if let Some(st) = cell.borrow_mut().as_mut() {
-                            st.refresh_status_only();
+                        if let Ok(b) = cell.try_borrow() {
+                            if let Some(st) = b.as_ref() {
+                                qs_info = Some((
+                                    st.win_x + px as i32,
+                                    st.win_y,
+                                    st.cfg.material,
+                                    st.cfg.accent,
+                                    st.cfg.glass_opacity,
+                                    st.dark,
+                                    st.sys.clone(),
+                                ));
+                            }
                         }
                     });
-                }
-                Some(ElementKind::Network) | Some(ElementKind::Battery) => {
-                    open_quick_settings();
+                    if let Some((ax, bar_y, mat, acc, op, dark, sys)) = qs_info {
+                        quick_settings::toggle(
+                            hwnd,
+                            WM_OPEN_SETTINGS,
+                            ax,
+                            bar_y,
+                            mat,
+                            acc,
+                            op,
+                            dark,
+                            &sys,
+                        );
+                    }
                 }
                 Some(ElementKind::Clock) => {
                     if let Some((ax, bar_y, bar_h, mat, acc, op, dark)) = cal_info {

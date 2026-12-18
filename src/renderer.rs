@@ -23,7 +23,7 @@ use crate::config::{BackdropMaterial, BarMode, Config};
 use crate::icons::{extract_icon_from_path, IconRgba};
 use crate::layout::{ComputedLayout, ElementKind};
 use crate::system_info::{NetworkState, SystemSnapshot};
-use crate::theme::{palette, rgba};
+use crate::theme::{apply_ellipsis_trimming, palette, rgba};
 use crate::tray::TrayEntry;
 use crate::windows_track::{get_or_extract_icon, AppItem};
 
@@ -76,7 +76,9 @@ impl BarAnimState {
             }
             self.hover_alpha += (1.0 - self.hover_alpha) * fade_speed;
             if (it.x - self.hover_x).abs() > 0.15
+                || (it.y - self.hover_y).abs() > 0.15
                 || (it.width - self.hover_w).abs() > 0.15
+                || (it.height - self.hover_h).abs() > 0.15
                 || (1.0 - self.hover_alpha).abs() > 0.008
             {
                 active = true;
@@ -207,6 +209,7 @@ impl Renderer {
             )?;
             let _ = text_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
             let _ = text_fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            apply_ellipsis_trimming(&dwrite_factory, &text_fmt);
 
             let icon_fmt = dwrite_factory.CreateTextFormat(
                 w!("Segoe Fluent Icons"),
@@ -231,6 +234,7 @@ impl Renderer {
             )?;
             let _ = small_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
             let _ = small_fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            apply_ellipsis_trimming(&dwrite_factory, &small_fmt);
 
             let zero = rgba(0.0, 0.0, 0.0, 0.0);
             let brushes = BarBrushes {
@@ -312,12 +316,6 @@ impl Renderer {
                 pal.hover_bg.b,
                 pal.hover_bg.a * anim.hover_alpha,
             );
-            let border_col = if dark {
-                rgba(1.0, 1.0, 1.0, 0.12)
-            } else {
-                rgba(0.0, 0.0, 0.0, 0.09)
-            };
-
             // Update cached Direct2D brushes in-place (zero COM allocations per frame)
             self.brushes.fg.SetColor(&pal.fg);
             self.brushes.muted.SetColor(&pal.muted);
@@ -325,7 +323,8 @@ impl Renderer {
             self.brushes.active.SetColor(&pal.active_bg);
             self.brushes.accent.SetColor(&pal.accent);
             self.brushes.sep.SetColor(&pal.border);
-            self.brushes.border.SetColor(&border_col);
+            self.brushes.border.SetColor(&pal.border);
+            self.brushes.top_hl.SetColor(&pal.specular_top);
 
             let fg_brush = self.brushes.fg.clone();
             let muted_brush = self.brushes.muted.clone();
@@ -353,8 +352,8 @@ impl Renderer {
                 self.rt
                     .DrawRoundedRectangle(&rr, &self.brushes.border, 1.0, None);
             }
-            // Subtle top specular highlight in dark mode
-            if dark {
+            // Subtle top specular highlight on both dark and light glass surfaces
+            {
                 self.rt.DrawLine(
                     D2D_POINT_2F { x: 10.0, y: 0.5 },
                     D2D_POINT_2F {
@@ -552,9 +551,15 @@ impl Renderer {
                                     .and_then(|rgba_img| rgba_img.to_d2d_bitmap(&self.rt));
                                 self.pinned_tray_bitmaps.insert(entry.exe_path.clone(), bmp);
                             }
-                            let icon_sz = 16.0_f32;
+                            let is_hovered = anim.hover_alpha > 0.25
+                                && (anim.hover_x + anim.hover_w * 0.5
+                                    - (item.x + item.width * 0.5))
+                                    .abs()
+                                    < item.width * 0.5;
+                            let icon_sz = if is_hovered { 17.0_f32 } else { 16.0_f32 };
+                            let lift = if is_hovered { -0.8_f32 } else { 0.0_f32 };
                             let ix = item.x + (item.width - icon_sz) * 0.5;
-                            let iy = item.y + (item.height - icon_sz) * 0.5;
+                            let iy = item.y + (item.height - icon_sz) * 0.5 + lift;
                             if let Some(Some(bmp)) = self.pinned_tray_bitmaps.get(&entry.exe_path) {
                                 let dst = D2D_RECT_F {
                                     left: ix,
@@ -594,16 +599,29 @@ impl Renderer {
                         draw_text(&self.rt, &self.icon_fmt, glyph, rect, &fg_brush);
                     }
                     ElementKind::Network => {
-                        let glyph = match sys.network {
-                            NetworkState::Connected => "\u{E701}",    // Wifi / Connected
-                            // No WifiOff glyph exists in Segoe Fluent Icons: same Wifi glyph, muted brush
-                            NetworkState::Disconnected => "\u{E701}", // Wifi (disconnected = muted)
-                        };
                         let brush = match sys.network {
                             NetworkState::Connected => &fg_brush,
                             NetworkState::Disconnected => &muted_brush,
                         };
-                        draw_text(&self.rt, &self.icon_fmt, glyph, rect, brush);
+                        draw_text(&self.rt, &self.icon_fmt, "\u{E701}", rect, brush);
+                        // WCAG 1.4.1: non-color slash indicator when disconnected
+                        if matches!(sys.network, NetworkState::Disconnected) {
+                            let cx = (rect.left + rect.right) * 0.5;
+                            let cy = (rect.top + rect.bottom) * 0.5;
+                            self.rt.DrawLine(
+                                D2D_POINT_2F {
+                                    x: cx - 6.5,
+                                    y: cy + 5.5,
+                                },
+                                D2D_POINT_2F {
+                                    x: cx + 6.5,
+                                    y: cy - 5.5,
+                                },
+                                &muted_brush,
+                                1.5,
+                                None,
+                            );
+                        }
                     }
                     ElementKind::Battery => {
                         if let Some(bat) = sys.battery {
@@ -622,19 +640,41 @@ impl Renderer {
                             let icon_r = D2D_RECT_F {
                                 left: rect.left + 2.0,
                                 top: rect.top,
-                                right: rect.left + 18.0,
+                                right: rect.left + 17.0,
                                 bottom: rect.bottom,
                             };
                             let pct_r = D2D_RECT_F {
-                                left: rect.left + 16.0,
+                                left: rect.left + 19.0,
                                 top: rect.top,
-                                right: rect.right,
+                                right: rect.right - 2.0,
                                 bottom: rect.bottom,
                             };
-                            let glyph_brush = if bat.charging { &accent_brush } else { &fg_brush };
+                            let low_bat = !bat.charging && bat.percent < 20;
+                            let low_col = if dark {
+                                rgba(0.98, 0.45, 0.24, 1.0)
+                            } else {
+                                rgba(0.82, 0.24, 0.08, 1.0)
+                            };
+                            let low_brush = if low_bat {
+                                self.rt.CreateSolidColorBrush(&low_col, None).ok()
+                            } else {
+                                None
+                            };
+                            let glyph_brush = if bat.charging {
+                                &accent_brush
+                            } else if let Some(ref lb) = low_brush {
+                                lb
+                            } else {
+                                &fg_brush
+                            };
+                            let text_brush = if let Some(ref lb) = low_brush {
+                                lb
+                            } else {
+                                &fg_brush
+                            };
                             draw_text(&self.rt, &self.icon_fmt, glyph, icon_r, glyph_brush);
                             let label = format!("{}%", bat.percent);
-                            draw_text(&self.rt, &self.small_fmt, &label, pct_r, &fg_brush);
+                            draw_text(&self.rt, &self.small_fmt, &label, pct_r, text_brush);
                         }
                     }
                     ElementKind::Clock => {
@@ -693,3 +733,48 @@ unsafe fn draw_text(
 }
 
 // rgba helper imported from crate::theme
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::LayoutItem;
+
+    #[test]
+    fn test_bar_anim_converges_including_y_and_height() {
+        let mut anim = BarAnimState::default();
+        let layout = ComputedLayout {
+            items: vec![
+                LayoutItem {
+                    kind: ElementKind::Clock,
+                    x: 100.0,
+                    y: 4.0,
+                    width: 52.0,
+                    height: 32.0,
+                },
+                LayoutItem {
+                    kind: ElementKind::ShowDesktop,
+                    x: 156.0,
+                    y: 0.0,
+                    width: 16.0,
+                    height: 40.0,
+                },
+            ],
+            content_width: 172.0,
+        };
+        // Settle on Clock first
+        for _ in 0..40 {
+            anim.step(0.016, &layout, &[], Some(ElementKind::Clock));
+        }
+        assert!((anim.hover_x - 100.0).abs() < 0.01);
+        assert!((anim.hover_h - 32.0).abs() < 0.01);
+
+        // Glide to ShowDesktop (different y and height) and verify convergence
+        let mut still_running = false;
+        for _ in 0..60 {
+            still_running = anim.step(0.016, &layout, &[], Some(ElementKind::ShowDesktop));
+        }
+        assert!(!still_running, "animation should settle for 0% idle CPU");
+        assert!((anim.hover_y - 0.0).abs() < 0.01);
+        assert!((anim.hover_h - 40.0).abs() < 0.01);
+    }
+}

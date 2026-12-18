@@ -174,33 +174,33 @@ impl AiProvider {
         }
     }
 
-    /// Brand tile color (white/accent_fg text stays legible on all four)
+    /// Brand tile color (tuned so #FAFCFF text passes WCAG AA ~4.5:1+ contrast)
     fn color(self) -> D2D1_COLOR_F {
         match self {
             Self::ChatGpt => D2D1_COLOR_F {
-                r: 0.063,
-                g: 0.639,
-                b: 0.498,
+                r: 0.043,
+                g: 0.490,
+                b: 0.376,
                 a: 1.0,
-            }, // #10A37F
+            }, // #0B7D60 (WCAG ~5.1:1)
             Self::Copilot => D2D1_COLOR_F {
                 r: 0.145,
                 g: 0.392,
                 b: 0.812,
                 a: 1.0,
-            }, // #2564CF
+            }, // #2564CF (WCAG ~5.6:1)
             Self::Gemini => D2D1_COLOR_F {
-                r: 0.294,
-                g: 0.522,
-                b: 1.0,
+                r: 0.176,
+                g: 0.388,
+                b: 0.851,
                 a: 1.0,
-            }, // #4B85FF
+            }, // #2D63D9 (WCAG ~5.4:1)
             Self::Claude => D2D1_COLOR_F {
-                r: 0.851,
-                g: 0.467,
-                b: 0.341,
+                r: 0.690,
+                g: 0.302,
+                b: 0.176,
                 a: 1.0,
-            }, // #D97757
+            }, // #B04D2D (WCAG ~5.1:1)
         }
     }
 
@@ -264,10 +264,21 @@ fn url_encode(s: &str) -> String {
 }
 
 #[derive(Clone, PartialEq)]
+enum QuickActionKind {
+    OpenUri(&'static str),
+    ToggleMute,
+    SetVolume(u8),
+    ReloadApps,
+    CenterPalette,
+}
+
+#[derive(Clone, PartialEq)]
 enum ItemKind {
     App(usize),
     Calc(String),
     Command(FooterBtn),
+    Quick(QuickActionKind, &'static str),
+    DirectUri(String),
     Ai(AiProvider),
     Web(String),
 }
@@ -491,8 +502,118 @@ fn scan_uwp_apps(out: &mut Vec<StartEntry>, seen: &mut HashSet<String>) {
 }
 
 /// Evaluates simple math expressions like `250 * 1.19`, `(1200 + 300) / 4`, `20% * 500`.
+/// Detects direct URLs, bare domains (`github.com`, `openai.com/chat`), `localhost:port`,
+/// and `ms-settings:` URIs so Enter opens them directly instead of running a web search.
+fn parse_direct_uri(input: &str) -> Option<String> {
+    let t = input.trim();
+    if t.is_empty() || t.contains(char::is_whitespace) {
+        return None;
+    }
+    let lower = t.to_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("ms-settings:") {
+        return Some(t.to_string());
+    }
+    if lower.starts_with("localhost:") || lower == "localhost" {
+        return Some(format!("http://{t}"));
+    }
+    if let Some((host, _)) = t.split_once('/') {
+        let h_lower = host.to_lowercase();
+        if let Some((_, tld)) = h_lower.rsplit_once('.') {
+            if (2..=6).contains(&tld.len())
+                && tld.chars().all(|c| c.is_ascii_alphabetic())
+                && !host.starts_with('.')
+                && host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+            {
+                return Some(format!("https://{t}"));
+            }
+        }
+    } else if let Some((_, tld)) = lower.rsplit_once('.') {
+        if (2..=6).contains(&tld.len())
+            && tld.chars().all(|c| c.is_ascii_alphabetic())
+            && !t.starts_with('.')
+            && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+        {
+            return Some(format!("https://{t}"));
+        }
+    }
+    None
+}
+
+/// Instant Spotlight/PowerToys-style system actions, folders, volume control, and palette utilities.
+fn match_quick_actions(input: &str) -> Vec<(QuickActionKind, &'static str, String, String)> {
+    let q = fold_diacritics(input.trim());
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+
+    // Dynamic volume command: `vol 50`, `volumen 35`, `volume 80`
+    for prefix in ["volumen ", "volume ", "vol "] {
+        if let Some(rest) = q.strip_prefix(prefix) {
+            if let Ok(n) = rest.trim().trim_end_matches('%').parse::<u8>() {
+                let pct = n.min(100);
+                out.push((
+                    QuickActionKind::SetVolume(pct),
+                    "\u{E767}",
+                    format!("Ajustar volumen a {pct}%"),
+                    "Control inmediato de salida de audio".to_string(),
+                ));
+                return out;
+            }
+        }
+    }
+
+    let entries: &[(&[&str], QuickActionKind, &'static str, &str, &str)] = &[
+        (&["silenciar", "silencio", "mute"], QuickActionKind::ToggleMute, "\u{E74F}", "Silenciar / activar audio", "Alterna el silencio del sistema"),
+        (&["descargas", "downloads"], QuickActionKind::OpenUri("shell:Downloads"), "\u{E896}", "Carpeta Descargas", "Abrir carpeta de descargas en el Explorador"),
+        (&["documentos", "documents"], QuickActionKind::OpenUri("shell:Personal"), "\u{E8A5}", "Carpeta Documentos", "Abrir Documentos en el Explorador"),
+        (&["escritorio", "desktop"], QuickActionKind::OpenUri("shell:Desktop"), "\u{E7F4}", "Carpeta Escritorio", "Abrir Escritorio en el Explorador"),
+        (&["imagenes", "fotos", "pictures"], QuickActionKind::OpenUri("shell:My Pictures"), "\u{EB9F}", "Carpeta Imágenes", "Abrir Imágenes en el Explorador"),
+        (&["papelera", "recycle", "basura"], QuickActionKind::OpenUri("shell:RecycleBinFolder"), "\u{E74D}", "Papelera de reciclaje", "Abrir la papelera de Windows"),
+        (&["wifi", "wi-fi", "red", "internet"], QuickActionKind::OpenUri("ms-settings:network-wifi"), "\u{E701}", "Configuración de Wi-Fi y red", "Abrir red en Configuración de Windows"),
+        (&["bluetooth", "bt"], QuickActionKind::OpenUri("ms-settings:bluetooth"), "\u{E702}", "Configuración de Bluetooth", "Emparejar o gestionar dispositivos Bluetooth"),
+        (&["pantalla", "brillo", "display", "monitor"], QuickActionKind::OpenUri("ms-settings:display"), "\u{E706}", "Brillo y pantalla", "Abrir configuración de pantalla y HDR"),
+        (&["sonido", "audio", "sound"], QuickActionKind::OpenUri("ms-settings:sound"), "\u{E767}", "Configuración de sonido", "Elegir dispositivo de salida o entrada"),
+        (&["bateria", "energia", "ahorro", "battery"], QuickActionKind::OpenUri("ms-settings:batterysaver"), "\u{E83F}", "Batería y ahorro de energía", "Abrir opciones de energía de Windows"),
+        (&["luz nocturna", "night light", "nocturna"], QuickActionKind::OpenUri("ms-settings:nightlight"), "\u{E708}", "Luz nocturna", "Reducir luz azul de la pantalla"),
+        (&["recargar", "refrescar", "reload", "actualizar apps"], QuickActionKind::ReloadApps, "\u{E72C}", "Recargar aplicaciones", "Re-escanear apps clásicas y de Microsoft Store"),
+        (&["centrar", "centrar paleta", "resetear posicion"], QuickActionKind::CenterPalette, "\u{E740}", "Centrar TinyStart", "Restablecer la posición guardada de la paleta"),
+    ];
+
+    for (keywords, kind, glyph, title, sub) in entries {
+        if keywords.iter().any(|k| k.starts_with(&q) || *k == q || (q.len() >= 3 && k.contains(&q))) {
+            out.push((kind.clone(), *glyph, (*title).to_string(), (*sub).to_string()));
+        }
+    }
+    out.truncate(4);
+    out
+}
+
+/// Normalizes percentage sugar like `19% de 250`, `250 + 19%`, `250 - 19%` into standard arithmetic.
+fn normalize_percent_sugar(input: &str) -> String {
+    let lower = input.trim().to_lowercase();
+    for sep in ["% de ", "% of "] {
+        if let Some((pct_s, base_s)) = lower.split_once(sep) {
+            if let (Ok(p), Ok(b)) = (pct_s.trim().parse::<f64>(), base_s.trim().parse::<f64>()) {
+                return format!("({p} / 100) * {b}");
+            }
+        }
+    }
+    for op in ['+', '-'] {
+        if let Some((left, right)) = lower.rsplit_once(op) {
+            if let Some(pct_s) = right.trim().strip_suffix('%') {
+                if let (Ok(base), Ok(p)) = (left.trim().parse::<f64>(), pct_s.trim().parse::<f64>()) {
+                    return format!("{base} {op} ({base} * {p} / 100)");
+                }
+            }
+        }
+    }
+    input.trim().to_string()
+}
+
 fn eval_math_expr(input: &str) -> Option<String> {
-    let trimmed = input.trim();
+    let normalized = normalize_percent_sugar(input);
+    let trimmed = normalized.trim();
     if trimmed.len() < 3 {
         return None;
     }
@@ -1012,7 +1133,7 @@ impl StartMenuState {
             subtitle: if app.is_uwp {
                 "Aplicación de Microsoft Store".to_string()
             } else {
-                app.path.clone()
+                clean_shortcut_subtitle(&app.path)
             },
         }
     }
@@ -1079,12 +1200,12 @@ impl StartMenuState {
             .collect();
             self.push_section("Comandos del sistema", &cmds, &mut seen);
 
-            // Todas las aplicaciones (the rest, after the preview above)
+            // Más aplicaciones (the rest, after the preview above)
             let all: Vec<PaletteItem> =
                 (0..self.all_apps.len()).map(|i| self.app_item(i)).collect();
-            self.push_section("Todas las aplicaciones", &all, &mut seen);
+            self.push_section("Más aplicaciones", &all, &mut seen);
         } else {
-            // Calculadora
+            // Calculadora (incluye azúcar `19% de 250`, `250 + 19%`, `250 - 19%`)
             if let Some(calc) = eval_math_expr(&self.query) {
                 let items = vec![PaletteItem {
                     title: format!("= {calc}"),
@@ -1092,6 +1213,35 @@ impl StartMenuState {
                     kind: ItemKind::Calc(calc),
                 }];
                 self.push_section("Calculadora", &items, &mut seen);
+            }
+
+            // URL directa / dominio / ms-settings: (estilo Spotlight / Raycast)
+            if let Some(uri) = parse_direct_uri(&self.query) {
+                let sub = if uri.to_lowercase().starts_with("ms-settings:") {
+                    "Abrir página directa de Configuración de Windows"
+                } else {
+                    "Abrir sitio web en el navegador predeterminado"
+                };
+                let items = vec![PaletteItem {
+                    title: format!("Abrir {uri}"),
+                    subtitle: sub.to_string(),
+                    kind: ItemKind::DirectUri(uri),
+                }];
+                self.push_section("Enlace directo", &items, &mut seen);
+            }
+
+            // Acciones rápidas del sistema (volumen, carpetas, ajustes, recargar apps, centrar)
+            let quick = match_quick_actions(&self.query);
+            if !quick.is_empty() {
+                let qitems: Vec<PaletteItem> = quick
+                    .into_iter()
+                    .map(|(k, glyph, title, subtitle)| PaletteItem {
+                        kind: ItemKind::Quick(k, glyph),
+                        title,
+                        subtitle,
+                    })
+                    .collect();
+                self.push_section("Acciones rápidas", &qitems, &mut seen);
             }
 
             // Comando exacto (apagar, reiniciar, bloquear…)
@@ -1205,6 +1355,8 @@ impl StartMenuState {
             }
             ItemKind::Calc(_) => self.actions.push("Copiar resultado".to_string()),
             ItemKind::Command(_) => self.actions.push("Ejecutar comando".to_string()),
+            ItemKind::Quick(_, _) => self.actions.push("Ejecutar acción".to_string()),
+            ItemKind::DirectUri(_) => self.actions.push("Abrir enlace".to_string()),
             ItemKind::Ai(_) => self.actions.push("Abrir en el navegador".to_string()),
             ItemKind::Web(_) => self.actions.push("Buscar en el navegador".to_string()),
         }
@@ -1310,6 +1462,41 @@ impl StartMenuState {
                 run_power_action(btn);
                 true
             }
+            ItemKind::Quick(qkind, _) => match qkind {
+                QuickActionKind::OpenUri(uri) => {
+                    open_uri(uri);
+                    true
+                }
+                QuickActionKind::ToggleMute => {
+                    crate::system_info::toggle_volume_mute();
+                    self.status = Some("Estado de silencio actualizado".to_string());
+                    false
+                }
+                QuickActionKind::SetVolume(pct) => {
+                    crate::system_info::set_volume_percent(pct);
+                    self.status = Some(format!("Volumen ajustado a {pct}%"));
+                    false
+                }
+                QuickActionKind::ReloadApps => {
+                    let (apps, pinned_cnt) = scan_start_apps(&[]);
+                    self.all_apps = apps;
+                    self.pinned_count = pinned_cnt;
+                    self.query.clear();
+                    self.rebuild_items();
+                    self.status = Some(format!("{} aplicaciones actualizadas", self.all_apps.len()));
+                    false
+                }
+                QuickActionKind::CenterPalette => {
+                    clear_palette_pos();
+                    self.custom_pos = None;
+                    self.status = Some("Posición restablecida (se aplicará al reabrir)".to_string());
+                    false
+                }
+            },
+            ItemKind::DirectUri(ref uri) => {
+                open_uri(uri);
+                true
+            }
             ItemKind::Ai(provider) => {
                 provider.open(self.query.trim());
                 true
@@ -1377,7 +1564,9 @@ impl StartMenuState {
                 copy_to_clipboard(result);
                 true
             }
-            ItemKind::Command(_) => self.activate_item(self.selected_idx, false),
+            ItemKind::Command(_) | ItemKind::Quick(_, _) | ItemKind::DirectUri(_) => {
+                self.activate_item(self.selected_idx, false)
+            }
             ItemKind::Ai(provider) => {
                 provider.open(self.query.trim());
                 true
@@ -1508,6 +1697,32 @@ impl StartMenuState {
                 return;
             };
 
+            // 0. Outer glass rim + top specular highlight (matches Settings/Calendar/Tray)
+            let outer_rr = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: 0.5,
+                    top: 0.5,
+                    right: w - 0.5,
+                    bottom: h - 0.5,
+                },
+                radiusX: crate::theme::RADIUS_SM,
+                radiusY: crate::theme::RADIUS_SM,
+            };
+            self.rt
+                .DrawRoundedRectangle(&outer_rr, &border_brush, 1.0, None);
+            if let Ok(spec_brush) = self.rt.CreateSolidColorBrush(&pal.specular_top, None) {
+                self.rt.DrawLine(
+                    D2D_POINT_2F { x: 12.0, y: 0.5 },
+                    D2D_POINT_2F {
+                        x: w - 12.0,
+                        y: 0.5,
+                    },
+                    &spec_brush,
+                    1.0,
+                    None,
+                );
+            }
+
             // 1. Search bar pill (2026/27: page margin, 48px tall, RADIUS_LG)
             let search_rect = D2D_RECT_F {
                 left: MARGIN,
@@ -1521,8 +1736,17 @@ impl StartMenuState {
                 radiusY: crate::theme::RADIUS_LG,
             };
             self.rt.FillRoundedRectangle(&search_rr, &surface_brush);
-            self.rt
-                .DrawRoundedRectangle(&search_rr, &accent_brush, 1.25, None);
+            // Focus clarity: dim search border while Actions pane holds keyboard focus
+            self.rt.DrawRoundedRectangle(
+                &search_rr,
+                if self.actions_open {
+                    &border_brush
+                } else {
+                    &accent_brush
+                },
+                if self.actions_open { 1.0 } else { 1.25 },
+                None,
+            );
 
             draw_text(
                 &self.rt,
@@ -1538,13 +1762,10 @@ impl StartMenuState {
                 false,
             );
 
-            // Keyboard hint chips (right-aligned inside the search pill)
-            let hints = ["↵ Enter", "Tab", "Esc"];
+            // Keyboard hint chips (right-aligned inside the search pill, centered text)
+            let hints = [("↵ Enter", 66.0_f32), ("Tab", 42.0_f32), ("Esc", 40.0_f32)];
             let chip_gap = crate::theme::SPACE_SM;
-            let chip_total: f32 = hints
-                .iter()
-                .map(|hint| hint.chars().count() as f32 * 7.0 + 16.0)
-                .sum::<f32>()
+            let chip_total: f32 = hints.iter().map(|(_, cw)| *cw).sum::<f32>()
                 + chip_gap * (hints.len() as f32 - 1.0);
             let chips_x = w - MARGIN - crate::theme::SPACE_MD - chip_total;
 
@@ -1568,10 +1789,9 @@ impl StartMenuState {
                 draw_text(&self.rt, &self.search_fmt, &shown, text_rect, &fg_brush, true);
             }
 
-            // Keyboard hints inside the search pill (right side)
+            // Keyboard hints inside the search pill (right side, centered with hairline border)
             let mut hx = chips_x;
-            for hint in hints {
-                let chip_w = hint.chars().count() as f32 * 7.0 + 16.0;
+            for (hint, chip_w) in hints {
                 let chip = D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
                         left: hx,
@@ -1583,9 +1803,11 @@ impl StartMenuState {
                     radiusY: crate::theme::RADIUS_SM,
                 };
                 self.rt.FillRoundedRectangle(&chip, &footer_brush);
+                self.rt
+                    .DrawRoundedRectangle(&chip, &border_brush, 1.0, None);
                 draw_text(
                     &self.rt,
-                    &self.header_fmt,
+                    &self.avatar_fmt,
                     hint,
                     chip.rect,
                     &muted_brush,
@@ -1614,6 +1836,10 @@ impl StartMenuState {
                 for (row_idx, y, row_h) in self.row_positions(self.scroll_row) {
                     match &self.rows[row_idx] {
                         Row::Header(label) => {
+                            // Avoid orphaned section header at the bottom without its first item visible
+                            if y + row_h + ROW_H > lr.bottom {
+                                continue;
+                            }
                             draw_text(
                                 &self.rt,
                                 &self.header_fmt,
@@ -1638,7 +1864,7 @@ impl StartMenuState {
                             };
                             let is_hovered = self.hovered == Some(HitTarget::PaletteItem(*item_idx));
                             let is_selected = *item_idx == self.selected_idx;
-                            // Selection always visible (keyboard or mouse driven alike)
+                            // Selection always visible (calm Arke/Fluent 2: soft fill + crisp left bar)
                             if is_selected || is_hovered {
                                 let rr = D2D1_ROUNDED_RECT {
                                     rect: r,
@@ -1647,8 +1873,6 @@ impl StartMenuState {
                                 };
                                 self.rt.FillRoundedRectangle(&rr, &hover_brush);
                                 if is_selected {
-                                    self.rt.DrawRoundedRectangle(&rr, &accent_brush, 1.2, None);
-                                    // Left accent bar (Arke-style)
                                     let bar = D2D1_ROUNDED_RECT {
                                         rect: D2D_RECT_F {
                                             left: r.left,
@@ -1758,6 +1982,28 @@ impl StartMenuState {
                                         false,
                                     );
                                 }
+                                ItemKind::Quick(_, glyph) => {
+                                    self.rt.FillRoundedRectangle(&tile, &surface_brush);
+                                    draw_text(
+                                        &self.rt,
+                                        &self.icon_fmt,
+                                        glyph,
+                                        tile_rect,
+                                        &accent_brush,
+                                        false,
+                                    );
+                                }
+                                ItemKind::DirectUri(_) => {
+                                    self.rt.FillRoundedRectangle(&tile, &surface_brush);
+                                    draw_text(
+                                        &self.rt,
+                                        &self.icon_fmt,
+                                        "\u{E71B}", // Link
+                                        tile_rect,
+                                        &accent_brush,
+                                        false,
+                                    );
+                                }
                                 ItemKind::Web(_) => {
                                     self.rt.FillRoundedRectangle(&tile, &surface_brush);
                                     draw_text(
@@ -1820,7 +2066,7 @@ impl StartMenuState {
                     }
                 }
 
-                // Scrollbar indicator
+                // Subtle scrollbar indicator (3px slim, soft alpha so it never fights the Actions divider)
                 let total_h: f32 = self.rows.iter().map(Self::row_height).sum();
                 let view_h = self.list_height();
                 if total_h > view_h {
@@ -1834,17 +2080,34 @@ impl StartMenuState {
                     let max_scroll = (total_h - view_h).max(1.0);
                     let ratio = (scrolled / max_scroll).clamp(0.0, 1.0);
                     let ty = lr.top + ratio * (view_h - thumb_h);
-                    let sb_rr = D2D1_ROUNDED_RECT {
-                        rect: D2D_RECT_F {
-                            left: lr.right + crate::theme::SPACE_XS,
-                            top: ty,
-                            right: lr.right + crate::theme::SPACE_SM,
-                            bottom: ty + thumb_h,
-                        },
-                        radiusX: 2.0,
-                        radiusY: 2.0,
+                    let sb_col = if self.dark {
+                        D2D1_COLOR_F {
+                            r: 1.0,
+                            g: 1.0,
+                            b: 1.0,
+                            a: 0.22,
+                        }
+                    } else {
+                        D2D1_COLOR_F {
+                            r: 0.0,
+                            g: 0.0,
+                            b: 0.0,
+                            a: 0.20,
+                        }
                     };
-                    self.rt.FillRoundedRectangle(&sb_rr, &muted_brush);
+                    if let Ok(sb_brush) = self.rt.CreateSolidColorBrush(&sb_col, None) {
+                        let sb_rr = D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: lr.right + 4.0,
+                                top: ty,
+                                right: lr.right + 7.0,
+                                bottom: ty + thumb_h,
+                            },
+                            radiusX: 1.5,
+                            radiusY: 1.5,
+                        };
+                        self.rt.FillRoundedRectangle(&sb_rr, &sb_brush);
+                    }
                 }
             }
 
@@ -1890,15 +2153,47 @@ impl StartMenuState {
                         };
                         self.rt.FillRoundedRectangle(&rr, &hover_brush);
                         if is_selected {
-                            self.rt.DrawRoundedRectangle(&rr, &accent_brush, 1.2, None);
+                            let bar = D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F {
+                                    left: rect.left,
+                                    top: rect.top + 10.0,
+                                    right: rect.left + 3.0,
+                                    bottom: rect.bottom - 10.0,
+                                },
+                                radiusX: 1.5,
+                                radiusY: 1.5,
+                            };
+                            self.rt.FillRoundedRectangle(&bar, &accent_brush);
                         }
                     }
+                    let action_glyph = match action.as_str() {
+                        "Abrir" | "Abrir enlace" => "\u{E8E5}",
+                        "Abrir como administrador" => "\u{E7EF}",
+                        "Abrir carpeta contenedora" => "\u{E8B7}",
+                        "Copiar ruta" | "Copiar nombre" | "Copiar resultado" => "\u{E8C8}",
+                        "Ejecutar comando" | "Ejecutar acción" => "\u{E768}",
+                        "Abrir en el navegador" | "Buscar en el navegador" => "\u{E774}",
+                        _ => "\u{E76C}",
+                    };
+                    draw_text(
+                        &self.rt,
+                        &self.icon_fmt,
+                        action_glyph,
+                        D2D_RECT_F {
+                            left: rect.left + 8.0,
+                            top: rect.top,
+                            right: rect.left + 30.0,
+                            bottom: rect.bottom,
+                        },
+                        &muted_brush,
+                        false,
+                    );
                     draw_text(
                         &self.rt,
                         &self.title_fmt,
                         action,
                         D2D_RECT_F {
-                            left: rect.left + crate::theme::SPACE_MD,
+                            left: rect.left + 34.0,
                             top: rect.top,
                             right: rect.right - crate::theme::SPACE_SM,
                             bottom: rect.bottom,
@@ -2304,6 +2599,18 @@ unsafe extern "system" fn start_wndproc(
             START_STATE.with(|cell| {
                 if let Ok(mut b) = cell.try_borrow_mut() {
                     if let Some(st) = b.as_mut() {
+                        if st.actions_open {
+                            if !st.actions.is_empty() {
+                                if delta < 0 {
+                                    st.action_selected =
+                                        (st.action_selected + 1).min(st.actions.len() - 1);
+                                } else if delta > 0 {
+                                    st.action_selected = st.action_selected.saturating_sub(1);
+                                }
+                                st.request_paint();
+                            }
+                            return;
+                        }
                         let max_row = st.rows.len().saturating_sub(1);
                         if delta < 0 && st.scroll_row < max_row {
                             st.scroll_row = (st.scroll_row + 3).min(max_row);
@@ -2833,11 +3140,12 @@ fn ensure_initialized(
         let search_fmt = text_fmt!(
             w!("Segoe UI Variable Text"),
             DWRITE_FONT_WEIGHT_NORMAL,
-            13.0,
+            15.5,
             DWRITE_TEXT_ALIGNMENT_LEADING,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             DWRITE_WORD_WRAPPING_NO_WRAP
         );
+        crate::theme::apply_ellipsis_trimming(&dwrite, &search_fmt);
         let title_fmt = text_fmt!(
             w!("Segoe UI Variable Text"),
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
@@ -2846,6 +3154,7 @@ fn ensure_initialized(
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             DWRITE_WORD_WRAPPING_NO_WRAP
         );
+        crate::theme::apply_ellipsis_trimming(&dwrite, &title_fmt);
         let subtitle_fmt = text_fmt!(
             w!("Segoe UI Variable Text"),
             DWRITE_FONT_WEIGHT_NORMAL,
@@ -2854,6 +3163,7 @@ fn ensure_initialized(
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             DWRITE_WORD_WRAPPING_NO_WRAP
         );
+        crate::theme::apply_ellipsis_trimming(&dwrite, &subtitle_fmt);
         let icon_fmt = text_fmt!(
             w!("Segoe Fluent Icons"),
             DWRITE_FONT_WEIGHT_NORMAL,
@@ -3118,9 +3428,72 @@ pub fn toggle(
     }
 }
 
+/// Turns a raw `.lnk` path into a clean, user-friendly subtitle (parent folder or generic label).
+fn clean_shortcut_subtitle(path: &str) -> String {
+    let lower = path.to_lowercase();
+    if let Some(pos) = lower.find("start menu\\programs\\") {
+        let rel = &path[pos + "start menu\\programs\\".len()..];
+        if let Some(slash) = rel.find('\\') {
+            let folder = rel[..slash].trim();
+            if !folder.is_empty() {
+                return format!("Aplicación · {folder}");
+            }
+        }
+    }
+    "Aplicación de escritorio".to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_clean_shortcut_subtitle() {
+        assert_eq!(
+            clean_shortcut_subtitle(
+                r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\AMD Bug Report Tool\AMD Bug Report Tool.lnk"
+            ),
+            "Aplicación · AMD Bug Report Tool"
+        );
+        assert_eq!(
+            clean_shortcut_subtitle(r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Brave.lnk"),
+            "Aplicación de escritorio"
+        );
+        assert_eq!(
+            clean_shortcut_subtitle(r"C:\Custom\App.exe"),
+            "Aplicación de escritorio"
+        );
+    }
+
+    #[test]
+    fn test_eval_math_percent_sugar() {
+        assert_eq!(eval_math_expr("19% de 250").as_deref(), Some("47.5"));
+        assert_eq!(eval_math_expr("250 + 19%").as_deref(), Some("297.5"));
+        assert_eq!(eval_math_expr("200 - 10%").as_deref(), Some("180"));
+    }
+
+    #[test]
+    fn test_parse_direct_uri() {
+        assert_eq!(parse_direct_uri("github.com").as_deref(), Some("https://github.com"));
+        assert_eq!(parse_direct_uri("https://openai.com").as_deref(), Some("https://openai.com"));
+        assert_eq!(parse_direct_uri("localhost:3000").as_deref(), Some("http://localhost:3000"));
+        assert_eq!(parse_direct_uri("ms-settings:display").as_deref(), Some("ms-settings:display"));
+        assert_eq!(parse_direct_uri("como hacer arroz"), None);
+        assert_eq!(parse_direct_uri("notepad"), None);
+    }
+
+    #[test]
+    fn test_match_quick_actions() {
+        let vol = match_quick_actions("vol 65");
+        assert_eq!(vol.len(), 1);
+        assert!(vol[0].0 == QuickActionKind::SetVolume(65));
+
+        let dl = match_quick_actions("descargas");
+        assert!(!dl.is_empty());
+
+        let mute = match_quick_actions("silenciar");
+        assert!(mute.iter().any(|x| x.0 == QuickActionKind::ToggleMute));
+    }
 
     #[test]
     fn test_eval_math_expr() {

@@ -14,7 +14,7 @@ use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_A,
-    VK_D, VK_LWIN, VK_N,
+    VK_D, VK_LWIN, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_N,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -100,7 +100,21 @@ pub fn open_calendar_center() {
     send_key_combo(&[VK_LWIN, VK_N]);
 }
 
+/// Sends global media transport keys (works with Brave, Chrome, Spotify, VLC, etc.).
+pub fn media_prev() {
+    send_key_combo(&[VK_MEDIA_PREV_TRACK]);
+}
+
+pub fn media_play_pause() {
+    send_key_combo(&[VK_MEDIA_PLAY_PAUSE]);
+}
+
+pub fn media_next() {
+    send_key_combo(&[VK_MEDIA_NEXT_TRACK]);
+}
+
 /// Opens the native Windows 11 Quick Settings flyout (Win + A).
+#[allow(dead_code)]
 pub fn open_quick_settings() {
     send_key_combo(&[VK_LWIN, VK_A]);
 }
@@ -197,6 +211,26 @@ pub fn toggle_volume_mute() {
                 if let Ok(mut g) = cached_io_status().lock() {
                     g.0.muted = next_muted;
                 }
+            }
+        }
+    }
+}
+
+pub fn set_volume_percent(percent: u8) {
+    let clamped = percent.min(100);
+    if let Some(ep) = get_audio_endpoint() {
+        unsafe {
+            let level = (clamped as f32) / 100.0;
+            let _ = ep.SetMasterVolumeLevelScalar(level, std::ptr::null());
+            if clamped > 0 {
+                let _ = ep.SetMute(false, std::ptr::null());
+            }
+            if let Ok(mut g) = cached_io_status().lock() {
+                g.0.percent = clamped;
+                if clamped > 0 {
+                    g.0.muted = false;
+                }
+                g.0.available = true;
             }
         }
     }

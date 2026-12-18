@@ -8,7 +8,7 @@ use std::time::Instant;
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
@@ -61,7 +61,7 @@ use crate::config::{AccentPreset, BackdropMaterial, BarMode, Config};
 use crate::icons::extract_icon_from_path;
 use crate::system_info::open_uri;
 use crate::taskbar_native;
-use crate::theme::palette;
+use crate::theme::{palette, rgba};
 use crate::tooltip;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -94,6 +94,7 @@ struct TrayFlyoutState {
     order_saved_msg: u32,
     dpi: f32,
     material: BackdropMaterial,
+    accent: AccentPreset,
     glass_opacity: u8,
     dark: bool,
     _d2d: ID2D1Factory,
@@ -685,7 +686,7 @@ fn show_tray_context_menu(
         let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_KILL_PROC, PCWSTR(w_kill.as_ptr()));
 
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let w_win = wide_z("Configuración de bandeja (Windows)...");
+        let w_win = wide_z("Configuración de bandeja (Windows)…");
         let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_WIN_SETTINGS, PCWSTR(w_win.as_ptr()));
 
         let mut pt = POINT::default();
@@ -738,9 +739,14 @@ impl TrayFlyoutState {
     }
 
     fn hit_test(&self, dip_x: f32, dip_y: f32) -> Option<usize> {
+        // Use full un-inset cell bounds to eliminate the 4px hover dead-zone flicker between icons
+        let cols = self.cols.max(1);
         for i in 0..self.entries.len() {
-            let r = self.cell_rect(i);
-            if dip_x >= r.left && dip_x <= r.right && dip_y >= r.top && dip_y <= r.bottom {
+            let col = i % cols;
+            let row = i / cols;
+            let x = PAD + col as f32 * CELL_SZ;
+            let y = PAD + row as f32 * CELL_SZ;
+            if dip_x >= x && dip_x < x + CELL_SZ && dip_y >= y && dip_y < y + CELL_SZ {
                 return Some(i);
             }
         }
@@ -767,7 +773,7 @@ impl TrayFlyoutState {
         let h = self.dip_h;
 
         let (eff_mat, eff_op) = backdrop::popup_backdrop_params(self.material, self.glass_opacity);
-        let pal = palette(AccentPreset::Monochrome, dark, eff_op);
+        let pal = palette(self.accent, dark, eff_op);
         unsafe {
             self.rt.BeginDraw();
 
@@ -970,10 +976,11 @@ impl TrayFlyoutState {
                 let r = self.cell_rect(idx);
                 let sc = self.scale();
                 let cx = self.win_x + (((r.left + r.right) * 0.5) * sc).round() as i32;
+                let cy = self.win_y + (r.top * sc).round() as i32;
                 tooltip::show(
                     &entry.name,
                     cx,
-                    self.win_y,
+                    cy,
                     self.material,
                     self.glass_opacity,
                     self.dark,
@@ -1001,10 +1008,6 @@ unsafe fn draw_text(
         D2D1_DRAW_TEXT_OPTIONS_CLIP,
         DWRITE_MEASURING_MODE_NATURAL,
     );
-}
-
-fn rgba(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
-    D2D1_COLOR_F { r, g, b, a }
 }
 
 fn loword(val: usize) -> i16 {
@@ -1543,6 +1546,7 @@ fn ensure_initialized(material: BackdropMaterial, glass_opacity: u8, dark: bool)
             11.5,
             w!(""),
         ) else {
+            let _ = DestroyWindow(hwnd);
             return;
         };
         let _ = tooltip_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
@@ -1558,6 +1562,7 @@ fn ensure_initialized(material: BackdropMaterial, glass_opacity: u8, dark: bool)
             10.5,
             w!(""),
         ) else {
+            let _ = DestroyWindow(hwnd);
             return;
         };
         let _ = badge_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
@@ -1570,6 +1575,7 @@ fn ensure_initialized(material: BackdropMaterial, glass_opacity: u8, dark: bool)
                 order_saved_msg: 0,
                 dpi,
                 material,
+                accent: AccentPreset::Windows,
                 glass_opacity,
                 dark,
                 _d2d: d2d,
@@ -1609,11 +1615,12 @@ pub fn is_open() -> bool {
     })
 }
 
-pub fn sync_theme(material: BackdropMaterial, glass_opacity: u8, dark: bool) {
+pub fn sync_theme(material: BackdropMaterial, accent: AccentPreset, glass_opacity: u8, dark: bool) {
     TRAY_STATE.with(|cell| {
         if let Ok(mut b) = cell.try_borrow_mut() {
             if let Some(st) = b.as_mut() {
                 st.material = material;
+                st.accent = accent;
                 st.glass_opacity = glass_opacity;
                 st.dark = dark;
                 backdrop::apply_popup_backdrop(st.hwnd, material, BarMode::Floating, dark, glass_opacity);
@@ -1693,12 +1700,14 @@ pub fn open_pinned_tray_menu(owner_hwnd: HWND, entry: &TrayEntry, msg: u32) {
 }
 
 /// Toggles the glass System Tray icon grid flyout with hover tooltips right above `^`.
+#[allow(clippy::too_many_arguments)]
 pub fn toggle_system_tray(
     main_hwnd: HWND,
     order_saved_msg: u32,
     anchor_x: i32,
     bar_top_y: i32,
     material: BackdropMaterial,
+    accent: AccentPreset,
     glass_opacity: u8,
     dark: bool,
 ) {
@@ -1733,6 +1742,7 @@ pub fn toggle_system_tray(
             st.dragging_idx = None;
             st.menu_open = false;
             st.material = material;
+            st.accent = accent;
             st.glass_opacity = glass_opacity;
             st.dark = dark;
 

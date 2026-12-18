@@ -297,10 +297,10 @@ impl CalendarState {
 
     fn notif_btn_rect(&self) -> D2D_RECT_F {
         D2D_RECT_F {
-            left: CAL_W - 134.0,
-            top: CAL_H - 36.0,
+            left: CAL_W - 146.0,
+            top: CAL_H - 35.0,
             right: CAL_W - 14.0,
-            bottom: CAL_H - 10.0,
+            bottom: CAL_H - 9.0,
         }
     }
 
@@ -616,7 +616,14 @@ impl CalendarState {
                 None,
             );
 
-            let wk = iso_week_number(self.today_year, self.today_month, self.today_day);
+            let (wk_y, wk_m, wk_d) = if let Some(sel) = self.selected {
+                sel
+            } else if self.view_year == self.today_year && self.view_month == self.today_month {
+                (self.today_year, self.today_month, self.today_day)
+            } else {
+                (self.view_year, self.view_month, 1)
+            };
+            let wk = iso_week_number(wk_y, wk_m, wk_d);
             let wk_lbl = format!("Semana {}", wk);
             draw_text(
                 &self.rt,
@@ -632,19 +639,42 @@ impl CalendarState {
             );
 
             let nr = self.notif_btn_rect();
-            if self.hovered == Some(CalHit::NotificationsBtn) {
-                let rr = D2D1_ROUNDED_RECT {
-                    rect: nr,
-                    radiusX: 7.0,
-                    radiusY: 7.0,
-                };
-                self.rt.FillRoundedRectangle(&rr, &hover_b);
-            }
+            let nr_rr = D2D1_ROUNDED_RECT {
+                rect: nr,
+                radiusX: 7.0,
+                radiusY: 7.0,
+            };
+            self.rt.FillRoundedRectangle(
+                &nr_rr,
+                if self.hovered == Some(CalHit::NotificationsBtn) {
+                    &hover_b
+                } else {
+                    &surface_b
+                },
+            );
+            self.rt.DrawRoundedRectangle(&nr_rr, &border_b, 1.0, None);
+            draw_text(
+                &self.rt,
+                &self.icon_fmt,
+                "\u{EA8F}", // Ringer / Bell
+                D2D_RECT_F {
+                    left: nr.left + 8.0,
+                    top: nr.top,
+                    right: nr.left + 26.0,
+                    bottom: nr.bottom,
+                },
+                &muted_b,
+            );
             draw_text(
                 &self.rt,
                 &self.small_fmt,
                 "Notificaciones",
-                nr,
+                D2D_RECT_F {
+                    left: nr.left + 24.0,
+                    top: nr.top,
+                    right: nr.right - 6.0,
+                    bottom: nr.bottom,
+                },
                 &fg_b,
             );
 
@@ -991,7 +1021,7 @@ fn ensure_init(
             make_fmt(
                 w!("Segoe UI Variable Display"),
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                16.5,
+                20.0,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
             ),
             make_fmt(
