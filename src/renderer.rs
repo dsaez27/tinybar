@@ -20,10 +20,11 @@ use windows::Win32::Graphics::DirectWrite::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 
 use crate::config::{BackdropMaterial, BarMode, Config};
-use crate::icons::IconRgba;
+use crate::icons::{extract_icon_from_path, IconRgba};
 use crate::layout::{ComputedLayout, ElementKind};
 use crate::system_info::{NetworkState, SystemSnapshot};
 use crate::theme::{palette, rgba};
+use crate::tray::TrayEntry;
 use crate::windows_track::{get_or_extract_icon, AppItem};
 
 #[derive(Default)]
@@ -159,6 +160,7 @@ pub struct Renderer {
     brushes: BarBrushes,
     icon_pixels: HashMap<String, Option<IconRgba>>,
     bitmap_cache: HashMap<String, ID2D1Bitmap>,
+    pinned_tray_bitmaps: HashMap<String, Option<ID2D1Bitmap>>,
 }
 
 impl Renderer {
@@ -252,6 +254,7 @@ impl Renderer {
                 brushes,
                 icon_pixels: HashMap::new(),
                 bitmap_cache: HashMap::new(),
+                pinned_tray_bitmaps: HashMap::new(),
             })
         }
     }
@@ -282,6 +285,7 @@ impl Renderer {
         height: f32,
         layout: &ComputedLayout,
         apps: &[AppItem],
+        pinned_tray: &[TrayEntry],
         sys: &SystemSnapshot,
         anim: &BarAnimState,
     ) {
@@ -477,7 +481,8 @@ impl Renderer {
                             if win_count > 0 {
                                 let ind_y = item.y + item.height - 3.0;
                                 if app.is_active {
-                                    let ind_w = 12.0_f32;
+                                    // Crisp Windows 11 / macOS active pill + subtle secondary stack bar when multi-window
+                                    let ind_w = if win_count > 1 { 15.0_f32 } else { 12.0_f32 };
                                     let ind_x = item.x + (item.width - ind_w) * 0.5;
                                     let ind_rr = D2D1_ROUNDED_RECT {
                                         rect: D2D_RECT_F {
@@ -490,6 +495,21 @@ impl Renderer {
                                         radiusY: 1.25,
                                     };
                                     self.rt.FillRoundedRectangle(&ind_rr, &accent_brush);
+                                    if win_count > 1 {
+                                        // Subtle stacked right edge line (Windows 11 multi-window cue)
+                                        let stack_r = D2D_RECT_F {
+                                            left: item.x + item.width - 2.5,
+                                            top: item.y + 6.0,
+                                            right: item.x + item.width - 1.0,
+                                            bottom: item.y + item.height - 6.0,
+                                        };
+                                        let stack_rr = D2D1_ROUNDED_RECT {
+                                            rect: stack_r,
+                                            radiusX: 0.75,
+                                            radiusY: 0.75,
+                                        };
+                                        self.rt.FillRoundedRectangle(&stack_rr, &muted_brush);
+                                    }
                                 } else {
                                     let dots = win_count.min(3);
                                     let dot_w = if dots == 1 { 4.5_f32 } else { 3.0_f32 };
@@ -518,6 +538,44 @@ impl Renderer {
                     ElementKind::SystemTray => {
                         // Segoe Fluent Icons: ChevronUpSmall
                         draw_text(&self.rt, &self.icon_fmt, "\u{E70E}", rect, &fg_brush);
+                    }
+                    ElementKind::PinnedTray(idx) => {
+                        if let Some(entry) = pinned_tray.get(idx) {
+                            if !entry.exe_path.is_empty()
+                                && !self.pinned_tray_bitmaps.contains_key(&entry.exe_path)
+                            {
+                                let bmp = extract_icon_from_path(&entry.exe_path)
+                                    .and_then(|rgba_img| rgba_img.to_d2d_bitmap(&self.rt));
+                                self.pinned_tray_bitmaps.insert(entry.exe_path.clone(), bmp);
+                            }
+                            let icon_sz = 16.0_f32;
+                            let ix = item.x + (item.width - icon_sz) * 0.5;
+                            let iy = item.y + (item.height - icon_sz) * 0.5;
+                            if let Some(Some(bmp)) = self.pinned_tray_bitmaps.get(&entry.exe_path) {
+                                let dst = D2D_RECT_F {
+                                    left: ix,
+                                    top: iy,
+                                    right: ix + icon_sz,
+                                    bottom: iy + icon_sz,
+                                };
+                                self.rt.DrawBitmap(
+                                    bmp,
+                                    Some(&dst),
+                                    1.0,
+                                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                                    None,
+                                );
+                            } else {
+                                let ch = entry
+                                    .name
+                                    .chars()
+                                    .next()
+                                    .unwrap_or('•')
+                                    .to_uppercase()
+                                    .to_string();
+                                draw_text(&self.rt, &self.small_fmt, &ch, rect, &fg_brush);
+                            }
+                        }
                     }
                     ElementKind::Volume => {
                         let glyph = if sys.volume.muted || sys.volume.percent == 0 {

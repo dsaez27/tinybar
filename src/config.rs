@@ -193,6 +193,8 @@ pub struct Config {
     pub pinned: Vec<PinnedApp>,
     /// Custom order of system tray icons (lowercase exe paths)
     pub tray_order: Vec<String>,
+    /// System tray apps pinned visibly on the main taskbar (lowercase exe paths)
+    pub pinned_tray: Vec<String>,
 }
 
 impl Default for Config {
@@ -215,6 +217,7 @@ impl Default for Config {
             modules: ModulesConfig::default(),
             pinned: Vec::new(),
             tray_order: Vec::new(),
+            pinned_tray: Vec::new(),
         }
     }
 }

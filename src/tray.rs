@@ -80,12 +80,13 @@ const ID_TRAY_RESET_ORDER: usize = 1005;
 const ID_TRAY_CLOSE_WIN: usize = 1006;
 const ID_TRAY_KILL_PROC: usize = 1007;
 const ID_TRAY_WIN_SETTINGS: usize = 1008;
+const ID_TRAY_TOGGLE_PIN_BAR: usize = 1009;
 
 #[derive(Clone)]
-struct TrayEntry {
-    name: String,
-    exe_path: String,
-    pid: u32,
+pub struct TrayEntry {
+    pub name: String,
+    pub exe_path: String,
+    pub pid: u32,
 }
 
 struct TrayFlyoutState {
@@ -621,6 +622,7 @@ enum TrayMenuAction {
     None,
     Open,
     OpenFolder,
+    TogglePinBar,
     MoveFirst,
     MoveLast,
     ResetOrder,
@@ -636,6 +638,7 @@ fn show_tray_context_menu(
     idx: usize,
     total: usize,
     has_custom_order: bool,
+    is_pinned_bar: bool,
 ) -> TrayMenuAction {
     unsafe {
         let Ok(menu) = CreatePopupMenu() else {
@@ -647,6 +650,14 @@ fn show_tray_context_menu(
         let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_OPEN, PCWSTR(w_open.as_ptr()));
 
         if !entry.exe_path.is_empty() {
+            let pin_label = if is_pinned_bar {
+                "Quitar de la barra"
+            } else {
+                "Fijar en la barra"
+            };
+            let w_pin = wide_z(pin_label);
+            let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_TOGGLE_PIN_BAR, PCWSTR(w_pin.as_ptr()));
+
             let w_dir = wide_z("Abrir ubicación del archivo");
             let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_OPEN_FOLDER, PCWSTR(w_dir.as_ptr()));
         }
@@ -695,6 +706,7 @@ fn show_tray_context_menu(
         match cmd.0 as usize {
             ID_TRAY_OPEN => TrayMenuAction::Open,
             ID_TRAY_OPEN_FOLDER => TrayMenuAction::OpenFolder,
+            ID_TRAY_TOGGLE_PIN_BAR => TrayMenuAction::TogglePinBar,
             ID_TRAY_MOVE_FIRST => TrayMenuAction::MoveFirst,
             ID_TRAY_MOVE_LAST => TrayMenuAction::MoveLast,
             ID_TRAY_RESET_ORDER => TrayMenuAction::ResetOrder,
@@ -1316,7 +1328,13 @@ unsafe extern "system" fn tray_wndproc(
                 }
 
                 // Hybrid step 2: reliable TinyBar context menu fallback
-                let has_custom_order = !Config::load().tray_order.is_empty();
+                let cfg_now = Config::load();
+                let has_custom_order = !cfg_now.tray_order.is_empty();
+                let lower_exe = entry.exe_path.to_lowercase();
+                let is_pinned_bar = cfg_now
+                    .pinned_tray
+                    .iter()
+                    .any(|p| p.to_lowercase() == lower_exe);
                 TRAY_STATE.with(|cell| {
                     if let Ok(mut b) = cell.try_borrow_mut() {
                         if let Some(st) = b.as_mut() {
@@ -1325,7 +1343,14 @@ unsafe extern "system" fn tray_wndproc(
                     }
                 });
 
-                let action = show_tray_context_menu(hwnd, &entry, idx, total, has_custom_order);
+                let action = show_tray_context_menu(
+                    hwnd,
+                    &entry,
+                    idx,
+                    total,
+                    has_custom_order,
+                    is_pinned_bar,
+                );
 
                 TRAY_STATE.with(|cell| {
                     if let Ok(mut b) = cell.try_borrow_mut() {
@@ -1344,6 +1369,9 @@ unsafe extern "system" fn tray_wndproc(
                     TrayMenuAction::OpenFolder => {
                         let _ = ShowWindow(hwnd, SW_HIDE);
                         open_file_location(&entry.exe_path);
+                    }
+                    TrayMenuAction::TogglePinBar => {
+                        toggle_pin_tray_on_bar(&entry.exe_path, main_hwnd, order_msg);
                     }
                     TrayMenuAction::MoveFirst => {
                         let mut to_save = None;
@@ -1586,6 +1614,66 @@ pub fn sync_theme(material: BackdropMaterial, glass_opacity: u8, dark: bool) {
 /// Returns the count of currently active background tray apps (used to auto-hide `^` when 0).
 pub fn count_active_tray_apps() -> usize {
     collect_tray_entries().len()
+}
+
+/// Returns active tray apps that the user pinned directly onto the main taskbar.
+pub fn collect_pinned_tray_entries(pinned_tray: &[String]) -> Vec<TrayEntry> {
+    if pinned_tray.is_empty() {
+        return Vec::new();
+    }
+    let all = collect_tray_entries();
+    let mut out = Vec::new();
+    for path in pinned_tray {
+        let lower = path.to_lowercase();
+        if let Some(e) = all.iter().find(|x| x.exe_path.to_lowercase() == lower) {
+            out.push(e.clone());
+        }
+    }
+    out
+}
+
+pub fn activate_tray_entry_pub(entry: &TrayEntry) {
+    activate_tray_entry(entry);
+}
+
+fn toggle_pin_tray_on_bar(exe_path: &str, main_hwnd: HWND, msg: u32) {
+    let lower = exe_path.to_lowercase();
+    if lower.is_empty() {
+        return;
+    }
+    let mut cfg = Config::load();
+    if let Some(pos) = cfg
+        .pinned_tray
+        .iter()
+        .position(|p| p.to_lowercase() == lower)
+    {
+        cfg.pinned_tray.remove(pos);
+    } else {
+        cfg.pinned_tray.push(lower);
+    }
+    let _ = cfg.save();
+    if !main_hwnd.is_invalid() && msg != 0 {
+        unsafe {
+            let _ = PostMessageW(main_hwnd, msg, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// Opens the hybrid right-click menu for a tray icon pinned directly on the main bar.
+pub fn open_pinned_tray_menu(owner_hwnd: HWND, entry: &TrayEntry, msg: u32) {
+    if try_open_native_tray_menu(entry) {
+        return;
+    }
+    let action = show_tray_context_menu(owner_hwnd, entry, 0, 1, false, true);
+    match action {
+        TrayMenuAction::Open => activate_tray_entry(entry),
+        TrayMenuAction::OpenFolder => open_file_location(&entry.exe_path),
+        TrayMenuAction::TogglePinBar => toggle_pin_tray_on_bar(&entry.exe_path, owner_hwnd, msg),
+        TrayMenuAction::CloseWindow => close_tray_entry_windows(entry.pid),
+        TrayMenuAction::KillProcess => terminate_tray_entry(entry.pid),
+        TrayMenuAction::WinTraySettings => open_uri("ms-settings:taskbar"),
+        _ => {}
+    }
 }
 
 /// Toggles the glass System Tray icon grid flyout with hover tooltips right above `^`.

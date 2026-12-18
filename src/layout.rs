@@ -10,6 +10,7 @@ pub enum ElementKind {
     App(usize),
     Separator,
     SystemTray,
+    PinnedTray(usize),
     Volume,
     Network,
     Battery,
@@ -38,6 +39,7 @@ pub struct ComputedLayout {
 pub fn compute_layout(
     cfg: &Config,
     apps: &[AppItem],
+    pinned_tray_count: usize,
     sys: &SystemSnapshot,
     container_width: f32,
     container_height: f32,
@@ -112,6 +114,24 @@ pub fn compute_layout(
             ElementKind::SystemTray,
         ) {
             right_children.push(n);
+        }
+    }
+
+    // Pinned System Tray icons displayed directly on the main taskbar
+    if cfg.modules.system_tray {
+        for i in 0..pinned_tray_count {
+            if let Ok(n) = tree.new_leaf_with_context(
+                Style {
+                    size: Size {
+                        width: length(26.0_f32),
+                        height: length(item_h),
+                    },
+                    ..Default::default()
+                },
+                ElementKind::PinnedTray(i),
+            ) {
+                right_children.push(n);
+            }
         }
     }
 

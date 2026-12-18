@@ -67,8 +67,10 @@ use system_info::{
     toggle_volume_mute, SystemSnapshot,
 };
 use taskbar_native::{hide_native_taskbar, restore_native_taskbar, AppBarGuard};
-use tray::toggle_system_tray;
-use windows_track::{activate_app_item, close_window, collect_app_items, launch_exe, AppItem};
+use tray::{toggle_system_tray, TrayEntry};
+use windows_track::{
+    activate_app_item, close_window, collect_app_items, get_window_title, launch_exe, AppItem,
+};
 
 type StartToggleInfo = (
     i32,
@@ -123,6 +125,7 @@ struct AppState {
     appbar: AppBarGuard,
     renderer: Renderer,
     apps: Vec<AppItem>,
+    pinned_tray: Vec<TrayEntry>,
     sys: SystemSnapshot,
     layout: ComputedLayout,
     win_x: i32,
@@ -160,8 +163,10 @@ impl AppState {
         self.apps = collect_app_items(self.hwnd, &self.cfg.pinned);
         self.renderer.clear_stale_icons(&self.apps);
         let tray_cnt = if self.cfg.modules.system_tray {
+            self.pinned_tray = tray::collect_pinned_tray_entries(&self.cfg.pinned_tray);
             tray::count_active_tray_apps()
         } else {
+            self.pinned_tray.clear();
             0
         };
         self.sys = poll_system_snapshot(self.cfg.clock_24h, tray_cnt);
@@ -185,14 +190,18 @@ impl AppState {
         }
         self.status_ticks = self.status_ticks.wrapping_add(1);
         // Check background tray count every 3 seconds so `^` auto-hides/shows cleanly with ~0% CPU
+        let prev_pinned_tray_len = self.pinned_tray.len();
         let tray_cnt = if self.cfg.modules.system_tray && self.status_ticks.is_multiple_of(3) {
+            self.pinned_tray = tray::collect_pinned_tray_entries(&self.cfg.pinned_tray);
             tray::count_active_tray_apps()
         } else {
             self.sys.tray_count
         };
         let next = poll_system_snapshot(self.cfg.clock_24h, tray_cnt);
-        if next != self.sys {
-            let layout_changed = (next.battery.is_some() != self.sys.battery.is_some())
+        let pinned_tray_changed = self.pinned_tray.len() != prev_pinned_tray_len;
+        if next != self.sys || pinned_tray_changed {
+            let layout_changed = pinned_tray_changed
+                || (next.battery.is_some() != self.sys.battery.is_some())
                 || ((next.tray_count > 0) != (self.sys.tray_count > 0));
             self.sys = next;
             if layout_changed {
@@ -249,6 +258,11 @@ impl AppState {
                 }
             }
             ElementKind::SystemTray => String::new(),
+            ElementKind::PinnedTray(idx) => self
+                .pinned_tray
+                .get(idx)
+                .map(|e| e.name.clone())
+                .unwrap_or_default(),
             ElementKind::Volume => {
                 if self.sys.volume.muted || self.sys.volume.percent == 0 {
                     "Silenciado".to_string()
@@ -332,6 +346,7 @@ impl AppState {
         let measured = compute_layout(
             &self.cfg,
             &self.apps,
+            self.pinned_tray.len(),
             &self.sys,
             self.win_w_dip.max(260.0),
             h_dip,
@@ -368,6 +383,7 @@ impl AppState {
         self.layout = compute_layout(
             &self.cfg,
             &self.apps,
+            self.pinned_tray.len(),
             &self.sys,
             self.win_w_dip,
             self.win_h_dip,
@@ -388,6 +404,7 @@ impl AppState {
             self.win_h_dip,
             &self.layout,
             &self.apps,
+            &self.pinned_tray,
             &self.sys,
             &self.anim,
         );
@@ -958,7 +975,10 @@ unsafe extern "system" fn wndproc(
             STATE.with(|cell| {
                 if let Ok(mut b) = cell.try_borrow_mut() {
                     if let Some(st) = b.as_mut() {
-                        st.cfg.tray_order = Config::load().tray_order;
+                        let reloaded = Config::load();
+                        st.cfg.tray_order = reloaded.tray_order;
+                        st.cfg.pinned_tray = reloaded.pinned_tray;
+                        st.refresh_all();
                     }
                 }
             });
@@ -1002,8 +1022,7 @@ unsafe extern "system" fn wndproc(
             } else if wparam.0 == TIMER_PREVIEW_ID {
                 let _ = KillTimer(hwnd, TIMER_PREVIEW_ID);
                 let mut preview_req: Option<(
-                    HWND,
-                    String,
+                    Vec<(HWND, String)>,
                     i32,
                     i32,
                     config::BackdropMaterial,
@@ -1022,14 +1041,27 @@ unsafe extern "system" fn wndproc(
                                             .iter()
                                             .find(|i| i.kind == ElementKind::App(idx)),
                                     ) {
-                                        if let Some(target_hwnd) = app.hwnd {
+                                        let fallback_name = clean_app_display_name(app);
+                                        let targets: Vec<(HWND, String)> = app
+                                            .all_hwnds
+                                            .iter()
+                                            .map(|&h| {
+                                                let t = get_window_title(h);
+                                                let lbl = if t.is_empty() {
+                                                    fallback_name.clone()
+                                                } else {
+                                                    t
+                                                };
+                                                (h, lbl)
+                                            })
+                                            .collect();
+                                        if !targets.is_empty() {
                                             let sc = st.scale();
                                             let cx = st.win_x
                                                 + ((item.x + item.width * 0.5) * sc).round()
                                                     as i32;
                                             preview_req = Some((
-                                                target_hwnd,
-                                                clean_app_display_name(app),
+                                                targets,
                                                 cx,
                                                 st.win_y,
                                                 st.cfg.material,
@@ -1043,8 +1075,8 @@ unsafe extern "system" fn wndproc(
                         }
                     }
                 });
-                if let Some((target_hwnd, title, cx, top_y, mat, op, dark)) = preview_req {
-                    preview::show(target_hwnd, &title, cx, top_y, mat, op, dark);
+                if let Some((targets, cx, top_y, mat, op, dark)) = preview_req {
+                    preview::show_windows(&targets, cx, top_y, mat, op, dark);
                 }
             }
             return LRESULT(0);
@@ -1224,6 +1256,7 @@ unsafe extern "system" fn wndproc(
             let mut cal_info: Option<CalToggleInfo> = None;
             let mut start_info: Option<StartToggleInfo> = None;
             let mut app_to_activate: Option<AppItem> = None;
+            let mut pinned_tray_to_activate: Option<TrayEntry> = None;
             let mut clicked_kind: Option<ElementKind> = None;
 
             STATE.with(|cell| {
@@ -1257,6 +1290,8 @@ unsafe extern "system" fn wndproc(
                             st.cfg.glass_opacity,
                             st.dark,
                         ));
+                    } else if let Some(ElementKind::PinnedTray(idx)) = clicked_kind {
+                        pinned_tray_to_activate = st.pinned_tray.get(idx).cloned();
                     } else if let Some(ElementKind::Clock) = clicked_kind {
                         cal_info = Some((
                             st.win_x + px as i32,
@@ -1285,6 +1320,11 @@ unsafe extern "system" fn wndproc(
                 Some(ElementKind::SystemTray) => {
                     if let Some((ax, bar_y, mat, op, dark)) = tray_info {
                         toggle_system_tray(hwnd, WM_TRAY_ORDER_SAVED, ax, bar_y, mat, op, dark);
+                    }
+                }
+                Some(ElementKind::PinnedTray(_)) => {
+                    if let Some(entry) = pinned_tray_to_activate {
+                        tray::activate_tray_entry_pub(&entry);
                     }
                 }
                 Some(ElementKind::Volume) => {
@@ -1356,7 +1396,8 @@ unsafe extern "system" fn wndproc(
             let px = loword(lparam.0 as usize) as f32;
             let py = hiword(lparam.0 as usize) as f32;
 
-            // Clone config & target app and release RefCell borrow BEFORE TrackPopupMenu's nested message loop!
+            // Clone config & target app and release RefCell borrow BEFORE nested menu loop!
+            let mut pinned_tray_menu_target: Option<TrayEntry> = None;
             let menu_ctx: Option<(Config, Option<(usize, AppItem)>)> = STATE.with(|cell| {
                 let Ok(mut borrow) = cell.try_borrow_mut() else {
                     return None;
@@ -1365,12 +1406,28 @@ unsafe extern "system" fn wndproc(
                 st.menu_open = true;
                 let sc = st.scale();
                 let hit = hit_test(&st.layout, px / sc, py / sc);
+                if let Some(ElementKind::PinnedTray(idx)) = hit {
+                    pinned_tray_menu_target = st.pinned_tray.get(idx).cloned();
+                    return None;
+                }
                 let app_target = match hit {
                     Some(ElementKind::App(idx)) => st.apps.get(idx).map(|a| (idx, a.clone())),
                     _ => None,
                 };
                 Some((st.cfg.clone(), app_target))
             });
+
+            if let Some(entry) = pinned_tray_menu_target {
+                tray::open_pinned_tray_menu(hwnd, &entry, WM_TRAY_ORDER_SAVED);
+                STATE.with(|cell| {
+                    if let Ok(mut b) = cell.try_borrow_mut() {
+                        if let Some(st) = b.as_mut() {
+                            st.menu_open = false;
+                        }
+                    }
+                });
+                return LRESULT(0);
+            }
 
             if let Some((cfg_copy, app_target)) = menu_ctx {
                 let target_ref = app_target.as_ref().map(|(i, a)| (*i, a));
@@ -1537,9 +1594,21 @@ fn main() {
         } else {
             0
         };
+        let init_pinned_tray = if cfg.modules.system_tray {
+            tray::collect_pinned_tray_entries(&cfg.pinned_tray)
+        } else {
+            Vec::new()
+        };
         let sys = poll_system_snapshot(cfg.clock_24h, init_tray);
         let apps = collect_app_items(hwnd, &cfg.pinned);
-        let layout = compute_layout(&cfg, &apps, &sys, init_w as f32, init_h as f32);
+        let layout = compute_layout(
+            &cfg,
+            &apps,
+            init_pinned_tray.len(),
+            &sys,
+            init_w as f32,
+            init_h as f32,
+        );
         let hooks = install_win_event_hooks();
         let kb_hook = install_keyboard_hook();
 
@@ -1551,6 +1620,7 @@ fn main() {
             appbar,
             renderer,
             apps,
+            pinned_tray: init_pinned_tray,
             sys,
             layout,
             win_x: 0,

@@ -45,10 +45,20 @@ use crate::config::{AccentPreset, BackdropMaterial, BarMode};
 use crate::theme::{palette, rgba};
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
-const HEADER_H: f32 = 28.0;
+const HEADER_H: f32 = 26.0;
 const PAD: f32 = 8.0;
-const MAX_THUMB_W: f32 = 224.0;
-const MAX_THUMB_H: f32 = 132.0;
+const CARD_GAP: f32 = 8.0;
+const MAX_CARDS: usize = 4;
+const MAX_THUMB_W: f32 = 216.0;
+const MAX_THUMB_H: f32 = 126.0;
+
+struct PreviewCard {
+    target_hwnd: HWND,
+    title: String,
+    hthumb: isize,
+    rect: D2D_RECT_F,
+    close_rect: D2D_RECT_F,
+}
 
 struct PreviewState {
     hwnd: HWND,
@@ -56,12 +66,11 @@ struct PreviewState {
     material: BackdropMaterial,
     glass_opacity: u8,
     dark: bool,
-    target_hwnd: HWND,
-    title: String,
-    hthumb: isize,
+    cards: Vec<PreviewCard>,
     dip_w: f32,
     dip_h: f32,
-    close_hovered: bool,
+    hovered_card: Option<usize>,
+    hovered_close: Option<usize>,
     tracking_mouse: bool,
     _d2d: ID2D1Factory,
     _dwrite: IDWriteFactory,
@@ -105,22 +114,26 @@ impl PreviewState {
         (self.dpi / 96.0).max(1.0)
     }
 
-    fn close_rect(&self) -> D2D_RECT_F {
-        D2D_RECT_F {
-            left: self.dip_w - 28.0,
-            top: 4.0,
-            right: self.dip_w - 6.0,
-            bottom: HEADER_H - 2.0,
+    fn unregister_all_thumbs(&mut self) {
+        for card in self.cards.drain(..) {
+            if card.hthumb != 0 {
+                unsafe {
+                    let _ = DwmUnregisterThumbnail(card.hthumb);
+                }
+            }
         }
     }
 
-    fn unregister_thumb(&mut self) {
-        if self.hthumb != 0 {
-            unsafe {
-                let _ = DwmUnregisterThumbnail(self.hthumb);
+    fn hit_test(&self, dx: f32, dy: f32) -> (Option<usize>, Option<usize>) {
+        for (i, c) in self.cards.iter().enumerate() {
+            if dx >= c.rect.left && dx <= c.rect.right && dy >= c.rect.top && dy <= c.rect.bottom {
+                let cr = c.close_rect;
+                let on_close =
+                    dx >= cr.left && dx <= cr.right && dy >= cr.top && dy <= cr.bottom;
+                return (Some(i), if on_close { Some(i) } else { None });
             }
-            self.hthumb = 0;
         }
+        (None, None)
     }
 
     fn paint(&mut self) {
@@ -143,6 +156,10 @@ impl PreviewState {
                 let _ = self.rt.EndDraw(None, None);
                 return;
             };
+            let Ok(hover_b) = self.rt.CreateSolidColorBrush(&pal.hover_bg, None) else {
+                let _ = self.rt.EndDraw(None, None);
+                return;
+            };
             let Ok(border_b) = self.rt.CreateSolidColorBrush(&pal.border, None) else {
                 let _ = self.rt.EndDraw(None, None);
                 return;
@@ -159,34 +176,45 @@ impl PreviewState {
                     right: w - 0.5,
                     bottom: h - 0.5,
                 },
-                radiusX: 8.0,
-                radiusY: 8.0,
+                radiusX: 9.0,
+                radiusY: 9.0,
             };
             self.rt.DrawRoundedRectangle(&outer, &border_b, 1.0, None);
 
-            draw_text(
-                &self.rt,
-                &self.title_fmt,
-                &self.title,
-                D2D_RECT_F {
-                    left: PAD + 2.0,
-                    top: 2.0,
-                    right: w - 32.0,
-                    bottom: HEADER_H,
-                },
-                &fg_b,
-            );
+            for (i, card) in self.cards.iter().enumerate() {
+                if self.hovered_card == Some(i) && self.cards.len() > 1 {
+                    let card_rr = D2D1_ROUNDED_RECT {
+                        rect: card.rect,
+                        radiusX: 7.0,
+                        radiusY: 7.0,
+                    };
+                    self.rt.FillRoundedRectangle(&card_rr, &hover_b);
+                    self.rt.DrawRoundedRectangle(&card_rr, &border_b, 1.0, None);
+                }
 
-            let cr = self.close_rect();
-            if self.close_hovered {
-                let rr = D2D1_ROUNDED_RECT {
-                    rect: cr,
-                    radiusX: 5.0,
-                    radiusY: 5.0,
-                };
-                self.rt.FillRoundedRectangle(&rr, &danger_b);
+                draw_text(
+                    &self.rt,
+                    &self.title_fmt,
+                    &card.title,
+                    D2D_RECT_F {
+                        left: card.rect.left + 6.0,
+                        top: card.rect.top + 2.0,
+                        right: card.close_rect.left - 4.0,
+                        bottom: card.rect.top + HEADER_H,
+                    },
+                    &fg_b,
+                );
+
+                if self.hovered_close == Some(i) {
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect: card.close_rect,
+                        radiusX: 5.0,
+                        radiusY: 5.0,
+                    };
+                    self.rt.FillRoundedRectangle(&rr, &danger_b);
+                }
+                draw_text(&self.rt, &self.icon_fmt, "\u{E8BB}", card.close_rect, &fg_b);
             }
-            draw_text(&self.rt, &self.icon_fmt, "\u{E8BB}", cr, &fg_b);
 
             let _ = self.rt.EndDraw(None, None);
         }
@@ -230,13 +258,10 @@ unsafe extern "system" fn preview_wndproc(
                             st.tracking_mouse = true;
                         }
                         let sc = st.scale();
-                        let dx = px / sc;
-                        let dy = py / sc;
-                        let cr = st.close_rect();
-                        let hov =
-                            dx >= cr.left && dx <= cr.right && dy >= cr.top && dy <= cr.bottom;
-                        if hov != st.close_hovered {
-                            st.close_hovered = hov;
+                        let (hc, hcl) = st.hit_test(px / sc, py / sc);
+                        if hc != st.hovered_card || hcl != st.hovered_close {
+                            st.hovered_card = hc;
+                            st.hovered_close = hcl;
                             let _ = InvalidateRect(hwnd, None, false);
                         }
                     }
@@ -249,7 +274,8 @@ unsafe extern "system" fn preview_wndproc(
                 if let Ok(mut b) = cell.try_borrow_mut() {
                     if let Some(st) = b.as_mut() {
                         st.tracking_mouse = false;
-                        st.close_hovered = false;
+                        st.hovered_card = None;
+                        st.hovered_close = None;
                     }
                 }
             });
@@ -264,12 +290,12 @@ unsafe extern "system" fn preview_wndproc(
                 if let Ok(b) = cell.try_borrow() {
                     if let Some(st) = b.as_ref() {
                         let sc = st.scale();
-                        let dx = px / sc;
-                        let dy = py / sc;
-                        let cr = st.close_rect();
-                        let is_close =
-                            dx >= cr.left && dx <= cr.right && dy >= cr.top && dy <= cr.bottom;
-                        action = Some((st.target_hwnd, is_close));
+                        let (hc, hcl) = st.hit_test(px / sc, py / sc);
+                        if let Some(idx) = hc {
+                            if let Some(card) = st.cards.get(idx) {
+                                action = Some((card.target_hwnd, hcl == Some(idx)));
+                            }
+                        }
                     }
                 }
             });
@@ -378,7 +404,7 @@ fn ensure_init(material: BackdropMaterial, glass_opacity: u8, dark: bool) {
             DWRITE_FONT_WEIGHT_MEDIUM,
             DWRITE_FONT_STYLE_NORMAL,
             DWRITE_FONT_STRETCH_NORMAL,
-            11.5,
+            11.0,
             w!(""),
         ) else {
             let _ = DestroyWindow(hwnd);
@@ -410,12 +436,11 @@ fn ensure_init(material: BackdropMaterial, glass_opacity: u8, dark: bool) {
                 material,
                 glass_opacity,
                 dark,
-                target_hwnd: HWND::default(),
-                title: String::new(),
-                hthumb: 0,
+                cards: Vec::new(),
                 dip_w: 240.0,
                 dip_h: 160.0,
-                close_hovered: false,
+                hovered_card: None,
+                hovered_close: None,
                 tracking_mouse: false,
                 _d2d: d2d,
                 _dwrite: dwrite,
@@ -427,19 +452,23 @@ fn ensure_init(material: BackdropMaterial, glass_opacity: u8, dark: bool) {
     }
 }
 
-pub fn show(
-    target_hwnd: HWND,
-    title: &str,
+/// Shows a side-by-side live GPU DWM thumbnail carousel for 1..=4 windows of an app.
+pub fn show_windows(
+    targets: &[(HWND, String)],
     anchor_center_x: i32,
     bar_top_y: i32,
     material: BackdropMaterial,
     glass_opacity: u8,
     dark: bool,
 ) {
-    unsafe {
-        if !IsWindow(target_hwnd).as_bool() {
-            return;
-        }
+    let live: Vec<(HWND, String)> = targets
+        .iter()
+        .filter(|(h, _)| unsafe { IsWindow(*h).as_bool() })
+        .take(MAX_CARDS)
+        .cloned()
+        .collect();
+    if live.is_empty() {
+        return;
     }
     ensure_init(material, glass_opacity, dark);
 
@@ -451,36 +480,117 @@ pub fn show(
             return;
         };
         unsafe {
-            st.unregister_thumb();
+            st.unregister_all_thumbs();
             st.material = material;
             st.glass_opacity = glass_opacity;
             st.dark = dark;
-            st.target_hwnd = target_hwnd;
-            st.title = title.to_string();
-            st.close_hovered = false;
+            st.hovered_card = None;
+            st.hovered_close = None;
 
-            let Ok(hthumb) = DwmRegisterThumbnail(st.hwnd, target_hwnd) else {
-                return;
-            };
-            st.hthumb = hthumb;
-
-            let src_sz = DwmQueryThumbnailSourceSize(hthumb).unwrap_or_default();
-            let (sw, sh) = if src_sz.cx > 0 && src_sz.cy > 0 {
-                (src_sz.cx as f32, src_sz.cy as f32)
-            } else {
-                (16.0, 9.0)
-            };
-            let aspect = (sw / sh).clamp(0.6, 2.4);
-            let (tw, th) = if aspect >= MAX_THUMB_W / MAX_THUMB_H {
-                (MAX_THUMB_W, (MAX_THUMB_W / aspect).max(70.0))
-            } else {
-                ((MAX_THUMB_H * aspect).max(110.0), MAX_THUMB_H)
-            };
-
-            let dip_w = tw + PAD * 2.0;
-            let dip_h = HEADER_H + th + PAD;
             let dpi = (GetDpiForWindow(st.hwnd) as f32).max(96.0);
             let sc = dpi / 96.0;
+            let count = live.len();
+            // Slightly tighter card width when showing 3–4 windows side-by-side
+            let max_w = if count >= 3 { 184.0 } else { MAX_THUMB_W };
+            let max_h = if count >= 3 { 112.0 } else { MAX_THUMB_H };
+
+            struct PendingCard {
+                target_hwnd: HWND,
+                title: String,
+                hthumb: isize,
+                tw: f32,
+                th: f32,
+            }
+            let mut pending: Vec<PendingCard> = Vec::with_capacity(count);
+            let mut row_h = 84.0_f32;
+
+            for (target_hwnd, title) in live {
+                let Ok(hthumb) = DwmRegisterThumbnail(st.hwnd, target_hwnd) else {
+                    continue;
+                };
+                let src_sz = DwmQueryThumbnailSourceSize(hthumb).unwrap_or_default();
+                let (sw, sh) = if src_sz.cx > 0 && src_sz.cy > 0 {
+                    (src_sz.cx as f32, src_sz.cy as f32)
+                } else {
+                    (16.0, 9.0)
+                };
+                let aspect = (sw / sh).clamp(0.7, 2.3);
+                let (tw, th) = if aspect >= max_w / max_h {
+                    (max_w, (max_w / aspect).max(68.0))
+                } else {
+                    ((max_h * aspect).max(108.0), max_h)
+                };
+                row_h = row_h.max(th);
+                pending.push(PendingCard {
+                    target_hwnd,
+                    title,
+                    hthumb,
+                    tw,
+                    th,
+                });
+            }
+
+            if pending.is_empty() {
+                return;
+            }
+
+            let mut cur_x = PAD;
+            let mut total_w = PAD;
+            let card_h = HEADER_H + row_h + 6.0;
+
+            for (i, pc) in pending.into_iter().enumerate() {
+                if i > 0 {
+                    cur_x += CARD_GAP;
+                }
+                let card_w = pc.tw + 8.0;
+                let card_rect = D2D_RECT_F {
+                    left: cur_x,
+                    top: PAD - 2.0,
+                    right: cur_x + card_w,
+                    bottom: PAD - 2.0 + card_h,
+                };
+                let close_rect = D2D_RECT_F {
+                    left: card_rect.right - 24.0,
+                    top: card_rect.top + 3.0,
+                    right: card_rect.right - 3.0,
+                    bottom: card_rect.top + HEADER_H - 2.0,
+                };
+
+                // Center thumbnail vertically inside row_h
+                let thumb_top = card_rect.top + HEADER_H + (row_h - pc.th) * 0.5;
+                let dest = RECT {
+                    left: ((card_rect.left + 4.0) * sc).round() as i32,
+                    top: (thumb_top * sc).round() as i32,
+                    right: ((card_rect.left + 4.0 + pc.tw) * sc).round() as i32,
+                    bottom: ((thumb_top + pc.th) * sc).round() as i32,
+                };
+                let props = DWM_THUMBNAIL_PROPERTIES {
+                    dwFlags: DWM_TNP_RECTDESTINATION
+                        | DWM_TNP_VISIBLE
+                        | DWM_TNP_OPACITY
+                        | DWM_TNP_SOURCECLIENTAREAONLY,
+                    rcDestination: dest,
+                    opacity: 255,
+                    fVisible: true.into(),
+                    fSourceClientAreaOnly: false.into(),
+                    ..Default::default()
+                };
+                let _ = DwmUpdateThumbnailProperties(pc.hthumb, &props);
+
+                st.cards.push(PreviewCard {
+                    target_hwnd: pc.target_hwnd,
+                    title: pc.title,
+                    hthumb: pc.hthumb,
+                    rect: card_rect,
+                    close_rect,
+                });
+
+                cur_x += card_w;
+                total_w = cur_x + PAD;
+            }
+
+            let dip_w = total_w;
+            let dip_h = card_h + PAD * 2.0 - 4.0;
             let px_w = (dip_w * sc).round() as i32;
             let px_h = (dip_h * sc).round() as i32;
 
@@ -499,25 +609,6 @@ pub fn show(
             let gap = (8.0 * sc).round() as i32;
             let x = (anchor_center_x - px_w / 2).clamp(8, (screen_w - px_w - 8).max(8));
             let y = (bar_top_y - px_h - gap).clamp(8, (screen_h - px_h - 8).max(8));
-
-            let dest = RECT {
-                left: (PAD * sc).round() as i32,
-                top: (HEADER_H * sc).round() as i32,
-                right: ((PAD + tw) * sc).round() as i32,
-                bottom: ((HEADER_H + th) * sc).round() as i32,
-            };
-            let props = DWM_THUMBNAIL_PROPERTIES {
-                dwFlags: DWM_TNP_RECTDESTINATION
-                    | DWM_TNP_VISIBLE
-                    | DWM_TNP_OPACITY
-                    | DWM_TNP_SOURCECLIENTAREAONLY,
-                rcDestination: dest,
-                opacity: 255,
-                fVisible: true.into(),
-                fSourceClientAreaOnly: false.into(),
-                ..Default::default()
-            };
-            let _ = DwmUpdateThumbnailProperties(hthumb, &props);
 
             let _ = SetWindowPos(
                 st.hwnd,
@@ -538,11 +629,10 @@ pub fn hide() {
     PREVIEW_STATE.with(|cell| {
         if let Ok(mut b) = cell.try_borrow_mut() {
             if let Some(st) = b.as_mut() {
-                st.unregister_thumb();
+                st.unregister_all_thumbs();
                 unsafe {
                     if IsWindowVisible(st.hwnd).as_bool() {
                         let _ = ShowWindow(st.hwnd, SW_HIDE);
-                        // Release GPU backbuffer while hidden (RAM optimization)
                         let _ = st.rt.Resize(&D2D_SIZE_U {
                             width: 1,
                             height: 1,
