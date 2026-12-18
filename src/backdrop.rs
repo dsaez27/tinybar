@@ -1,14 +1,16 @@
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::OnceLock;
 
 use windows::core::{s, w};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_MAINWINDOW, DWMSBT_NONE,
-    DWMSBT_TABBEDWINDOW, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_SYSTEMBACKDROP_TYPE,
-    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND,
-    DWMWCP_ROUNDSMALL, DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE,
+    DWMSBT_TABBEDWINDOW, DWMSBT_TRANSIENTWINDOW, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
+    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWCP_DONOTROUND, DWMWCP_ROUND, DWMWCP_ROUNDSMALL, DWM_SYSTEMBACKDROP_TYPE,
+    DWM_WINDOW_CORNER_PREFERENCE,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Registry::{
@@ -17,7 +19,63 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::UI::Controls::MARGINS;
 
-use crate::config::{BackdropMaterial, BarMode};
+use crate::config::{BackdropMaterial, BarMode, BlurLevel};
+
+static GLOBAL_BLUR_LEVEL: AtomicU8 = AtomicU8::new(0);
+
+pub fn set_blur_level(level: BlurLevel) {
+    let v = match level {
+        BlurLevel::None => 0,
+        BlurLevel::Soft => 1,
+        BlurLevel::Strong => 2,
+    };
+    GLOBAL_BLUR_LEVEL.store(v, Ordering::Relaxed);
+}
+
+pub fn current_blur_level() -> BlurLevel {
+    match GLOBAL_BLUR_LEVEL.load(Ordering::Relaxed) {
+        1 => BlurLevel::Soft,
+        2 => BlurLevel::Strong,
+        _ => BlurLevel::None,
+    }
+}
+
+pub fn should_clear_transparent(material: BackdropMaterial) -> bool {
+    matches!(material, BackdropMaterial::Acrylic)
+        || (material == BackdropMaterial::Glass && current_blur_level() == BlurLevel::Strong)
+}
+
+/// Effective backdrop material & opacity for floating popups (context menu, tray,
+/// calendar, start menu, tooltips) so they stay crisp and legible even when the
+/// taskbar itself is set to 0% pure crystal Glass without blur.
+pub fn popup_backdrop_params(
+    material: BackdropMaterial,
+    glass_opacity: u8,
+) -> (BackdropMaterial, u8) {
+    match material {
+        BackdropMaterial::Glass => match current_blur_level() {
+            BlurLevel::None if glass_opacity < 28 => {
+                (BackdropMaterial::Acrylic, glass_opacity.max(58))
+            }
+            BlurLevel::None => (BackdropMaterial::Glass, glass_opacity),
+            BlurLevel::Soft => (BackdropMaterial::Glass, glass_opacity.max(24)),
+            BlurLevel::Strong => (BackdropMaterial::Acrylic, glass_opacity.max(42)),
+        },
+        BackdropMaterial::Acrylic => (BackdropMaterial::Acrylic, glass_opacity.max(38)),
+        other => (other, glass_opacity),
+    }
+}
+
+pub fn apply_popup_backdrop(
+    hwnd: HWND,
+    material: BackdropMaterial,
+    mode: BarMode,
+    dark: bool,
+    glass_opacity: u8,
+) {
+    let (eff_mat, eff_op) = popup_backdrop_params(material, glass_opacity);
+    apply_backdrop(hwnd, eff_mat, mode, dark, eff_op);
+}
 
 #[repr(C)]
 struct AccentPolicy {
@@ -143,6 +201,52 @@ pub fn apply_backdrop(
         );
 
         match material {
+            BackdropMaterial::Glass => match current_blur_level() {
+                BlurLevel::None => {
+                    // Pure crystal transparency (0% = 100% invisible glass, 1..100% = smooth tint).
+                    let none_bt: DWM_SYSTEMBACKDROP_TYPE = DWMSBT_NONE;
+                    let _ = DwmSetWindowAttribute(
+                        hwnd,
+                        DWMWA_SYSTEMBACKDROP_TYPE,
+                        &none_bt as *const DWM_SYSTEMBACKDROP_TYPE as *const c_void,
+                        size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
+                    );
+                    set_accent_policy(hwnd, ACCENT_DISABLED, 0);
+                }
+                BlurLevel::Soft => {
+                    // Windows 11 native Transient Acrylic backdrop (lighter, cleaner blur)
+                    set_accent_policy(hwnd, ACCENT_DISABLED, 0);
+                    let soft_bt: DWM_SYSTEMBACKDROP_TYPE = DWMSBT_TRANSIENTWINDOW;
+                    let _ = DwmSetWindowAttribute(
+                        hwnd,
+                        DWMWA_SYSTEMBACKDROP_TYPE,
+                        &soft_bt as *const DWM_SYSTEMBACKDROP_TYPE as *const c_void,
+                        size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
+                    );
+                }
+                BlurLevel::Strong => {
+                    // Full Acrylic frosted blur with adjustable tint
+                    let none_bt: DWM_SYSTEMBACKDROP_TYPE = DWMSBT_NONE;
+                    let _ = DwmSetWindowAttribute(
+                        hwnd,
+                        DWMWA_SYSTEMBACKDROP_TYPE,
+                        &none_bt as *const DWM_SYSTEMBACKDROP_TYPE as *const c_void,
+                        size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
+                    );
+                    let alpha = ((glass_opacity.min(100) as f32 / 100.0) * 255.0)
+                        .round()
+                        .clamp(1.0, 255.0) as u32;
+                    let bgr: u32 = if glass_opacity == 0 {
+                        0x0000_0000
+                    } else if dark {
+                        0x0018_1412
+                    } else {
+                        0x00FA_F8F6
+                    };
+                    let abgr = (alpha << 24) | bgr;
+                    set_accent_policy(hwnd, ACCENT_ENABLE_ACRYLICBLURBEHIND, abgr);
+                }
+            },
             BackdropMaterial::Acrylic => {
                 // Disable DWMWA_SYSTEMBACKDROP_TYPE so it doesn't override our true Acrylic blur
                 let none_bt: DWM_SYSTEMBACKDROP_TYPE = DWMSBT_NONE;
@@ -153,11 +257,18 @@ pub fn apply_backdrop(
                     size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
                 );
                 // Minimum alpha 0x01 keeps Windows 11 Acrylic blur active at 0% (0x00 disables blur!)
-                let alpha = ((glass_opacity.min(95) as f32 / 100.0) * 255.0)
+                let alpha = ((glass_opacity.min(100) as f32 / 100.0) * 255.0)
                     .round()
-                    .clamp(1.0, 245.0) as u32;
-                // ABGR color: subtle dark slate in dark mode, clean frosted white in light mode
-                let bgr: u32 = if dark { 0x0018_1412 } else { 0x00FA_F8F6 };
+                    .clamp(1.0, 255.0) as u32;
+                // At 0% opacity use pure clear 0x000000 for maximum crystal transparency;
+                // otherwise subtle dark slate in dark mode or frosted white in light mode.
+                let bgr: u32 = if glass_opacity == 0 {
+                    0x0000_0000
+                } else if dark {
+                    0x0018_1412
+                } else {
+                    0x00FA_F8F6
+                };
                 let abgr = (alpha << 24) | bgr;
                 set_accent_policy(hwnd, ACCENT_ENABLE_ACRYLICBLURBEHIND, abgr);
             }

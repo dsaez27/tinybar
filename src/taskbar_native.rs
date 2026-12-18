@@ -362,8 +362,8 @@ impl AppBarGuard {
         self.last_screen_h = -1;
     }
 
-    /// Reserves screen bottom space via SPI_SETWORKAREA (or full screen when auto_hide is true)
-    /// and positions TinyBar.
+    /// Reserves screen bottom space via SPI_SETWORKAREA (primary monitor when not compact/auto-hide)
+    /// and positions TinyBar on the active monitor's `mon_rc`.
     #[allow(clippy::too_many_arguments)]
     pub fn update_position(
         &mut self,
@@ -374,12 +374,14 @@ impl AppBarGuard {
         compact_width: bool,
         auto_hide: bool,
         hide_offset_px: i32,
+        mon_rc: RECT,
     ) -> (i32, i32, i32, i32) {
         unsafe {
-            let screen_w = GetSystemMetrics(SM_CXSCREEN);
-            let screen_h = GetSystemMetrics(SM_CYSCREEN);
+            let screen_w = (mon_rc.right - mon_rc.left).max(320);
+            let screen_h = (mon_rc.bottom - mon_rc.top).max(240);
+            let is_primary = mon_rc.left == 0 && mon_rc.top == 0;
 
-            let reserve_h = if auto_hide || compact_width {
+            let reserve_h = if auto_hide || compact_width || !is_primary {
                 0
             } else {
                 match mode {
@@ -388,9 +390,10 @@ impl AppBarGuard {
                 }
             };
 
-            if reserve_h != self.last_reserve_h
-                || screen_w != self.last_screen_w
-                || screen_h != self.last_screen_h
+            if is_primary
+                && (reserve_h != self.last_reserve_h
+                    || screen_w != self.last_screen_w
+                    || screen_h != self.last_screen_h)
             {
                 self.last_reserve_h = reserve_h;
                 self.last_screen_w = screen_w;
@@ -418,17 +421,17 @@ impl AppBarGuard {
                     } else {
                         max_w
                     };
-                    let x = (screen_w - w) / 2;
-                    let y = screen_h - height_px - margin_px;
+                    let x = mon_rc.left + (screen_w - w) / 2;
+                    let y = mon_rc.bottom - height_px - margin_px;
                     (x, y, w, height_px)
                 }
                 BarMode::Edge => {
                     if compact_width {
                         let w = desired_width_px.clamp(220, screen_w);
-                        let x = (screen_w - w) / 2;
-                        (x, screen_h - height_px, w, height_px)
+                        let x = mon_rc.left + (screen_w - w) / 2;
+                        (x, mon_rc.bottom - height_px, w, height_px)
                     } else {
-                        (0, screen_h - height_px, screen_w, height_px)
+                        (mon_rc.left, mon_rc.bottom - height_px, screen_w, height_px)
                     }
                 }
             };

@@ -6,7 +6,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use windows::core::{w, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
 };
@@ -25,31 +25,43 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{InvalidateRect, ValidateRect};
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::ProcessStatus::EnumProcesses;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
 };
 use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    OpenProcess, QueryFullProcessImageNameW, TerminateProcess, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+};
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation, IUIAutomation, TreeScope_Descendants, UIA_ButtonControlTypeId,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
+    ReleaseCapture, SendInput, SetCapture, TrackMouseEvent, INPUT, INPUT_0, INPUT_MOUSE,
+    MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEINPUT, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, GetSystemMetrics,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, KillTimer, LoadCursorW, RegisterClassExW,
-    SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST,
-    IDC_ARROW, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE,
-    SW_RESTORE, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_PAINT, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    EnumWindows, FindWindowW, GetCursorPos, GetSystemMetrics, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible, KillTimer, LoadCursorW, PostMessageW, RegisterClassExW, SetCursorPos,
+    SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TrackPopupMenu, CS_HREDRAW,
+    CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, MF_SEPARATOR, MF_STRING, SM_CXSCREEN, SM_CYSCREEN,
+    SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED,
+    WM_CLOSE, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_NCACTIVATE, WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 
 use crate::backdrop;
-use crate::config::{AccentPreset, BackdropMaterial, BarMode};
+use crate::config::{AccentPreset, BackdropMaterial, BarMode, Config};
 use crate::icons::extract_icon_from_path;
+use crate::system_info::open_uri;
+use crate::taskbar_native;
 use crate::theme::palette;
 use crate::tooltip;
 
@@ -58,6 +70,16 @@ const TIMER_TRAY_ANIM: usize = 11;
 const TRAY_COLS: usize = 4;
 const CELL_SZ: f32 = 34.0;
 const PAD: f32 = 6.0;
+const DRAG_THRESHOLD_DIP: f32 = 5.0;
+
+const ID_TRAY_OPEN: usize = 1001;
+const ID_TRAY_OPEN_FOLDER: usize = 1002;
+const ID_TRAY_MOVE_FIRST: usize = 1003;
+const ID_TRAY_MOVE_LAST: usize = 1004;
+const ID_TRAY_RESET_ORDER: usize = 1005;
+const ID_TRAY_CLOSE_WIN: usize = 1006;
+const ID_TRAY_KILL_PROC: usize = 1007;
+const ID_TRAY_WIN_SETTINGS: usize = 1008;
 
 #[derive(Clone)]
 struct TrayEntry {
@@ -68,6 +90,8 @@ struct TrayEntry {
 
 struct TrayFlyoutState {
     hwnd: HWND,
+    main_hwnd: HWND,
+    order_saved_msg: u32,
     dpi: f32,
     material: BackdropMaterial,
     glass_opacity: u8,
@@ -81,6 +105,11 @@ struct TrayFlyoutState {
     bitmaps: HashMap<String, Option<ID2D1Bitmap>>,
     hovered: Option<usize>,
     tracking_mouse: bool,
+    menu_open: bool,
+    pressed_idx: Option<usize>,
+    press_pt: (f32, f32),
+    dragging_idx: Option<usize>,
+    drag_pos: (f32, f32),
     win_x: i32,
     win_y: i32,
     dip_w: f32,
@@ -313,8 +342,74 @@ fn collect_tray_entries() -> Vec<TrayEntry> {
         let _ = RegCloseKey(root_key);
     }
 
-    entries.sort_by_key(|a| a.name.to_lowercase());
+    let saved_order = Config::load().tray_order;
+    sort_tray_entries(&mut entries, &saved_order);
     entries
+}
+
+fn sort_tray_entries(entries: &mut [TrayEntry], saved_order: &[String]) {
+    let rank: HashMap<String, usize> = saved_order
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.to_lowercase(), i))
+        .collect();
+    entries.sort_by(|a, b| {
+        let ra = rank.get(&a.exe_path.to_lowercase()).copied().unwrap_or(usize::MAX);
+        let rb = rank.get(&b.exe_path.to_lowercase()).copied().unwrap_or(usize::MAX);
+        ra.cmp(&rb)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+}
+
+fn merge_tray_order(existing_order: &[String], current_entries: &[TrayEntry]) -> Vec<String> {
+    let mut merged: Vec<String> = Vec::with_capacity(current_entries.len() + existing_order.len());
+    let mut seen: HashSet<String> = HashSet::new();
+    for e in current_entries {
+        let k = e.exe_path.to_lowercase();
+        if !k.is_empty() && seen.insert(k.clone()) {
+            merged.push(k);
+        }
+    }
+    for p in existing_order {
+        let k = p.to_lowercase();
+        if !k.is_empty() && seen.insert(k.clone()) {
+            merged.push(k);
+        }
+    }
+    merged
+}
+
+fn nearest_cell_index(dip_x: f32, dip_y: f32, count: usize) -> usize {
+    if count <= 1 {
+        return 0;
+    }
+    let col = ((dip_x - PAD) / CELL_SZ)
+        .floor()
+        .clamp(0.0, (TRAY_COLS - 1) as f32) as usize;
+    let row = ((dip_y - PAD) / CELL_SZ).floor().max(0.0) as usize;
+    (row * TRAY_COLS + col).min(count - 1)
+}
+
+fn persist_tray_order(entries: &[TrayEntry], main_hwnd: HWND, msg: u32) {
+    let mut cfg = Config::load();
+    cfg.tray_order = merge_tray_order(&cfg.tray_order, entries);
+    let _ = cfg.save();
+    if !main_hwnd.is_invalid() && msg != 0 {
+        unsafe {
+            let _ = PostMessageW(main_hwnd, msg, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+fn clear_tray_order(main_hwnd: HWND, msg: u32) {
+    let mut cfg = Config::load();
+    cfg.tray_order.clear();
+    let _ = cfg.save();
+    if !main_hwnd.is_invalid() && msg != 0 {
+        unsafe {
+            let _ = PostMessageW(main_hwnd, msg, WPARAM(0), LPARAM(0));
+        }
+    }
 }
 
 struct FindPidCtx {
@@ -375,6 +470,242 @@ fn activate_tray_entry(entry: &TrayEntry) {
     }
 }
 
+fn wide_z(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn open_file_location(exe_path: &str) {
+    if exe_path.is_empty() {
+        return;
+    }
+    let args = format!("/select,\"{}\"", exe_path);
+    let w_args = wide_z(&args);
+    unsafe {
+        ShellExecuteW(
+            HWND::default(),
+            w!("open"),
+            w!("explorer.exe"),
+            PCWSTR(w_args.as_ptr()),
+            PCWSTR::null(),
+            SW_SHOW,
+        );
+    }
+}
+
+unsafe extern "system" fn close_pid_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let target_pid = lparam.0 as u32;
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    if pid == target_pid {
+        let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+    }
+    BOOL(1)
+}
+
+fn close_tray_entry_windows(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    unsafe {
+        let _ = EnumWindows(Some(close_pid_windows_proc), LPARAM(pid as isize));
+    }
+}
+
+fn terminate_tray_entry(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    unsafe {
+        if let Ok(proc_h) = OpenProcess(PROCESS_TERMINATE, false, pid) {
+            let _ = TerminateProcess(proc_h, 0);
+            let _ = CloseHandle(proc_h);
+        }
+    }
+}
+
+/// Hybrid Step 1: If Windows' native taskbar is visible, tries to locate the
+/// matching tray button via UI Automation and send a real right-click to open
+/// the application's native tray context menu.
+fn try_open_native_tray_menu(entry: &TrayEntry) -> bool {
+    if taskbar_native::is_native_hidden() {
+        return false;
+    }
+    let name_lower = entry.name.to_lowercase();
+    let stem_lower = Path::new(&entry.exe_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+
+    unsafe {
+        let Ok(uia): windows::core::Result<IUIAutomation> =
+            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+        else {
+            return false;
+        };
+        let Ok(true_cond) = uia.CreateTrueCondition() else {
+            return false;
+        };
+
+        for cls in [w!("Shell_TrayWnd"), w!("TopLevelWindowForOverflowXamlIsland")] {
+            let Ok(root_hwnd) = FindWindowW(cls, None) else {
+                continue;
+            };
+            if root_hwnd.is_invalid() || !IsWindowVisible(root_hwnd).as_bool() {
+                continue;
+            }
+            let Ok(root_el) = uia.ElementFromHandle(root_hwnd) else {
+                continue;
+            };
+            let Ok(all) = root_el.FindAll(TreeScope_Descendants, &true_cond) else {
+                continue;
+            };
+            let len = all.Length().unwrap_or(0);
+            for i in 0..len {
+                let Ok(el) = all.GetElement(i) else {
+                    continue;
+                };
+                if el.CurrentControlType().ok() != Some(UIA_ButtonControlTypeId) {
+                    continue;
+                }
+                let el_name = el
+                    .CurrentName()
+                    .map(|b| b.to_string().to_lowercase())
+                    .unwrap_or_default();
+                if el_name.is_empty() {
+                    continue;
+                }
+                let matches = (!name_lower.is_empty() && el_name.contains(&name_lower))
+                    || (!stem_lower.is_empty() && el_name.contains(&stem_lower));
+                if !matches {
+                    continue;
+                }
+                if let Ok(rc) = el.CurrentBoundingRectangle() {
+                    let w = rc.right - rc.left;
+                    let h = rc.bottom - rc.top;
+                    if w > 4 && h > 4 {
+                        let cx = rc.left + w / 2;
+                        let cy = rc.top + h / 2;
+                        let _ = SetCursorPos(cx, cy);
+                        let inputs = [
+                            INPUT {
+                                r#type: INPUT_MOUSE,
+                                Anonymous: INPUT_0 {
+                                    mi: MOUSEINPUT {
+                                        dwFlags: MOUSEEVENTF_RIGHTDOWN,
+                                        ..Default::default()
+                                    },
+                                },
+                            },
+                            INPUT {
+                                r#type: INPUT_MOUSE,
+                                Anonymous: INPUT_0 {
+                                    mi: MOUSEINPUT {
+                                        dwFlags: MOUSEEVENTF_RIGHTUP,
+                                        ..Default::default()
+                                    },
+                                },
+                            },
+                        ];
+                        SendInput(&inputs, size_of::<INPUT>() as i32);
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+enum TrayMenuAction {
+    None,
+    Open,
+    OpenFolder,
+    MoveFirst,
+    MoveLast,
+    ResetOrder,
+    CloseWindow,
+    KillProcess,
+    WinTraySettings,
+}
+
+/// Hybrid Step 2 (fallback): TinyBar's own reliable context menu for a tray app.
+fn show_tray_context_menu(
+    hwnd: HWND,
+    entry: &TrayEntry,
+    idx: usize,
+    total: usize,
+    has_custom_order: bool,
+) -> TrayMenuAction {
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else {
+            return TrayMenuAction::None;
+        };
+
+        let open_label = format!("Abrir {}", entry.name);
+        let w_open = wide_z(&open_label);
+        let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_OPEN, PCWSTR(w_open.as_ptr()));
+
+        if !entry.exe_path.is_empty() {
+            let w_dir = wide_z("Abrir ubicación del archivo");
+            let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_OPEN_FOLDER, PCWSTR(w_dir.as_ptr()));
+        }
+
+        if total > 1 || has_custom_order {
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            if idx > 0 {
+                let w_first = wide_z("Mover al inicio");
+                let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_MOVE_FIRST, PCWSTR(w_first.as_ptr()));
+            }
+            if idx + 1 < total {
+                let w_last = wide_z("Mover al final");
+                let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_MOVE_LAST, PCWSTR(w_last.as_ptr()));
+            }
+            if has_custom_order {
+                let w_reset = wide_z("Restablecer orden");
+                let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_RESET_ORDER, PCWSTR(w_reset.as_ptr()));
+            }
+        }
+
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let w_close = wide_z("Cerrar ventana");
+        let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_CLOSE_WIN, PCWSTR(w_close.as_ptr()));
+        let w_kill = wide_z("Finalizar proceso");
+        let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_KILL_PROC, PCWSTR(w_kill.as_ptr()));
+
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let w_win = wide_z("Configuración de bandeja (Windows)...");
+        let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_WIN_SETTINGS, PCWSTR(w_win.as_ptr()));
+
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(hwnd);
+
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            None,
+        );
+        let _ = DestroyMenu(menu);
+
+        match cmd.0 as usize {
+            ID_TRAY_OPEN => TrayMenuAction::Open,
+            ID_TRAY_OPEN_FOLDER => TrayMenuAction::OpenFolder,
+            ID_TRAY_MOVE_FIRST => TrayMenuAction::MoveFirst,
+            ID_TRAY_MOVE_LAST => TrayMenuAction::MoveLast,
+            ID_TRAY_RESET_ORDER => TrayMenuAction::ResetOrder,
+            ID_TRAY_CLOSE_WIN => TrayMenuAction::CloseWindow,
+            ID_TRAY_KILL_PROC => TrayMenuAction::KillProcess,
+            ID_TRAY_WIN_SETTINGS => TrayMenuAction::WinTraySettings,
+            _ => TrayMenuAction::None,
+        }
+    }
+}
+
 impl TrayFlyoutState {
     fn scale(&self) -> f32 {
         (self.dpi / 96.0).max(1.0)
@@ -422,20 +753,17 @@ impl TrayFlyoutState {
         let w = self.dip_w;
         let h = self.dip_h;
 
-        let pal = palette(AccentPreset::Monochrome, dark, self.glass_opacity);
+        let (eff_mat, eff_op) = backdrop::popup_backdrop_params(self.material, self.glass_opacity);
+        let pal = palette(AccentPreset::Monochrome, dark, eff_op);
         unsafe {
             self.rt.BeginDraw();
 
-            match self.material {
-                BackdropMaterial::Solid => {
-                    self.rt.Clear(Some(&pal.solid_bg));
-                }
-                BackdropMaterial::Acrylic => {
-                    self.rt.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
-                }
-                BackdropMaterial::Mica | BackdropMaterial::MicaAlt => {
-                    self.rt.Clear(Some(&pal.glass_tint));
-                }
+            if eff_mat == BackdropMaterial::Solid {
+                self.rt.Clear(Some(&pal.solid_bg));
+            } else if backdrop::should_clear_transparent(eff_mat) {
+                self.rt.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
+            } else {
+                self.rt.Clear(Some(&pal.glass_tint));
             }
 
             let fg = pal.fg;
@@ -494,7 +822,21 @@ impl TrayFlyoutState {
             // Icon grid
             for (i, entry) in self.entries.iter().enumerate() {
                 let r = self.cell_rect(i);
-                let is_hov = self.hovered == Some(i);
+                if self.dragging_idx == Some(i) {
+                    // Subtle drop-target placeholder slot while dragging
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect: r,
+                        radiusX: 7.0,
+                        radiusY: 7.0,
+                    };
+                    self.rt.FillRoundedRectangle(&rr, &hover_brush);
+                    if let Ok(slot_border) = self.rt.CreateSolidColorBrush(&border_col, None) {
+                        self.rt.DrawRoundedRectangle(&rr, &slot_border, 1.0, None);
+                    }
+                    continue;
+                }
+
+                let is_hov = self.dragging_idx.is_none() && self.hovered == Some(i);
                 if is_hov {
                     let rr = D2D1_ROUNDED_RECT {
                         rect: r,
@@ -543,6 +885,65 @@ impl TrayFlyoutState {
                         .to_uppercase()
                         .to_string();
                     draw_text(&self.rt, &self.badge_fmt, &ch, r, &fg_brush);
+                }
+            }
+
+            // Floating dragged icon rendered on top of all cells
+            if let Some(drag_i) = self.dragging_idx {
+                if let Some(entry) = self.entries.get(drag_i) {
+                    let cx = self.drag_pos.0.clamp(PAD + 8.0, (w - PAD - 8.0).max(PAD + 8.0));
+                    let cy = self.drag_pos.1.clamp(PAD + 8.0, (h - PAD - 8.0).max(PAD + 8.0));
+                    let pill_half = (CELL_SZ - 4.0) * 0.5;
+                    let pr = D2D_RECT_F {
+                        left: cx - pill_half,
+                        top: cy - pill_half,
+                        right: cx + pill_half,
+                        bottom: cy + pill_half,
+                    };
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect: pr,
+                        radiusX: 7.0,
+                        radiusY: 7.0,
+                    };
+                    self.rt.FillRoundedRectangle(&rr, &hover_brush);
+                    let icon_sz = 20.0_f32;
+                    let ix = cx - icon_sz * 0.5;
+                    let iy = cy - icon_sz * 0.5;
+                    if let Some(Some(bmp)) = self.bitmaps.get(&entry.exe_path) {
+                        let dst = D2D_RECT_F {
+                            left: ix,
+                            top: iy,
+                            right: ix + icon_sz,
+                            bottom: iy + icon_sz,
+                        };
+                        self.rt.DrawBitmap(
+                            bmp,
+                            Some(&dst),
+                            0.95,
+                            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                            None,
+                        );
+                    } else {
+                        let br = D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: ix,
+                                top: iy,
+                                right: ix + icon_sz,
+                                bottom: iy + icon_sz,
+                            },
+                            radiusX: 6.0,
+                            radiusY: 6.0,
+                        };
+                        self.rt.FillRoundedRectangle(&br, &badge_brush);
+                        let ch = entry
+                            .name
+                            .chars()
+                            .next()
+                            .unwrap_or('•')
+                            .to_uppercase()
+                            .to_string();
+                        draw_text(&self.rt, &self.badge_fmt, &ch, pr, &fg_brush);
+                    }
                 }
             }
 
@@ -609,6 +1010,7 @@ unsafe extern "system" fn tray_wndproc(
 ) -> LRESULT {
     match msg {
         WM_ERASEBKGND => return LRESULT(1),
+        WM_NCACTIVATE => return LRESULT(1),
         WM_PAINT => {
             TRAY_STATE.with(|cell| {
                 if let Ok(mut b) = cell.try_borrow_mut() {
@@ -622,10 +1024,48 @@ unsafe extern "system" fn tray_wndproc(
         }
         WM_ACTIVATE => {
             if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
-                let _ = KillTimer(hwnd, TIMER_TRAY_ANIM);
-                tooltip::hide();
-                let _ = ShowWindow(hwnd, SW_HIDE);
+                let keep_open = TRAY_STATE.with(|cell| {
+                    if let Ok(mut b) = cell.try_borrow_mut() {
+                        if let Some(st) = b.as_mut() {
+                            if st.menu_open {
+                                return true;
+                            }
+                            st.pressed_idx = None;
+                            st.dragging_idx = None;
+                        }
+                    }
+                    false
+                });
+                if !keep_open {
+                    let _ = KillTimer(hwnd, TIMER_TRAY_ANIM);
+                    tooltip::hide();
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                    TRAY_STATE.with(|cell| {
+                        if let Ok(mut b) = cell.try_borrow_mut() {
+                            if let Some(st) = b.as_mut() {
+                                let _ = st.rt.Resize(&D2D_SIZE_U {
+                                    width: 1,
+                                    height: 1,
+                                });
+                            }
+                        }
+                    });
+                }
             }
+            return LRESULT(0);
+        }
+        WM_CAPTURECHANGED => {
+            TRAY_STATE.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(st) = b.as_mut() {
+                        if st.pressed_idx.is_some() || st.dragging_idx.is_some() {
+                            st.pressed_idx = None;
+                            st.dragging_idx = None;
+                            st.request_paint();
+                        }
+                    }
+                }
+            });
             return LRESULT(0);
         }
         WM_TIMER => {
@@ -709,6 +1149,32 @@ unsafe extern "system" fn tray_wndproc(
             }
             return LRESULT(0);
         }
+        WM_LBUTTONDOWN => {
+            tooltip::hide();
+            let px = loword(lparam.0 as usize) as f32;
+            let py = hiword(lparam.0 as usize) as f32;
+            let mut captured = false;
+            TRAY_STATE.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(st) = b.as_mut() {
+                        let sc = st.scale();
+                        let dx = px / sc;
+                        let dy = py / sc;
+                        if let Some(idx) = st.hit_test(dx, dy) {
+                            st.pressed_idx = Some(idx);
+                            st.press_pt = (dx, dy);
+                            st.dragging_idx = None;
+                            st.drag_pos = (dx, dy);
+                            captured = true;
+                        }
+                    }
+                }
+            });
+            if captured {
+                SetCapture(hwnd);
+            }
+            return LRESULT(0);
+        }
         WM_MOUSEMOVE => {
             let px = loword(lparam.0 as usize) as f32;
             let py = hiword(lparam.0 as usize) as f32;
@@ -726,7 +1192,32 @@ unsafe extern "system" fn tray_wndproc(
                             st.tracking_mouse = true;
                         }
                         let sc = st.scale();
-                        let next = st.hit_test(px / sc, py / sc);
+                        let dx = px / sc;
+                        let dy = py / sc;
+
+                        if let Some(pressed) = st.pressed_idx {
+                            if st.dragging_idx.is_none() {
+                                let dist = (dx - st.press_pt.0).hypot(dy - st.press_pt.1);
+                                if dist >= DRAG_THRESHOLD_DIP {
+                                    st.dragging_idx = Some(pressed);
+                                    tooltip::hide();
+                                }
+                            }
+                            if let Some(cur_idx) = st.dragging_idx {
+                                st.drag_pos = (dx, dy);
+                                let target = nearest_cell_index(dx, dy, st.entries.len());
+                                if target != cur_idx && cur_idx < st.entries.len() {
+                                    let item = st.entries.remove(cur_idx);
+                                    st.entries.insert(target, item);
+                                    st.dragging_idx = Some(target);
+                                    st.hovered = Some(target);
+                                }
+                                st.request_paint();
+                                return;
+                            }
+                        }
+
+                        let next = st.hit_test(dx, dy);
                         if next != st.hovered {
                             st.hovered = next;
                             st.update_hover_tooltip();
@@ -743,7 +1234,7 @@ unsafe extern "system" fn tray_wndproc(
                 if let Ok(mut b) = cell.try_borrow_mut() {
                     if let Some(st) = b.as_mut() {
                         st.tracking_mouse = false;
-                        if st.hovered.is_some() {
+                        if st.dragging_idx.is_none() && st.hovered.is_some() {
                             st.hovered = None;
                             st.request_paint();
                         }
@@ -753,23 +1244,170 @@ unsafe extern "system" fn tray_wndproc(
             return LRESULT(0);
         }
         WM_LBUTTONUP => {
+            let _ = ReleaseCapture();
             tooltip::hide();
             let px = loword(lparam.0 as usize) as f32;
             let py = hiword(lparam.0 as usize) as f32;
             let mut clicked: Option<TrayEntry> = None;
+            let mut finished_drag: Option<(Vec<TrayEntry>, HWND, u32)> = None;
             TRAY_STATE.with(|cell| {
-                if let Ok(b) = cell.try_borrow() {
-                    if let Some(st) = b.as_ref() {
-                        let sc = st.scale();
-                        if let Some(idx) = st.hit_test(px / sc, py / sc) {
-                            clicked = st.entries.get(idx).cloned();
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(st) = b.as_mut() {
+                        let was_dragging = st.dragging_idx.is_some();
+                        st.pressed_idx = None;
+                        st.dragging_idx = None;
+                        if was_dragging {
+                            finished_drag = Some((
+                                st.entries.clone(),
+                                st.main_hwnd,
+                                st.order_saved_msg,
+                            ));
+                            st.request_paint();
+                        } else {
+                            let sc = st.scale();
+                            if let Some(idx) = st.hit_test(px / sc, py / sc) {
+                                clicked = st.entries.get(idx).cloned();
+                            }
                         }
                     }
                 }
             });
+            if let Some((entries, main_hwnd, msg)) = finished_drag {
+                persist_tray_order(&entries, main_hwnd, msg);
+                return LRESULT(0);
+            }
             let _ = ShowWindow(hwnd, SW_HIDE);
             if let Some(entry) = clicked {
                 activate_tray_entry(&entry);
+            }
+            return LRESULT(0);
+        }
+        WM_RBUTTONUP => {
+            tooltip::hide();
+            let px = loword(lparam.0 as usize) as f32;
+            let py = hiword(lparam.0 as usize) as f32;
+            let mut target_ctx: Option<(usize, TrayEntry, usize, HWND, u32)> = None;
+            TRAY_STATE.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(st) = b.as_mut() {
+                        st.pressed_idx = None;
+                        st.dragging_idx = None;
+                        let sc = st.scale();
+                        if let Some(idx) = st.hit_test(px / sc, py / sc) {
+                            if let Some(entry) = st.entries.get(idx).cloned() {
+                                target_ctx = Some((
+                                    idx,
+                                    entry,
+                                    st.entries.len(),
+                                    st.main_hwnd,
+                                    st.order_saved_msg,
+                                ));
+                            }
+                        }
+                    }
+                }
+            });
+
+            if let Some((idx, entry, total, main_hwnd, order_msg)) = target_ctx {
+                // Hybrid step 1: try triggering the app's native Windows tray menu
+                if try_open_native_tray_menu(&entry) {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                    return LRESULT(0);
+                }
+
+                // Hybrid step 2: reliable TinyBar context menu fallback
+                let has_custom_order = !Config::load().tray_order.is_empty();
+                TRAY_STATE.with(|cell| {
+                    if let Ok(mut b) = cell.try_borrow_mut() {
+                        if let Some(st) = b.as_mut() {
+                            st.menu_open = true;
+                        }
+                    }
+                });
+
+                let action = show_tray_context_menu(hwnd, &entry, idx, total, has_custom_order);
+
+                TRAY_STATE.with(|cell| {
+                    if let Ok(mut b) = cell.try_borrow_mut() {
+                        if let Some(st) = b.as_mut() {
+                            st.menu_open = false;
+                        }
+                    }
+                });
+
+                match action {
+                    TrayMenuAction::None => {}
+                    TrayMenuAction::Open => {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                        activate_tray_entry(&entry);
+                    }
+                    TrayMenuAction::OpenFolder => {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                        open_file_location(&entry.exe_path);
+                    }
+                    TrayMenuAction::MoveFirst => {
+                        let mut to_save = None;
+                        TRAY_STATE.with(|cell| {
+                            if let Ok(mut b) = cell.try_borrow_mut() {
+                                if let Some(st) = b.as_mut() {
+                                    if idx > 0 && idx < st.entries.len() {
+                                        let item = st.entries.remove(idx);
+                                        st.entries.insert(0, item);
+                                        st.hovered = Some(0);
+                                        to_save = Some(st.entries.clone());
+                                        st.request_paint();
+                                    }
+                                }
+                            }
+                        });
+                        if let Some(entries) = to_save {
+                            persist_tray_order(&entries, main_hwnd, order_msg);
+                        }
+                    }
+                    TrayMenuAction::MoveLast => {
+                        let mut to_save = None;
+                        TRAY_STATE.with(|cell| {
+                            if let Ok(mut b) = cell.try_borrow_mut() {
+                                if let Some(st) = b.as_mut() {
+                                    if idx + 1 < st.entries.len() {
+                                        let item = st.entries.remove(idx);
+                                        st.entries.push(item);
+                                        st.hovered = Some(st.entries.len() - 1);
+                                        to_save = Some(st.entries.clone());
+                                        st.request_paint();
+                                    }
+                                }
+                            }
+                        });
+                        if let Some(entries) = to_save {
+                            persist_tray_order(&entries, main_hwnd, order_msg);
+                        }
+                    }
+                    TrayMenuAction::ResetOrder => {
+                        clear_tray_order(main_hwnd, order_msg);
+                        TRAY_STATE.with(|cell| {
+                            if let Ok(mut b) = cell.try_borrow_mut() {
+                                if let Some(st) = b.as_mut() {
+                                    sort_tray_entries(&mut st.entries, &[]);
+                                    st.hovered = None;
+                                    st.request_paint();
+                                }
+                            }
+                        });
+                    }
+                    TrayMenuAction::CloseWindow => {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                        close_tray_entry_windows(entry.pid);
+                    }
+                    TrayMenuAction::KillProcess => {
+                        terminate_tray_entry(entry.pid);
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                    }
+                    TrayMenuAction::WinTraySettings => {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                        open_uri("ms-settings:taskbar");
+                    }
+                }
             }
             return LRESULT(0);
         }
@@ -816,7 +1454,7 @@ fn ensure_initialized(material: BackdropMaterial, glass_opacity: u8, dark: bool)
         };
 
         let dpi = (GetDpiForWindow(hwnd) as f32).max(96.0);
-        backdrop::apply_backdrop(hwnd, material, BarMode::Floating, dark, glass_opacity);
+        backdrop::apply_popup_backdrop(hwnd, material, BarMode::Floating, dark, glass_opacity);
 
         let Ok(d2d): windows::core::Result<ID2D1Factory> =
             D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
@@ -889,6 +1527,8 @@ fn ensure_initialized(material: BackdropMaterial, glass_opacity: u8, dark: bool)
         TRAY_STATE.with(|cell| {
             *cell.borrow_mut() = Some(TrayFlyoutState {
                 hwnd,
+                main_hwnd: HWND::default(),
+                order_saved_msg: 0,
                 dpi,
                 material,
                 glass_opacity,
@@ -902,6 +1542,11 @@ fn ensure_initialized(material: BackdropMaterial, glass_opacity: u8, dark: bool)
                 bitmaps: HashMap::new(),
                 hovered: None,
                 tracking_mouse: false,
+                menu_open: false,
+                pressed_idx: None,
+                press_pt: (0.0, 0.0),
+                dragging_idx: None,
+                drag_pos: (0.0, 0.0),
                 win_x: 0,
                 win_y: 0,
                 dip_w: 180.0,
@@ -931,7 +1576,7 @@ pub fn sync_theme(material: BackdropMaterial, glass_opacity: u8, dark: bool) {
                 st.material = material;
                 st.glass_opacity = glass_opacity;
                 st.dark = dark;
-                backdrop::apply_backdrop(st.hwnd, material, BarMode::Floating, dark, glass_opacity);
+                backdrop::apply_popup_backdrop(st.hwnd, material, BarMode::Floating, dark, glass_opacity);
                 st.request_paint();
             }
         }
@@ -945,6 +1590,8 @@ pub fn count_active_tray_apps() -> usize {
 
 /// Toggles the glass System Tray icon grid flyout with hover tooltips right above `^`.
 pub fn toggle_system_tray(
+    main_hwnd: HWND,
+    order_saved_msg: u32,
     anchor_x: i32,
     bar_top_y: i32,
     material: BackdropMaterial,
@@ -958,6 +1605,8 @@ pub fn toggle_system_tray(
             return None;
         };
         let st = b.as_mut()?;
+        st.main_hwnd = main_hwnd;
+        st.order_saved_msg = order_saved_msg;
         unsafe {
             if IsWindowVisible(st.hwnd).as_bool() {
                 let _ = ShowWindow(st.hwnd, SW_HIDE);
@@ -971,6 +1620,9 @@ pub fn toggle_system_tray(
             st.bitmaps
                 .retain(|k, _| active_paths.contains(k.as_str()));
             st.hovered = None;
+            st.pressed_idx = None;
+            st.dragging_idx = None;
+            st.menu_open = false;
             st.material = material;
             st.glass_opacity = glass_opacity;
             st.dark = dark;
@@ -1012,7 +1664,7 @@ pub fn toggle_system_tray(
                 height: px_h as u32,
             });
 
-            backdrop::apply_backdrop(st.hwnd, material, BarMode::Floating, dark, glass_opacity);
+            backdrop::apply_popup_backdrop(st.hwnd, material, BarMode::Floating, dark, glass_opacity);
 
             let screen_w = GetSystemMetrics(SM_CXSCREEN);
             let screen_h = GetSystemMetrics(SM_CYSCREEN);
@@ -1050,5 +1702,38 @@ mod tests {
         assert_eq!(p, "C:\\Program Files\\Argus\\argus.exe");
         assert_eq!(clean_tooltip("\u{202A}Spotify\u{202C}\nPlaying", "C:\\Spotify.exe"), "Spotify");
         assert_eq!(clean_tooltip("", "C:\\Tools\\PowerToys.exe"), "PowerToys");
+    }
+
+    #[test]
+    fn test_sort_and_merge_tray_order() {
+        let mut entries = vec![
+            TrayEntry { name: "Alpha".into(), exe_path: "C:\\a.exe".into(), pid: 1 },
+            TrayEntry { name: "Beta".into(), exe_path: "C:\\b.exe".into(), pid: 2 },
+            TrayEntry { name: "Gamma".into(), exe_path: "C:\\c.exe".into(), pid: 3 },
+        ];
+        let saved = vec!["c:\\c.exe".to_string(), "c:\\a.exe".to_string()];
+        sort_tray_entries(&mut entries, &saved);
+        assert_eq!(entries[0].name, "Gamma");
+        assert_eq!(entries[1].name, "Alpha");
+        assert_eq!(entries[2].name, "Beta");
+
+        let merged = merge_tray_order(&["c:\\closed.exe".to_string(), "c:\\a.exe".to_string()], &entries);
+        assert_eq!(
+            merged,
+            vec![
+                "c:\\c.exe".to_string(),
+                "c:\\a.exe".to_string(),
+                "c:\\b.exe".to_string(),
+                "c:\\closed.exe".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_nearest_cell_index() {
+        assert_eq!(nearest_cell_index(PAD + 5.0, PAD + 5.0, 6), 0);
+        assert_eq!(nearest_cell_index(PAD + CELL_SZ + 5.0, PAD + 5.0, 6), 1);
+        assert_eq!(nearest_cell_index(PAD + 5.0, PAD + CELL_SZ + 5.0, 6), 4);
+        assert_eq!(nearest_cell_index(999.0, 999.0, 6), 5);
     }
 }

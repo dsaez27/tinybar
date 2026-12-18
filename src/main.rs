@@ -7,6 +7,7 @@ mod config;
 mod icons;
 mod layout;
 mod menu;
+mod preview;
 mod renderer;
 mod settings_ui;
 mod start_menu;
@@ -24,10 +25,11 @@ use std::time::Instant;
 
 use windows::core::w;
 use windows::Win32::Foundation::{
-    GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WPARAM,
+    GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, InvalidateRect, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MonitorFromWindow, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -37,9 +39,9 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, SendInput, TrackMouseEvent, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
-    KEYEVENTF_KEYUP, TME_LEAVE, TRACKMOUSEEVENT, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_RWIN,
-    VK_SPACE,
+    GetAsyncKeyState, ReleaseCapture, SendInput, SetCapture, TrackMouseEvent, INPUT, INPUT_0,
+    INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, TME_LEAVE, TRACKMOUSEEVENT, VIRTUAL_KEY,
+    VK_CONTROL, VK_LWIN, VK_RWIN, VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
@@ -47,12 +49,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterClassExW, SetTimer, SetWindowPos, SetWindowsHookExW, TranslateMessage,
     UnhookWindowsHookEx, CS_HREDRAW, CS_VREDRAW, EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY,
     EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, HHOOK, HWND_TOPMOST,
-    IDC_ARROW, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOSIZE,
-    SWP_SHOWWINDOW, WH_KEYBOARD_LL, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLOSE, WM_DESTROY,
-    WM_DISPLAYCHANGE, WM_ENDSESSION, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONUP,
-    WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_PAINT, WM_RBUTTONUP,
-    WM_SETTINGCHANGE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    IDC_ARROW, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE,
+    SWP_NOSIZE, SWP_SHOWWINDOW, WH_KEYBOARD_LL, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCACTIVATE, WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SYSKEYDOWN,
+    WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP, WS_VISIBLE,
 };
 
 use config::{Config, PinnedApp};
@@ -97,11 +100,14 @@ const WM_REFRESH_WINDOWS: u32 = WM_APP + 2;
 const WM_TOGGLE_START: u32 = WM_APP + 3;
 const WM_CONFIG_UPDATED: u32 = WM_APP + 4;
 const WM_OPEN_SETTINGS: u32 = WM_APP + 5;
+const WM_TRAY_ORDER_SAVED: u32 = WM_APP + 6;
 const LLKHF_ALTDOWN_BIT: u32 = 0x20;
 const TIMER_STATUS_ID: usize = 1;
 const TIMER_ANIM_ID: usize = 2;
 const TIMER_AUTOHIDE_ID: usize = 3;
 const TIMER_REFRESH_ID: usize = 4;
+const TIMER_PREVIEW_ID: usize = 5;
+const APP_DRAG_THRESHOLD_DIP: f32 = 6.0;
 const VK_MASK_KEY: u16 = 0xE8; // Unassigned virtual key to suppress native Start on solo Win tap
 
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -128,6 +134,10 @@ struct AppState {
     win_h_dip: f32,
     hovered: Option<ElementKind>,
     tracking_mouse: bool,
+    pressed_app: Option<usize>,
+    press_x_dip: f32,
+    dragging_app: Option<usize>,
+    active_monitor: RECT,
     status_ticks: u32,
     anim: BarAnimState,
     anim_running: bool,
@@ -195,12 +205,35 @@ impl AppState {
     fn update_hover_tooltip(&self) {
         let Some(kind) = self.hovered else {
             tooltip::hide();
+            unsafe {
+                let _ = KillTimer(self.hwnd, TIMER_PREVIEW_ID);
+            }
+            if !preview::is_cursor_inside() {
+                preview::hide();
+            }
             return;
         };
         let Some(item) = self.layout.items.iter().find(|i| i.kind == kind) else {
             tooltip::hide();
             return;
         };
+
+        // If hovering a running app, schedule a live DWM window thumbnail preview (260ms)
+        if let ElementKind::App(idx) = kind {
+            if let Some(app) = self.apps.get(idx) {
+                if app.hwnd.is_some() {
+                    tooltip::hide();
+                    unsafe {
+                        SetTimer(self.hwnd, TIMER_PREVIEW_ID, 260, None);
+                    }
+                    return;
+                }
+            }
+        }
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_PREVIEW_ID);
+        }
+        preview::hide();
         let label = match kind {
             ElementKind::Start => "Inicio".to_string(),
             ElementKind::App(idx) => {
@@ -265,6 +298,7 @@ impl AppState {
 
     fn apply_theme_and_backdrop(&mut self) {
         self.dark = backdrop::is_dark_mode();
+        backdrop::set_blur_level(self.cfg.blur_level);
         backdrop::apply_backdrop(
             self.hwnd,
             self.cfg.material,
@@ -315,6 +349,7 @@ impl AppState {
             self.cfg.compact_width,
             self.cfg.auto_hide,
             hide_offset,
+            self.active_monitor,
         );
 
         let size_changed = w_px != self.win_w_px || new_h_px != self.win_h_px;
@@ -395,9 +430,9 @@ impl AppState {
         if !self.cfg.auto_hide {
             return;
         }
-        // Never hide while System Tray, Calendar, or Context Menu is open.
+        // Never hide while System Tray, Calendar, Preview, or Context Menu is open.
         // (The command palette is independent: the bar may hide behind it.)
-        if self.menu_open || tray::is_open() || calendar::is_open() {
+        if self.menu_open || tray::is_open() || calendar::is_open() || preview::is_open() {
             self.mouse_away_since = None;
             if self.bar_hidden {
                 self.bar_hidden = false;
@@ -409,6 +444,21 @@ impl AppState {
         let mut pt = POINT::default();
         unsafe {
             let _ = GetCursorPos(&mut pt);
+            let hmon_cursor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+            let mut mi_cur = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(hmon_cursor, &mut mi_cur).as_bool() {
+                let c = mi_cur.rcMonitor;
+                let near_cursor_bottom = pt.y >= c.bottom - 6 && pt.x >= c.left && pt.x <= c.right;
+                if near_cursor_bottom && c != self.active_monitor {
+                    // Multi-monitor follow (macOS Dock style): move bar to the monitor whose bottom edge was touched
+                    self.active_monitor = c;
+                    self.relayout_and_reposition();
+                }
+            }
+
             let hmon = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
             let mut mi = MONITORINFO {
                 cbSize: size_of::<MONITORINFO>() as u32,
@@ -497,13 +547,20 @@ impl AppState {
                 self.cfg.material = mat;
                 self.apply_theme_and_backdrop();
             }
+            MenuAction::SetBlur(blur) => {
+                self.cfg.blur_level = blur;
+                if self.cfg.material != config::BackdropMaterial::Glass {
+                    self.cfg.material = config::BackdropMaterial::Glass;
+                }
+                self.apply_theme_and_backdrop();
+            }
+            MenuAction::SetOpacity(op) => {
+                self.cfg.glass_opacity = op.min(100);
+                self.apply_theme_and_backdrop();
+            }
             MenuAction::SetMode(mode) => {
                 self.cfg.mode = mode;
                 self.apply_theme_and_backdrop();
-                self.relayout_and_reposition();
-            }
-            MenuAction::SetHeight(h) => {
-                self.cfg.height = h;
                 self.relayout_and_reposition();
             }
             MenuAction::ToggleCompactWidth => {
@@ -513,20 +570,6 @@ impl AppState {
             MenuAction::ToggleAutoHide => {
                 self.cfg.auto_hide = !self.cfg.auto_hide;
                 self.sync_autohide_timer();
-                self.relayout_and_reposition();
-            }
-            MenuAction::ToggleModule(name) => {
-                match name {
-                    "start" => self.cfg.modules.start = !self.cfg.modules.start,
-                    "apps" => self.cfg.modules.apps = !self.cfg.modules.apps,
-                    "system_tray" => self.cfg.modules.system_tray = !self.cfg.modules.system_tray,
-                    "volume" => self.cfg.modules.volume = !self.cfg.modules.volume,
-                    "network" => self.cfg.modules.network = !self.cfg.modules.network,
-                    "battery" => self.cfg.modules.battery = !self.cfg.modules.battery,
-                    "clock" => self.cfg.modules.clock = !self.cfg.modules.clock,
-                    "show_desktop" => self.cfg.modules.show_desktop = !self.cfg.modules.show_desktop,
-                    _ => {}
-                }
                 self.relayout_and_reposition();
             }
             MenuAction::PinOrUnpinApp(idx) => {
@@ -911,6 +954,16 @@ unsafe extern "system" fn wndproc(
             });
             return LRESULT(0);
         }
+        WM_TRAY_ORDER_SAVED => {
+            STATE.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(st) = b.as_mut() {
+                        st.cfg.tray_order = Config::load().tray_order;
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
         WM_TIMER => {
             if wparam.0 == TIMER_STATUS_ID {
                 STATE.with(|cell| {
@@ -946,7 +999,92 @@ unsafe extern "system" fn wndproc(
                         }
                     }
                 });
+            } else if wparam.0 == TIMER_PREVIEW_ID {
+                let _ = KillTimer(hwnd, TIMER_PREVIEW_ID);
+                let mut preview_req: Option<(
+                    HWND,
+                    String,
+                    i32,
+                    i32,
+                    config::BackdropMaterial,
+                    u8,
+                    bool,
+                )> = None;
+                STATE.with(|cell| {
+                    if let Ok(b) = cell.try_borrow() {
+                        if let Some(st) = b.as_ref() {
+                            if st.dragging_app.is_none() && !st.menu_open {
+                                if let Some(ElementKind::App(idx)) = st.hovered {
+                                    if let (Some(app), Some(item)) = (
+                                        st.apps.get(idx),
+                                        st.layout
+                                            .items
+                                            .iter()
+                                            .find(|i| i.kind == ElementKind::App(idx)),
+                                    ) {
+                                        if let Some(target_hwnd) = app.hwnd {
+                                            let sc = st.scale();
+                                            let cx = st.win_x
+                                                + ((item.x + item.width * 0.5) * sc).round()
+                                                    as i32;
+                                            preview_req = Some((
+                                                target_hwnd,
+                                                clean_app_display_name(app),
+                                                cx,
+                                                st.win_y,
+                                                st.cfg.material,
+                                                st.cfg.glass_opacity,
+                                                st.dark,
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+                if let Some((target_hwnd, title, cx, top_y, mat, op, dark)) = preview_req {
+                    preview::show(target_hwnd, &title, cx, top_y, mat, op, dark);
+                }
             }
+            return LRESULT(0);
+        }
+        WM_LBUTTONDOWN => {
+            tooltip::hide();
+            preview::hide();
+            let _ = KillTimer(hwnd, TIMER_PREVIEW_ID);
+            let px = loword(lparam.0 as usize) as f32;
+            let py = hiword(lparam.0 as usize) as f32;
+            let mut captured = false;
+            STATE.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(st) = b.as_mut() {
+                        let sc = st.scale();
+                        let dx = px / sc;
+                        let dy = py / sc;
+                        if let Some(ElementKind::App(idx)) = hit_test(&st.layout, dx, dy) {
+                            st.pressed_app = Some(idx);
+                            st.press_x_dip = dx;
+                            st.dragging_app = None;
+                            captured = true;
+                        }
+                    }
+                }
+            });
+            if captured {
+                SetCapture(hwnd);
+            }
+            return LRESULT(0);
+        }
+        WM_CAPTURECHANGED => {
+            STATE.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(st) = b.as_mut() {
+                        st.pressed_app = None;
+                        st.dragging_app = None;
+                    }
+                }
+            });
             return LRESULT(0);
         }
         WM_MOUSEMOVE => {
@@ -966,7 +1104,66 @@ unsafe extern "system" fn wndproc(
                             st.tracking_mouse = true;
                         }
                         let sc = st.scale();
-                        let next = hit_test(&st.layout, px / sc, py / sc);
+                        let dx = px / sc;
+                        let dy = py / sc;
+
+                        if let Some(pressed) = st.pressed_app {
+                            if st.dragging_app.is_none()
+                                && (dx - st.press_x_dip).abs() >= APP_DRAG_THRESHOLD_DIP
+                            {
+                                st.dragging_app = Some(pressed);
+                                tooltip::hide();
+                                preview::hide();
+                            }
+                            if let Some(cur_idx) = st.dragging_app {
+                                // Find closest App slot horizontally
+                                let target_idx = st
+                                    .layout
+                                    .items
+                                    .iter()
+                                    .filter_map(|it| match it.kind {
+                                        ElementKind::App(i) => {
+                                            let center = it.x + it.width * 0.5;
+                                            Some((i, (dx - center).abs()))
+                                        }
+                                        _ => None,
+                                    })
+                                    .min_by(|a, b| a.1.total_cmp(&b.1))
+                                    .map(|(i, _)| i);
+
+                                if let Some(ti) = target_idx {
+                                    if ti != cur_idx
+                                        && cur_idx < st.apps.len()
+                                        && ti < st.apps.len()
+                                        && st.apps[cur_idx].is_pinned == st.apps[ti].is_pinned
+                                    {
+                                        let from_key = st.apps[cur_idx].icon_key.clone();
+                                        let to_key = st.apps[ti].icon_key.clone();
+                                        let is_pinned = st.apps[cur_idx].is_pinned;
+                                        let moved = st.apps.remove(cur_idx);
+                                        st.apps.insert(ti, moved);
+                                        if is_pinned {
+                                            if cur_idx < st.cfg.pinned.len()
+                                                && ti < st.cfg.pinned.len()
+                                            {
+                                                let pm = st.cfg.pinned.remove(cur_idx);
+                                                st.cfg.pinned.insert(ti, pm);
+                                            }
+                                        } else {
+                                            windows_track::reorder_unpinned(&from_key, &to_key);
+                                        }
+                                        st.dragging_app = Some(ti);
+                                        st.hovered = Some(ElementKind::App(ti));
+                                        st.relayout_and_reposition();
+                                        st.start_anim();
+                                        st.request_paint();
+                                    }
+                                }
+                                return;
+                            }
+                        }
+
+                        let next = hit_test(&st.layout, dx, dy);
                         if next != st.hovered {
                             st.hovered = next;
                             st.update_hover_tooltip();
@@ -980,11 +1177,15 @@ unsafe extern "system" fn wndproc(
         }
         WM_MOUSELEAVE => {
             tooltip::hide();
+            let _ = KillTimer(hwnd, TIMER_PREVIEW_ID);
+            if !preview::is_cursor_inside() {
+                preview::hide();
+            }
             STATE.with(|cell| {
                 if let Ok(mut b) = cell.try_borrow_mut() {
                     if let Some(st) = b.as_mut() {
                         st.tracking_mouse = false;
-                        if st.hovered.is_some() {
+                        if st.dragging_app.is_none() && st.hovered.is_some() {
                             st.hovered = None;
                             st.start_anim();
                             st.request_paint();
@@ -995,9 +1196,30 @@ unsafe extern "system" fn wndproc(
             return LRESULT(0);
         }
         WM_LBUTTONUP => {
+            let _ = ReleaseCapture();
             tooltip::hide();
+            preview::hide();
+            let _ = KillTimer(hwnd, TIMER_PREVIEW_ID);
             let px = loword(lparam.0 as usize) as f32;
             let py = hiword(lparam.0 as usize) as f32;
+
+            let was_dragging = STATE.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(st) = b.as_mut() {
+                        let dragged = st.dragging_app.is_some();
+                        st.pressed_app = None;
+                        st.dragging_app = None;
+                        if dragged {
+                            let _ = st.cfg.save();
+                            return true;
+                        }
+                    }
+                }
+                false
+            });
+            if was_dragging {
+                return LRESULT(0);
+            }
             let mut tray_info: Option<(i32, i32, config::BackdropMaterial, u8, bool)> = None;
             let mut cal_info: Option<CalToggleInfo> = None;
             let mut start_info: Option<StartToggleInfo> = None;
@@ -1062,7 +1284,7 @@ unsafe extern "system" fn wndproc(
                 }
                 Some(ElementKind::SystemTray) => {
                     if let Some((ax, bar_y, mat, op, dark)) = tray_info {
-                        toggle_system_tray(ax, bar_y, mat, op, dark);
+                        toggle_system_tray(hwnd, WM_TRAY_ORDER_SAVED, ax, bar_y, mat, op, dark);
                     }
                 }
                 Some(ElementKind::Volume) => {
@@ -1295,6 +1517,7 @@ fn main() {
 
         let dpi = (GetDpiForWindow(hwnd) as f32).max(96.0);
         let dark = backdrop::is_dark_mode();
+        backdrop::set_blur_level(cfg.blur_level);
         backdrop::apply_backdrop(hwnd, cfg.material, cfg.mode, dark, cfg.glass_opacity);
 
         if cfg.replace_native_taskbar {
@@ -1339,6 +1562,15 @@ fn main() {
             win_h_dip: init_h as f32,
             hovered: None,
             tracking_mouse: false,
+            pressed_app: None,
+            press_x_dip: 0.0,
+            dragging_app: None,
+            active_monitor: RECT {
+                left: 0,
+                top: 0,
+                right: GetSystemMetrics(SM_CXSCREEN),
+                bottom: GetSystemMetrics(SM_CYSCREEN),
+            },
             status_ticks: 0,
             anim: BarAnimState::default(),
             anim_running: false,

@@ -1,0 +1,589 @@
+use std::cell::RefCell;
+use std::mem::size_of;
+
+use windows::core::w;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
+};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
+    D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
+    D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
+    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_MEDIUM,
+    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_WORD_WRAPPING_NO_WRAP,
+};
+use windows::Win32::Graphics::Dwm::{
+    DwmQueryThumbnailSourceSize, DwmRegisterThumbnail, DwmUnregisterThumbnail,
+    DwmUpdateThumbnailProperties, DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY,
+    DWM_TNP_RECTDESTINATION, DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Gdi::{InvalidateRect, ValidateRect};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetSystemMetrics, GetWindowRect,
+    IsIconic, IsWindow, IsWindowVisible, LoadCursorW, PostMessageW, RegisterClassExW,
+    SetForegroundWindow, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW,
+    SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW,
+    WM_CLOSE, WM_ERASEBKGND, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCACTIVATE, WM_PAINT, WNDCLASSEXW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+};
+
+use crate::backdrop;
+use crate::config::{AccentPreset, BackdropMaterial, BarMode};
+use crate::theme::{palette, rgba};
+
+const WM_MOUSELEAVE: u32 = 0x02A3;
+const HEADER_H: f32 = 28.0;
+const PAD: f32 = 8.0;
+const MAX_THUMB_W: f32 = 224.0;
+const MAX_THUMB_H: f32 = 132.0;
+
+struct PreviewState {
+    hwnd: HWND,
+    dpi: f32,
+    material: BackdropMaterial,
+    glass_opacity: u8,
+    dark: bool,
+    target_hwnd: HWND,
+    title: String,
+    hthumb: isize,
+    dip_w: f32,
+    dip_h: f32,
+    close_hovered: bool,
+    tracking_mouse: bool,
+    _d2d: ID2D1Factory,
+    _dwrite: IDWriteFactory,
+    rt: ID2D1HwndRenderTarget,
+    title_fmt: IDWriteTextFormat,
+    icon_fmt: IDWriteTextFormat,
+}
+
+thread_local! {
+    static PREVIEW_STATE: RefCell<Option<PreviewState>> = const { RefCell::new(None) };
+}
+
+fn loword(val: usize) -> i16 {
+    (val & 0xFFFF) as i16
+}
+
+fn hiword(val: usize) -> i16 {
+    ((val >> 16) & 0xFFFF) as i16
+}
+
+unsafe fn draw_text(
+    rt: &ID2D1HwndRenderTarget,
+    fmt: &IDWriteTextFormat,
+    text: &str,
+    rect: D2D_RECT_F,
+    brush: &ID2D1SolidColorBrush,
+) {
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    rt.DrawText(
+        &wide,
+        fmt,
+        &rect,
+        brush,
+        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+        DWRITE_MEASURING_MODE_NATURAL,
+    );
+}
+
+impl PreviewState {
+    fn scale(&self) -> f32 {
+        (self.dpi / 96.0).max(1.0)
+    }
+
+    fn close_rect(&self) -> D2D_RECT_F {
+        D2D_RECT_F {
+            left: self.dip_w - 28.0,
+            top: 4.0,
+            right: self.dip_w - 6.0,
+            bottom: HEADER_H - 2.0,
+        }
+    }
+
+    fn unregister_thumb(&mut self) {
+        if self.hthumb != 0 {
+            unsafe {
+                let _ = DwmUnregisterThumbnail(self.hthumb);
+            }
+            self.hthumb = 0;
+        }
+    }
+
+    fn paint(&mut self) {
+        let (eff_mat, eff_op) = backdrop::popup_backdrop_params(self.material, self.glass_opacity);
+        let pal = palette(AccentPreset::Monochrome, self.dark, eff_op);
+        let w = self.dip_w;
+        let h = self.dip_h;
+
+        unsafe {
+            self.rt.BeginDraw();
+            if eff_mat == BackdropMaterial::Solid {
+                self.rt.Clear(Some(&pal.solid_bg));
+            } else if backdrop::should_clear_transparent(eff_mat) {
+                self.rt.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
+            } else {
+                self.rt.Clear(Some(&pal.glass_tint));
+            }
+
+            let Ok(fg_b) = self.rt.CreateSolidColorBrush(&pal.fg, None) else {
+                let _ = self.rt.EndDraw(None, None);
+                return;
+            };
+            let Ok(border_b) = self.rt.CreateSolidColorBrush(&pal.border, None) else {
+                let _ = self.rt.EndDraw(None, None);
+                return;
+            };
+            let Ok(danger_b) = self.rt.CreateSolidColorBrush(&pal.danger_hover, None) else {
+                let _ = self.rt.EndDraw(None, None);
+                return;
+            };
+
+            let outer = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: 0.5,
+                    top: 0.5,
+                    right: w - 0.5,
+                    bottom: h - 0.5,
+                },
+                radiusX: 8.0,
+                radiusY: 8.0,
+            };
+            self.rt.DrawRoundedRectangle(&outer, &border_b, 1.0, None);
+
+            draw_text(
+                &self.rt,
+                &self.title_fmt,
+                &self.title,
+                D2D_RECT_F {
+                    left: PAD + 2.0,
+                    top: 2.0,
+                    right: w - 32.0,
+                    bottom: HEADER_H,
+                },
+                &fg_b,
+            );
+
+            let cr = self.close_rect();
+            if self.close_hovered {
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: cr,
+                    radiusX: 5.0,
+                    radiusY: 5.0,
+                };
+                self.rt.FillRoundedRectangle(&rr, &danger_b);
+            }
+            draw_text(&self.rt, &self.icon_fmt, "\u{E8BB}", cr, &fg_b);
+
+            let _ = self.rt.EndDraw(None, None);
+        }
+    }
+}
+
+unsafe extern "system" fn preview_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_NCACTIVATE => return LRESULT(1),
+        WM_PAINT => {
+            PREVIEW_STATE.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(st) = b.as_mut() {
+                        st.paint();
+                    }
+                }
+            });
+            let _ = ValidateRect(hwnd, None);
+            return LRESULT(0);
+        }
+        WM_MOUSEMOVE => {
+            let px = loword(lparam.0 as usize) as f32;
+            let py = hiword(lparam.0 as usize) as f32;
+            PREVIEW_STATE.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(st) = b.as_mut() {
+                        if !st.tracking_mouse {
+                            let mut tme = TRACKMOUSEEVENT {
+                                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                                dwFlags: TME_LEAVE,
+                                hwndTrack: hwnd,
+                                dwHoverTime: 0,
+                            };
+                            let _ = TrackMouseEvent(&mut tme);
+                            st.tracking_mouse = true;
+                        }
+                        let sc = st.scale();
+                        let dx = px / sc;
+                        let dy = py / sc;
+                        let cr = st.close_rect();
+                        let hov =
+                            dx >= cr.left && dx <= cr.right && dy >= cr.top && dy <= cr.bottom;
+                        if hov != st.close_hovered {
+                            st.close_hovered = hov;
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_MOUSELEAVE => {
+            PREVIEW_STATE.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(st) = b.as_mut() {
+                        st.tracking_mouse = false;
+                        st.close_hovered = false;
+                    }
+                }
+            });
+            hide();
+            return LRESULT(0);
+        }
+        WM_LBUTTONUP => {
+            let px = loword(lparam.0 as usize) as f32;
+            let py = hiword(lparam.0 as usize) as f32;
+            let mut action: Option<(HWND, bool)> = None;
+            PREVIEW_STATE.with(|cell| {
+                if let Ok(b) = cell.try_borrow() {
+                    if let Some(st) = b.as_ref() {
+                        let sc = st.scale();
+                        let dx = px / sc;
+                        let dy = py / sc;
+                        let cr = st.close_rect();
+                        let is_close =
+                            dx >= cr.left && dx <= cr.right && dy >= cr.top && dy <= cr.bottom;
+                        action = Some((st.target_hwnd, is_close));
+                    }
+                }
+            });
+            hide();
+            if let Some((target, is_close)) = action {
+                if IsWindow(target).as_bool() {
+                    if is_close {
+                        let _ = PostMessageW(target, WM_CLOSE, WPARAM(0), LPARAM(0));
+                    } else {
+                        if IsIconic(target).as_bool() {
+                            let _ = ShowWindow(target, SW_RESTORE);
+                        } else {
+                            let _ = ShowWindow(target, SW_SHOW);
+                        }
+                        let _ = SetForegroundWindow(target);
+                    }
+                }
+            }
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+fn ensure_init(material: BackdropMaterial, glass_opacity: u8, dark: bool) {
+    if PREVIEW_STATE.with(|c| c.borrow().is_some()) {
+        return;
+    }
+    unsafe {
+        let hinstance = GetModuleHandleW(None).unwrap_or_default();
+        let class_name = w!("TinyPreviewClass");
+        let wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(preview_wndproc),
+            hInstance: hinstance.into(),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            lpszClassName: class_name,
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+
+        let Ok(hwnd) = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+            class_name,
+            w!("TinyPreview"),
+            WS_POPUP,
+            0,
+            0,
+            240,
+            160,
+            None,
+            None,
+            hinstance,
+            None,
+        ) else {
+            return;
+        };
+
+        let dpi = (GetDpiForWindow(hwnd) as f32).max(96.0);
+        backdrop::apply_popup_backdrop(hwnd, material, BarMode::Floating, dark, glass_opacity);
+
+        let Ok(d2d): windows::core::Result<ID2D1Factory> =
+            D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
+        else {
+            let _ = DestroyWindow(hwnd);
+            return;
+        };
+        let Ok(dwrite): windows::core::Result<IDWriteFactory> =
+            DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
+        else {
+            let _ = DestroyWindow(hwnd);
+            return;
+        };
+
+        let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+            r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: dpi,
+            dpiY: dpi,
+            ..Default::default()
+        };
+        let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+            hwnd,
+            pixelSize: D2D_SIZE_U {
+                width: 1,
+                height: 1,
+            },
+            presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+        };
+        let Ok(rt) = d2d.CreateHwndRenderTarget(&rt_props, &hwnd_props) else {
+            let _ = DestroyWindow(hwnd);
+            return;
+        };
+        rt.SetDpi(dpi, dpi);
+        rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+
+        let Ok(title_fmt) = dwrite.CreateTextFormat(
+            w!("Segoe UI Variable Text"),
+            None,
+            DWRITE_FONT_WEIGHT_MEDIUM,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            11.5,
+            w!(""),
+        ) else {
+            let _ = DestroyWindow(hwnd);
+            return;
+        };
+        let _ = title_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        let _ = title_fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        let _ = title_fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+
+        let Ok(icon_fmt) = dwrite.CreateTextFormat(
+            w!("Segoe Fluent Icons"),
+            None,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            10.0,
+            w!(""),
+        ) else {
+            let _ = DestroyWindow(hwnd);
+            return;
+        };
+        let _ = icon_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        let _ = icon_fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+        PREVIEW_STATE.with(|cell| {
+            *cell.borrow_mut() = Some(PreviewState {
+                hwnd,
+                dpi,
+                material,
+                glass_opacity,
+                dark,
+                target_hwnd: HWND::default(),
+                title: String::new(),
+                hthumb: 0,
+                dip_w: 240.0,
+                dip_h: 160.0,
+                close_hovered: false,
+                tracking_mouse: false,
+                _d2d: d2d,
+                _dwrite: dwrite,
+                rt,
+                title_fmt,
+                icon_fmt,
+            });
+        });
+    }
+}
+
+pub fn show(
+    target_hwnd: HWND,
+    title: &str,
+    anchor_center_x: i32,
+    bar_top_y: i32,
+    material: BackdropMaterial,
+    glass_opacity: u8,
+    dark: bool,
+) {
+    unsafe {
+        if !IsWindow(target_hwnd).as_bool() {
+            return;
+        }
+    }
+    ensure_init(material, glass_opacity, dark);
+
+    PREVIEW_STATE.with(|cell| {
+        let Ok(mut b) = cell.try_borrow_mut() else {
+            return;
+        };
+        let Some(st) = b.as_mut() else {
+            return;
+        };
+        unsafe {
+            st.unregister_thumb();
+            st.material = material;
+            st.glass_opacity = glass_opacity;
+            st.dark = dark;
+            st.target_hwnd = target_hwnd;
+            st.title = title.to_string();
+            st.close_hovered = false;
+
+            let Ok(hthumb) = DwmRegisterThumbnail(st.hwnd, target_hwnd) else {
+                return;
+            };
+            st.hthumb = hthumb;
+
+            let src_sz = DwmQueryThumbnailSourceSize(hthumb).unwrap_or_default();
+            let (sw, sh) = if src_sz.cx > 0 && src_sz.cy > 0 {
+                (src_sz.cx as f32, src_sz.cy as f32)
+            } else {
+                (16.0, 9.0)
+            };
+            let aspect = (sw / sh).clamp(0.6, 2.4);
+            let (tw, th) = if aspect >= MAX_THUMB_W / MAX_THUMB_H {
+                (MAX_THUMB_W, (MAX_THUMB_W / aspect).max(70.0))
+            } else {
+                ((MAX_THUMB_H * aspect).max(110.0), MAX_THUMB_H)
+            };
+
+            let dip_w = tw + PAD * 2.0;
+            let dip_h = HEADER_H + th + PAD;
+            let dpi = (GetDpiForWindow(st.hwnd) as f32).max(96.0);
+            let sc = dpi / 96.0;
+            let px_w = (dip_w * sc).round() as i32;
+            let px_h = (dip_h * sc).round() as i32;
+
+            st.dpi = dpi;
+            st.dip_w = dip_w;
+            st.dip_h = dip_h;
+            st.rt.SetDpi(dpi, dpi);
+            let _ = st.rt.Resize(&D2D_SIZE_U {
+                width: px_w.max(1) as u32,
+                height: px_h.max(1) as u32,
+            });
+            backdrop::apply_popup_backdrop(st.hwnd, material, BarMode::Floating, dark, glass_opacity);
+
+            let screen_w = GetSystemMetrics(SM_CXSCREEN);
+            let screen_h = GetSystemMetrics(SM_CYSCREEN);
+            let gap = (8.0 * sc).round() as i32;
+            let x = (anchor_center_x - px_w / 2).clamp(8, (screen_w - px_w - 8).max(8));
+            let y = (bar_top_y - px_h - gap).clamp(8, (screen_h - px_h - 8).max(8));
+
+            let dest = RECT {
+                left: (PAD * sc).round() as i32,
+                top: (HEADER_H * sc).round() as i32,
+                right: ((PAD + tw) * sc).round() as i32,
+                bottom: ((HEADER_H + th) * sc).round() as i32,
+            };
+            let props = DWM_THUMBNAIL_PROPERTIES {
+                dwFlags: DWM_TNP_RECTDESTINATION
+                    | DWM_TNP_VISIBLE
+                    | DWM_TNP_OPACITY
+                    | DWM_TNP_SOURCECLIENTAREAONLY,
+                rcDestination: dest,
+                opacity: 255,
+                fVisible: true.into(),
+                fSourceClientAreaOnly: false.into(),
+                ..Default::default()
+            };
+            let _ = DwmUpdateThumbnailProperties(hthumb, &props);
+
+            let _ = SetWindowPos(
+                st.hwnd,
+                HWND_TOPMOST,
+                x,
+                y,
+                px_w,
+                px_h,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            let _ = ShowWindow(st.hwnd, SW_SHOW);
+            let _ = InvalidateRect(st.hwnd, None, false);
+        }
+    });
+}
+
+pub fn hide() {
+    PREVIEW_STATE.with(|cell| {
+        if let Ok(mut b) = cell.try_borrow_mut() {
+            if let Some(st) = b.as_mut() {
+                st.unregister_thumb();
+                unsafe {
+                    if IsWindowVisible(st.hwnd).as_bool() {
+                        let _ = ShowWindow(st.hwnd, SW_HIDE);
+                        // Release GPU backbuffer while hidden (RAM optimization)
+                        let _ = st.rt.Resize(&D2D_SIZE_U {
+                            width: 1,
+                            height: 1,
+                        });
+                    }
+                }
+            }
+        }
+    });
+}
+
+pub fn is_open() -> bool {
+    PREVIEW_STATE.with(|cell| {
+        if let Ok(b) = cell.try_borrow() {
+            if let Some(st) = b.as_ref() {
+                return unsafe { IsWindowVisible(st.hwnd).as_bool() };
+            }
+        }
+        false
+    })
+}
+
+pub fn is_cursor_inside() -> bool {
+    PREVIEW_STATE.with(|cell| {
+        if let Ok(b) = cell.try_borrow() {
+            if let Some(st) = b.as_ref() {
+                unsafe {
+                    if !IsWindowVisible(st.hwnd).as_bool() {
+                        return false;
+                    }
+                    let mut pt = POINT::default();
+                    let mut rc = RECT::default();
+                    if GetCursorPos(&mut pt).is_ok() && GetWindowRect(st.hwnd, &mut rc).is_ok() {
+                        return pt.x >= rc.left
+                            && pt.x <= rc.right
+                            && pt.y >= rc.top
+                            && pt.y <= rc.bottom;
+                    }
+                }
+            }
+        }
+        false
+    })
+}

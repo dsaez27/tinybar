@@ -186,6 +186,26 @@ thread_local! {
     static PID_EXE_CACHE: RefCell<std::collections::HashMap<u32, String>> = RefCell::new(std::collections::HashMap::new());
 }
 
+/// Reorders an unpinned app group inside `STABLE_ORDER` when the user drags an icon on the bar.
+pub fn reorder_unpinned(from_key: &str, to_key: &str) {
+    let strip = |k: &str| k.strip_prefix("path:").unwrap_or(k).to_lowercase();
+    let fk = strip(from_key);
+    let tk = strip(to_key);
+    if fk == tk {
+        return;
+    }
+    STABLE_ORDER.with(|cell| {
+        let mut order = cell.borrow_mut();
+        if let (Some(fi), Some(ti)) = (
+            order.iter().position(|k| k == &fk),
+            order.iter().position(|k| k == &tk),
+        ) {
+            let item = order.remove(fi);
+            order.insert(ti, item);
+        }
+    });
+}
+
 /// Collects pinned apps + open top-level windows, grouping multiple windows of the same app
 /// into a single clean icon (macOS / GNOME style) with stable icon ordering.
 pub fn collect_app_items(own_hwnd: HWND, pinned: &[PinnedApp]) -> Vec<AppItem> {

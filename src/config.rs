@@ -12,6 +12,7 @@ use windows::Win32::System::Registry::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum BackdropMaterial {
+    Glass,
     Acrylic,
     Mica,
     MicaAlt,
@@ -21,10 +22,29 @@ pub enum BackdropMaterial {
 impl BackdropMaterial {
     pub fn label(self) -> &'static str {
         match self {
+            Self::Glass => "Glass",
             Self::Acrylic => "Acrylic",
             Self::Mica => "Mica",
             Self::MicaAlt => "Mica Alt",
             Self::Solid => "Sólido",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BlurLevel {
+    None,
+    Soft,
+    Strong,
+}
+
+impl BlurLevel {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "Sin blur",
+            Self::Soft => "Suave",
+            Self::Strong => "Fuerte",
         }
     }
 }
@@ -145,9 +165,13 @@ pub struct PinnedApp {
 #[serde(default)]
 pub struct Config {
     pub material: BackdropMaterial,
+    /// Blur intensity for Glass mode (`none` = pure crystal, `soft` = transient blur, `strong` = acrylic blur)
+    pub blur_level: BlurLevel,
     pub accent: AccentPreset,
-    /// Glass tint opacity 0..=100 (0 = ultra-clear crystal glass, 95 = deep matte)
+    /// Glass tint opacity 0..=100 for the taskbar & popups
     pub glass_opacity: u8,
+    /// Independent opacity 0..=100 for the Settings window
+    pub settings_opacity: u8,
     /// Default placement of the command palette (dragging it overrides per session)
     pub palette_position: PalettePosition,
     pub mode: BarMode,
@@ -167,14 +191,18 @@ pub struct Config {
     pub clock_24h: bool,
     pub modules: ModulesConfig,
     pub pinned: Vec<PinnedApp>,
+    /// Custom order of system tray icons (lowercase exe paths)
+    pub tray_order: Vec<String>,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
             material: BackdropMaterial::Acrylic,
+            blur_level: BlurLevel::None,
             accent: AccentPreset::Windows,
             glass_opacity: 25,
+            settings_opacity: 72,
             palette_position: PalettePosition::Centered,
             mode: BarMode::Floating,
             height: 40,
@@ -186,6 +214,7 @@ impl Default for Config {
             clock_24h: true,
             modules: ModulesConfig::default(),
             pinned: Vec::new(),
+            tray_order: Vec::new(),
         }
     }
 }
@@ -295,6 +324,10 @@ mod tests {
         cfg.height = 36;
         cfg.compact_width = true;
         cfg.auto_hide = true;
+        cfg.tray_order = vec![
+            "c:\\apps\\first.exe".to_string(),
+            "c:\\apps\\second.exe".to_string(),
+        ];
 
         let serialized = toml::to_string_pretty(&cfg).expect("serialize");
         let parsed: Config = toml::from_str(&serialized).expect("deserialize");
@@ -306,6 +339,7 @@ mod tests {
         assert_eq!(parsed.height, 36);
         assert!(parsed.compact_width);
         assert!(parsed.auto_hide);
+        assert_eq!(parsed.tray_order, cfg.tray_order);
     }
 
     #[test]

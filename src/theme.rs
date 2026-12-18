@@ -181,16 +181,17 @@ pub fn palette(preset: AccentPreset, dark: bool, glass_opacity: u8) -> ThemePale
     } else {
         rgba(0.98, 0.99, 1.0, 1.0)
     };
-    let op = (glass_opacity.min(95) as f32) / 100.0;
+    let op = (glass_opacity.min(100) as f32) / 100.0;
 
     if dark {
+        let settings_op = (op + 0.16).min(0.95);
         ThemePalette {
             fg: rgba(0.955, 0.965, 0.98, 1.0),
             muted: rgba(0.66, 0.685, 0.73, 1.0),
             dim: rgba(0.45, 0.47, 0.53, 0.80),
             solid_bg: rgba(0.105, 0.108, 0.122, 0.99),
-            glass_tint: rgba(0.05, 0.055, 0.07, op),
-            settings_tint: rgba(0.055, 0.06, 0.075, (op + 0.22).min(0.92)),
+            glass_tint: rgba(0.05 * op, 0.055 * op, 0.07 * op, op),
+            settings_tint: rgba(0.055 * settings_op, 0.06 * settings_op, 0.075 * settings_op, settings_op),
             card_bg: rgba(1.0, 1.0, 1.0, 0.05),
             footer_bg: rgba(0.0, 0.0, 0.0, 0.18),
             hover_bg: rgba(1.0, 1.0, 1.0, 0.075),
@@ -203,13 +204,15 @@ pub fn palette(preset: AccentPreset, dark: bool, glass_opacity: u8) -> ThemePale
             danger_hover: rgba(0.88, 0.32, 0.32, 0.34),
         }
     } else {
+        let light_op = (op * 0.90).min(0.95);
+        let settings_op = (light_op + 0.16).min(0.95);
         ThemePalette {
             fg: rgba(0.085, 0.095, 0.115, 1.0),
             muted: rgba(0.345, 0.365, 0.41, 1.0),
             dim: rgba(0.56, 0.58, 0.63, 0.80),
             solid_bg: rgba(0.955, 0.96, 0.972, 0.99),
-            glass_tint: rgba(0.98, 0.985, 1.0, (op * 0.85).min(0.90)),
-            settings_tint: rgba(0.97, 0.975, 0.99, (op * 0.85 + 0.22).min(0.92)),
+            glass_tint: rgba(0.98 * light_op, 0.985 * light_op, 1.0 * light_op, light_op),
+            settings_tint: rgba(0.97 * settings_op, 0.975 * settings_op, 0.99 * settings_op, settings_op),
             card_bg: rgba(1.0, 1.0, 1.0, 0.65),
             footer_bg: rgba(0.0, 0.0, 0.0, 0.04),
             hover_bg: rgba(0.0, 0.0, 0.0, 0.055),

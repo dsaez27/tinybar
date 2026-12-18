@@ -353,20 +353,17 @@ impl CalendarState {
         let w = CAL_W;
         let h = CAL_H;
 
-        let pal = palette(self.accent, dark, self.glass_opacity);
+        let (eff_mat, eff_op) = backdrop::popup_backdrop_params(self.material, self.glass_opacity);
+        let pal = palette(self.accent, dark, eff_op);
         unsafe {
             self.rt.BeginDraw();
 
-            match self.material {
-                BackdropMaterial::Solid => {
-                    self.rt.Clear(Some(&pal.solid_bg));
-                }
-                BackdropMaterial::Acrylic => {
-                    self.rt.Clear(Some(&crate::theme::rgba(0.0, 0.0, 0.0, 0.0)));
-                }
-                BackdropMaterial::Mica | BackdropMaterial::MicaAlt => {
-                    self.rt.Clear(Some(&pal.glass_tint));
-                }
+            if eff_mat == BackdropMaterial::Solid {
+                self.rt.Clear(Some(&pal.solid_bg));
+            } else if backdrop::should_clear_transparent(eff_mat) {
+                self.rt.Clear(Some(&crate::theme::rgba(0.0, 0.0, 0.0, 0.0)));
+            } else {
+                self.rt.Clear(Some(&pal.glass_tint));
             }
 
             let fg = pal.fg;
@@ -914,7 +911,7 @@ fn ensure_init(
         let px_w = (CAL_W * scale).round() as u32;
         let px_h = (CAL_H * scale).round() as u32;
 
-        backdrop::apply_backdrop(hwnd, material, BarMode::Floating, dark, glass_opacity);
+        backdrop::apply_popup_backdrop(hwnd, material, BarMode::Floating, dark, glass_opacity);
 
         let Ok(d2d): windows::core::Result<ID2D1Factory> =
             D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
@@ -1096,7 +1093,7 @@ pub fn sync_theme(
                 st.accent = accent;
                 st.glass_opacity = glass_opacity;
                 st.dark = dark;
-                backdrop::apply_backdrop(st.hwnd, material, BarMode::Floating, dark, glass_opacity);
+                backdrop::apply_popup_backdrop(st.hwnd, material, BarMode::Floating, dark, glass_opacity);
                 st.request_paint();
             }
         }
@@ -1147,7 +1144,7 @@ pub fn toggle(
                 width: px_w as u32,
                 height: px_h as u32,
             });
-            backdrop::apply_backdrop(st.hwnd, material, BarMode::Floating, dark, glass_opacity);
+            backdrop::apply_popup_backdrop(st.hwnd, material, BarMode::Floating, dark, glass_opacity);
 
             let screen_w = GetSystemMetrics(SM_CXSCREEN);
             let screen_h = GetSystemMetrics(SM_CYSCREEN);

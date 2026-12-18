@@ -289,17 +289,13 @@ impl Renderer {
         unsafe {
             self.rt.BeginDraw();
 
-            // Clear background: pure transparent for true DWM Acrylic blur, optional tint for Mica, opaque for Solid
-            match cfg.material {
-                BackdropMaterial::Solid => {
-                    self.rt.Clear(Some(&pal.solid_bg));
-                }
-                BackdropMaterial::Acrylic => {
-                    self.rt.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
-                }
-                BackdropMaterial::Mica | BackdropMaterial::MicaAlt => {
-                    self.rt.Clear(Some(&pal.glass_tint));
-                }
+            // Clear background: pure transparent for Acrylic/Strong blur, premultiplied tint for Glass/Mica, opaque for Solid
+            if cfg.material == BackdropMaterial::Solid {
+                self.rt.Clear(Some(&pal.solid_bg));
+            } else if crate::backdrop::should_clear_transparent(cfg.material) {
+                self.rt.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
+            } else {
+                self.rt.Clear(Some(&pal.glass_tint));
             }
 
             let hover_bg = rgba(

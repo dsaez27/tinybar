@@ -1,22 +1,60 @@
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, POINT};
+use std::cell::RefCell;
+use std::mem::size_of;
+
+use windows::core::w;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
+};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
+    D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
+    D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
+    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_MEDIUM,
+    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_WORD_WRAPPING_NO_WRAP,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Gdi::{InvalidateRect, ValidateRect};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, SetForegroundWindow, TrackPopupMenu,
-    MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY,
-    TPM_RETURNCMD,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
+    GetSystemMetrics, LoadCursorW, RegisterClassExW, SetForegroundWindow, SetWindowPos, ShowWindow,
+    TranslateMessage, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, MSG, SM_CXSCREEN,
+    SM_CYSCREEN, SWP_SHOWWINDOW, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCACTIVATE, WM_PAINT, WM_RBUTTONUP, WNDCLASSEXW,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
-use crate::config::{BackdropMaterial, BarMode, Config};
+use crate::backdrop;
+use crate::config::{BackdropMaterial, BarMode, BlurLevel, Config};
+use crate::theme::{palette, rgba};
 use crate::windows_track::AppItem;
 
+const WM_MOUSELEAVE: u32 = 0x02A3;
+const MENU_W: f32 = 274.0;
+const PAD: f32 = 10.0;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum MenuAction {
     None,
     SetMaterial(BackdropMaterial),
+    SetBlur(BlurLevel),
+    SetOpacity(u8),
     SetMode(BarMode),
-    SetHeight(i32),
+    #[allow(dead_code)]
     ToggleCompactWidth,
     ToggleAutoHide,
-    ToggleModule(&'static str),
     PinOrUnpinApp(usize),
     CloseApp(usize),
     OpenSettings,
@@ -24,240 +62,859 @@ pub enum MenuAction {
     Quit,
 }
 
-const ID_MAT_ACRYLIC: usize = 101;
-const ID_MAT_MICA: usize = 102;
-const ID_MAT_MICA_ALT: usize = 103;
-const ID_MAT_SOLID: usize = 104;
+#[derive(Clone, Copy)]
+struct MenuZone {
+    rect: D2D_RECT_F,
+    action: MenuAction,
+}
 
-const ID_MODE_FLOATING: usize = 201;
-const ID_MODE_EDGE: usize = 202;
-const ID_TOGGLE_COMPACT: usize = 203;
-const ID_TOGGLE_AUTOHIDE: usize = 204;
+struct GlassMenuState {
+    hwnd: HWND,
+    dpi: f32,
+    cfg: Config,
+    dark: bool,
+    app_pin_label: Option<(usize, &'static str, bool)>, // (idx, pin_label, has_hwnd)
+    dip_w: f32,
+    dip_h: f32,
+    zones: Vec<MenuZone>,
+    hovered: Option<MenuAction>,
+    tracking_mouse: bool,
+    chosen: MenuAction,
+    done: bool,
+    _d2d: ID2D1Factory,
+    _dwrite: IDWriteFactory,
+    rt: ID2D1HwndRenderTarget,
+    sec_fmt: IDWriteTextFormat,
+    row_fmt: IDWriteTextFormat,
+    pill_fmt: IDWriteTextFormat,
+}
 
-const ID_H_32: usize = 301;
-const ID_H_36: usize = 302;
-const ID_H_42: usize = 303;
+thread_local! {
+    static MENU_STATE: RefCell<Option<GlassMenuState>> = const { RefCell::new(None) };
+}
 
-const ID_MOD_START: usize = 401;
-const ID_MOD_APPS: usize = 402;
-const ID_MOD_TRAY: usize = 403;
-const ID_MOD_VOL: usize = 404;
-const ID_MOD_NET: usize = 405;
-const ID_MOD_BAT: usize = 406;
-const ID_MOD_CLOCK: usize = 407;
-const ID_MOD_DESKTOP: usize = 408;
+fn loword(val: usize) -> i16 {
+    (val & 0xFFFF) as i16
+}
 
-const ID_APP_PIN: usize = 501;
-const ID_APP_CLOSE: usize = 502;
+fn hiword(val: usize) -> i16 {
+    ((val >> 16) & 0xFFFF) as i16
+}
 
-const ID_OPEN_SETTINGS: usize = 900;
-const ID_OPEN_CONFIG: usize = 901;
-const ID_QUIT: usize = 999;
+unsafe fn draw_text(
+    rt: &ID2D1HwndRenderTarget,
+    fmt: &IDWriteTextFormat,
+    text: &str,
+    rect: D2D_RECT_F,
+    brush: &ID2D1SolidColorBrush,
+) {
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    rt.DrawText(
+        &wide,
+        fmt,
+        &rect,
+        brush,
+        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+        DWRITE_MEASURING_MODE_NATURAL,
+    );
+}
 
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
+impl GlassMenuState {
+    fn scale(&self) -> f32 {
+        (self.dpi / 96.0).max(1.0)
+    }
+
+    fn hit_test(&self, dx: f32, dy: f32) -> Option<MenuAction> {
+        for z in &self.zones {
+            if dx >= z.rect.left && dx <= z.rect.right && dy >= z.rect.top && dy <= z.rect.bottom {
+                return Some(z.action);
+            }
+        }
+        None
+    }
+
+    fn request_paint(&self) {
+        unsafe {
+            let _ = InvalidateRect(self.hwnd, None, false);
+        }
+    }
+
+    fn paint(&mut self) {
+        self.zones.clear();
+        let w = self.dip_w;
+        let h = self.dip_h;
+        let (eff_mat, eff_op) =
+            backdrop::popup_backdrop_params(self.cfg.material, self.cfg.glass_opacity);
+        let pal = palette(self.cfg.accent, self.dark, eff_op);
+
+        unsafe {
+            self.rt.BeginDraw();
+
+            if eff_mat == BackdropMaterial::Solid {
+                self.rt.Clear(Some(&pal.solid_bg));
+            } else if backdrop::should_clear_transparent(eff_mat) {
+                self.rt.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
+            } else {
+                self.rt.Clear(Some(&pal.glass_tint));
+            }
+
+            let Ok(fg_b) = self.rt.CreateSolidColorBrush(&pal.fg, None) else {
+                let _ = self.rt.EndDraw(None, None);
+                return;
+            };
+            let Ok(muted_b) = self.rt.CreateSolidColorBrush(&pal.muted, None) else {
+                let _ = self.rt.EndDraw(None, None);
+                return;
+            };
+            let Ok(hover_b) = self.rt.CreateSolidColorBrush(&pal.hover_bg, None) else {
+                let _ = self.rt.EndDraw(None, None);
+                return;
+            };
+            let Ok(card_b) = self.rt.CreateSolidColorBrush(&pal.card_bg, None) else {
+                let _ = self.rt.EndDraw(None, None);
+                return;
+            };
+            let Ok(border_b) = self.rt.CreateSolidColorBrush(&pal.border, None) else {
+                let _ = self.rt.EndDraw(None, None);
+                return;
+            };
+            let Ok(accent_b) = self.rt.CreateSolidColorBrush(&pal.accent, None) else {
+                let _ = self.rt.EndDraw(None, None);
+                return;
+            };
+            let Ok(danger_b) = self.rt.CreateSolidColorBrush(&pal.danger_hover, None) else {
+                let _ = self.rt.EndDraw(None, None);
+                return;
+            };
+
+            // Outer glass rim
+            let outer_rr = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: 0.5,
+                    top: 0.5,
+                    right: w - 0.5,
+                    bottom: h - 0.5,
+                },
+                radiusX: 10.0,
+                radiusY: 10.0,
+            };
+            self.rt.DrawRoundedRectangle(&outer_rr, &border_b, 1.0, None);
+
+            let inner_w = w - PAD * 2.0;
+            let mut y = PAD;
+
+            // Optional app-specific section
+            if let Some((idx, pin_lbl, has_hwnd)) = self.app_pin_label {
+                let r1 = D2D_RECT_F {
+                    left: PAD,
+                    top: y,
+                    right: w - PAD,
+                    bottom: y + 28.0,
+                };
+                let act1 = MenuAction::PinOrUnpinApp(idx);
+                self.zones.push(MenuZone {
+                    rect: r1,
+                    action: act1,
+                });
+                if self.hovered == Some(act1) {
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect: r1,
+                        radiusX: 6.0,
+                        radiusY: 6.0,
+                    };
+                    self.rt.FillRoundedRectangle(&rr, &hover_b);
+                }
+                draw_text(
+                    &self.rt,
+                    &self.row_fmt,
+                    pin_lbl,
+                    D2D_RECT_F {
+                        left: r1.left + 8.0,
+                        ..r1
+                    },
+                    &fg_b,
+                );
+                y += 30.0;
+
+                if has_hwnd {
+                    let r2 = D2D_RECT_F {
+                        left: PAD,
+                        top: y,
+                        right: w - PAD,
+                        bottom: y + 28.0,
+                    };
+                    let act2 = MenuAction::CloseApp(idx);
+                    self.zones.push(MenuZone {
+                        rect: r2,
+                        action: act2,
+                    });
+                    if self.hovered == Some(act2) {
+                        let rr = D2D1_ROUNDED_RECT {
+                            rect: r2,
+                            radiusX: 6.0,
+                            radiusY: 6.0,
+                        };
+                        self.rt.FillRoundedRectangle(&rr, &danger_b);
+                    }
+                    draw_text(
+                        &self.rt,
+                        &self.row_fmt,
+                        "Cerrar ventana",
+                        D2D_RECT_F {
+                            left: r2.left + 8.0,
+                            ..r2
+                        },
+                        &fg_b,
+                    );
+                    y += 30.0;
+                }
+
+                // Divider
+                y += 3.0;
+                self.rt.DrawLine(
+                    D2D_POINT_2F { x: PAD + 2.0, y },
+                    D2D_POINT_2F {
+                        x: w - PAD - 2.0,
+                        y,
+                    },
+                    &border_b,
+                    1.0,
+                    None,
+                );
+                y += 7.0;
+            }
+
+            // Section: Material
+            draw_text(
+                &self.rt,
+                &self.sec_fmt,
+                "Material",
+                D2D_RECT_F {
+                    left: PAD + 2.0,
+                    top: y,
+                    right: w - PAD,
+                    bottom: y + 16.0,
+                },
+                &muted_b,
+            );
+            y += 18.0;
+            let mats = [
+                (BackdropMaterial::Glass, "Glass"),
+                (BackdropMaterial::Acrylic, "Acrylic"),
+                (BackdropMaterial::Mica, "Mica"),
+                (BackdropMaterial::Solid, "Sólido"),
+            ];
+            let gap = 5.0_f32;
+            let mat_w = (inner_w - gap * 3.0) / 4.0;
+            for (i, (m, lbl)) in mats.iter().enumerate() {
+                let x = PAD + i as f32 * (mat_w + gap);
+                let pr = D2D_RECT_F {
+                    left: x,
+                    top: y,
+                    right: x + mat_w,
+                    bottom: y + 26.0,
+                };
+                let act = MenuAction::SetMaterial(*m);
+                self.zones.push(MenuZone {
+                    rect: pr,
+                    action: act,
+                });
+                let active = self.cfg.material == *m
+                    || (*m == BackdropMaterial::Mica && self.cfg.material == BackdropMaterial::MicaAlt);
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: pr,
+                    radiusX: 6.0,
+                    radiusY: 6.0,
+                };
+                self.rt.FillRoundedRectangle(
+                    &rr,
+                    if active || self.hovered == Some(act) {
+                        &hover_b
+                    } else {
+                        &card_b
+                    },
+                );
+                self.rt.DrawRoundedRectangle(
+                    &rr,
+                    if active { &accent_b } else { &border_b },
+                    if active { 1.4 } else { 1.0 },
+                    None,
+                );
+                draw_text(&self.rt, &self.pill_fmt, lbl, pr, &fg_b);
+            }
+            y += 34.0;
+
+            // Section: Blur (Desenfoque)
+            draw_text(
+                &self.rt,
+                &self.sec_fmt,
+                "Desenfoque (Blur)",
+                D2D_RECT_F {
+                    left: PAD + 2.0,
+                    top: y,
+                    right: w - PAD,
+                    bottom: y + 16.0,
+                },
+                &muted_b,
+            );
+            y += 18.0;
+            let blurs = [
+                (BlurLevel::None, "Sin blur"),
+                (BlurLevel::Soft, "Suave"),
+                (BlurLevel::Strong, "Fuerte"),
+            ];
+            let blur_w = (inner_w - gap * 2.0) / 3.0;
+            for (i, (b, lbl)) in blurs.iter().enumerate() {
+                let x = PAD + i as f32 * (blur_w + gap);
+                let pr = D2D_RECT_F {
+                    left: x,
+                    top: y,
+                    right: x + blur_w,
+                    bottom: y + 26.0,
+                };
+                let act = MenuAction::SetBlur(*b);
+                self.zones.push(MenuZone {
+                    rect: pr,
+                    action: act,
+                });
+                let active = self.cfg.material == BackdropMaterial::Glass && self.cfg.blur_level == *b;
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: pr,
+                    radiusX: 6.0,
+                    radiusY: 6.0,
+                };
+                self.rt.FillRoundedRectangle(
+                    &rr,
+                    if active || self.hovered == Some(act) {
+                        &hover_b
+                    } else {
+                        &card_b
+                    },
+                );
+                self.rt.DrawRoundedRectangle(
+                    &rr,
+                    if active { &accent_b } else { &border_b },
+                    if active { 1.4 } else { 1.0 },
+                    None,
+                );
+                draw_text(&self.rt, &self.pill_fmt, lbl, pr, &fg_b);
+            }
+            y += 34.0;
+
+            // Section: Opacidad rápida
+            let op_hdr = format!("Opacidad ({}%)", self.cfg.glass_opacity);
+            draw_text(
+                &self.rt,
+                &self.sec_fmt,
+                &op_hdr,
+                D2D_RECT_F {
+                    left: PAD + 2.0,
+                    top: y,
+                    right: w - PAD,
+                    bottom: y + 16.0,
+                },
+                &muted_b,
+            );
+            y += 18.0;
+            let ops: [(u8, &str); 5] = [
+                (0, "0%"),
+                (15, "15%"),
+                (35, "35%"),
+                (65, "65%"),
+                (100, "100%"),
+            ];
+            let op_w = (inner_w - gap * 4.0) / 5.0;
+            for (i, (val, lbl)) in ops.iter().enumerate() {
+                let x = PAD + i as f32 * (op_w + gap);
+                let pr = D2D_RECT_F {
+                    left: x,
+                    top: y,
+                    right: x + op_w,
+                    bottom: y + 24.0,
+                };
+                let act = MenuAction::SetOpacity(*val);
+                self.zones.push(MenuZone {
+                    rect: pr,
+                    action: act,
+                });
+                let active = self.cfg.glass_opacity == *val;
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: pr,
+                    radiusX: 6.0,
+                    radiusY: 6.0,
+                };
+                self.rt.FillRoundedRectangle(
+                    &rr,
+                    if active || self.hovered == Some(act) {
+                        &hover_b
+                    } else {
+                        &card_b
+                    },
+                );
+                self.rt.DrawRoundedRectangle(
+                    &rr,
+                    if active { &accent_b } else { &border_b },
+                    if active { 1.4 } else { 1.0 },
+                    None,
+                );
+                draw_text(&self.rt, &self.pill_fmt, lbl, pr, &fg_b);
+            }
+            y += 32.0;
+
+            // Divider
+            y += 2.0;
+            self.rt.DrawLine(
+                D2D_POINT_2F { x: PAD + 2.0, y },
+                D2D_POINT_2F {
+                    x: w - PAD - 2.0,
+                    y,
+                },
+                &border_b,
+                1.0,
+                None,
+            );
+            y += 8.0;
+
+            // Quick bar layout toggles (Flotante / Borde + Corto / Auto-ocultar)
+            let half_w = (inner_w - gap) / 2.0;
+            let layout_pills = [
+                (
+                    MenuAction::SetMode(if self.cfg.mode == BarMode::Floating {
+                        BarMode::Edge
+                    } else {
+                        BarMode::Floating
+                    }),
+                    if self.cfg.mode == BarMode::Floating {
+                        "Modo: Flotante"
+                    } else {
+                        "Modo: Borde"
+                    },
+                    self.cfg.mode == BarMode::Floating,
+                ),
+                (
+                    MenuAction::ToggleAutoHide,
+                    if self.cfg.auto_hide {
+                        "Auto-ocultar ✓"
+                    } else {
+                        "Auto-ocultar"
+                    },
+                    self.cfg.auto_hide,
+                ),
+            ];
+            for (i, (act, lbl, active)) in layout_pills.iter().enumerate() {
+                let x = PAD + i as f32 * (half_w + gap);
+                let pr = D2D_RECT_F {
+                    left: x,
+                    top: y,
+                    right: x + half_w,
+                    bottom: y + 26.0,
+                };
+                self.zones.push(MenuZone {
+                    rect: pr,
+                    action: *act,
+                });
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: pr,
+                    radiusX: 6.0,
+                    radiusY: 6.0,
+                };
+                self.rt.FillRoundedRectangle(
+                    &rr,
+                    if *active || self.hovered == Some(*act) {
+                        &hover_b
+                    } else {
+                        &card_b
+                    },
+                );
+                self.rt.DrawRoundedRectangle(
+                    &rr,
+                    if *active { &accent_b } else { &border_b },
+                    if *active { 1.3 } else { 1.0 },
+                    None,
+                );
+                draw_text(&self.rt, &self.pill_fmt, lbl, pr, &fg_b);
+            }
+            y += 34.0;
+
+            // Divider
+            y += 2.0;
+            self.rt.DrawLine(
+                D2D_POINT_2F { x: PAD + 2.0, y },
+                D2D_POINT_2F {
+                    x: w - PAD - 2.0,
+                    y,
+                },
+                &border_b,
+                1.0,
+                None,
+            );
+            y += 7.0;
+
+            // Action rows
+            let rows = [
+                (MenuAction::OpenSettings, "Configuración de TinyBar...", false),
+                (MenuAction::OpenConfig, "Abrir config.toml", false),
+                (MenuAction::Quit, "Salir (restaurar barra de Windows)", true),
+            ];
+            for (act, lbl, is_danger) in rows {
+                let rr_box = D2D_RECT_F {
+                    left: PAD,
+                    top: y,
+                    right: w - PAD,
+                    bottom: y + 28.0,
+                };
+                self.zones.push(MenuZone {
+                    rect: rr_box,
+                    action: act,
+                });
+                if self.hovered == Some(act) {
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect: rr_box,
+                        radiusX: 6.0,
+                        radiusY: 6.0,
+                    };
+                    self.rt.FillRoundedRectangle(
+                        &rr,
+                        if is_danger { &danger_b } else { &hover_b },
+                    );
+                }
+                draw_text(
+                    &self.rt,
+                    &self.row_fmt,
+                    lbl,
+                    D2D_RECT_F {
+                        left: rr_box.left + 8.0,
+                        ..rr_box
+                    },
+                    &fg_b,
+                );
+                y += 30.0;
+            }
+
+            let _ = self.rt.EndDraw(None, None);
+        }
+    }
+}
+
+unsafe extern "system" fn menu_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_NCACTIVATE => return LRESULT(1),
+        WM_PAINT => {
+            MENU_STATE.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(st) = b.as_mut() {
+                        st.paint();
+                    }
+                }
+            });
+            let _ = ValidateRect(hwnd, None);
+            return LRESULT(0);
+        }
+        WM_ACTIVATE => {
+            if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
+                MENU_STATE.with(|cell| {
+                    if let Ok(mut b) = cell.try_borrow_mut() {
+                        if let Some(st) = b.as_mut() {
+                            st.done = true;
+                        }
+                    }
+                });
+            }
+            return LRESULT(0);
+        }
+        WM_KEYDOWN => {
+            if wparam.0 as u16 == VK_ESCAPE.0 {
+                MENU_STATE.with(|cell| {
+                    if let Ok(mut b) = cell.try_borrow_mut() {
+                        if let Some(st) = b.as_mut() {
+                            st.done = true;
+                        }
+                    }
+                });
+            }
+            return LRESULT(0);
+        }
+        WM_MOUSEMOVE => {
+            let px = loword(lparam.0 as usize) as f32;
+            let py = hiword(lparam.0 as usize) as f32;
+            MENU_STATE.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(st) = b.as_mut() {
+                        if !st.tracking_mouse {
+                            let mut tme = TRACKMOUSEEVENT {
+                                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                                dwFlags: TME_LEAVE,
+                                hwndTrack: hwnd,
+                                dwHoverTime: 0,
+                            };
+                            let _ = TrackMouseEvent(&mut tme);
+                            st.tracking_mouse = true;
+                        }
+                        let sc = st.scale();
+                        let next = st.hit_test(px / sc, py / sc);
+                        if next != st.hovered {
+                            st.hovered = next;
+                            st.request_paint();
+                        }
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_MOUSELEAVE => {
+            MENU_STATE.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(st) = b.as_mut() {
+                        st.tracking_mouse = false;
+                        if st.hovered.is_some() {
+                            st.hovered = None;
+                            st.request_paint();
+                        }
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_LBUTTONUP => {
+            let px = loword(lparam.0 as usize) as f32;
+            let py = hiword(lparam.0 as usize) as f32;
+            MENU_STATE.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(st) = b.as_mut() {
+                        let sc = st.scale();
+                        if let Some(act) = st.hit_test(px / sc, py / sc) {
+                            st.chosen = act;
+                            st.done = true;
+                        }
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_RBUTTONUP => {
+            MENU_STATE.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(st) = b.as_mut() {
+                        st.done = true;
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
 pub fn show_context_menu(
-    hwnd: HWND,
+    _owner_hwnd: HWND,
     cfg: &Config,
     app_target: Option<(usize, &AppItem)>,
 ) -> MenuAction {
+    let app_pin_label = app_target.map(|(idx, app)| {
+        let lbl = if app.is_pinned {
+            "Desfijar de TinyBar"
+        } else {
+            "Fijar en TinyBar"
+        };
+        (idx, lbl, app.hwnd.is_some())
+    });
+
+    let app_extra_h = match app_pin_label {
+        Some((_, _, true)) => 70.0_f32,
+        Some((_, _, false)) => 40.0_f32,
+        None => 0.0_f32,
+    };
+    let dip_w = MENU_W;
+    let dip_h = PAD * 2.0 + app_extra_h + 156.0 + 44.0 + 98.0;
+
     unsafe {
-        let Ok(root) = CreatePopupMenu() else {
+        let hinstance = GetModuleHandleW(None).unwrap_or_default();
+        let class_name = w!("TinyGlassMenuClass");
+        let wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(menu_wndproc),
+            hInstance: hinstance.into(),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            lpszClassName: class_name,
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+
+        let Ok(hwnd) = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            class_name,
+            w!("TinyMenu"),
+            WS_POPUP,
+            0,
+            0,
+            280,
+            300,
+            None,
+            None,
+            hinstance,
+            None,
+        ) else {
             return MenuAction::None;
         };
 
-        // App-specific actions when right-clicking an app icon
-        if let Some((_, app)) = app_target {
-            let pin_label = if app.is_pinned {
-                "Desfijar de TinyBar"
-            } else {
-                "Fijar en TinyBar"
-            };
-            let w_pin = wide(pin_label);
-            let _ = AppendMenuW(root, MF_STRING, ID_APP_PIN, PCWSTR(w_pin.as_ptr()));
+        let dpi = (GetDpiForWindow(hwnd) as f32).max(96.0);
+        let sc = dpi / 96.0;
+        let px_w = (dip_w * sc).round() as i32;
+        let px_h = (dip_h * sc).round() as i32;
 
-            if app.hwnd.is_some() {
-                let w_close = wide("Cerrar ventana");
-                let _ = AppendMenuW(root, MF_STRING, ID_APP_CLOSE, PCWSTR(w_close.as_ptr()));
-            }
-            let _ = AppendMenuW(root, MF_SEPARATOR, 0, PCWSTR::null());
-        }
+        let dark = backdrop::is_dark_mode();
+        backdrop::apply_popup_backdrop(hwnd, cfg.material, BarMode::Floating, dark, cfg.glass_opacity);
 
-        // Material submenu
-        if let Ok(mat_menu) = CreatePopupMenu() {
-            for (id, mat) in [
-                (ID_MAT_ACRYLIC, BackdropMaterial::Acrylic),
-                (ID_MAT_MICA, BackdropMaterial::Mica),
-                (ID_MAT_MICA_ALT, BackdropMaterial::MicaAlt),
-                (ID_MAT_SOLID, BackdropMaterial::Solid),
-            ] {
-                let flags = if cfg.material == mat {
-                    MF_STRING | MF_CHECKED
-                } else {
-                    MF_STRING
-                };
-                let w = wide(mat.label());
-                let _ = AppendMenuW(mat_menu, flags, id, PCWSTR(w.as_ptr()));
-            }
-            let w_mat = wide("Material");
-            let _ = AppendMenuW(root, MF_POPUP, mat_menu.0 as usize, PCWSTR(w_mat.as_ptr()));
-        }
+        let Ok(d2d): windows::core::Result<ID2D1Factory> =
+            D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
+        else {
+            let _ = DestroyWindow(hwnd);
+            return MenuAction::None;
+        };
+        let Ok(dwrite): windows::core::Result<IDWriteFactory> =
+            DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
+        else {
+            let _ = DestroyWindow(hwnd);
+            return MenuAction::None;
+        };
 
-        // Mode & Size submenu
-        if let Ok(mode_menu) = CreatePopupMenu() {
-            let w_flt = wide("Flotante (bordes redondeados)");
-            let _ = AppendMenuW(
-                mode_menu,
-                if cfg.mode == BarMode::Floating {
-                    MF_STRING | MF_CHECKED
-                } else {
-                    MF_STRING
-                },
-                ID_MODE_FLOATING,
-                PCWSTR(w_flt.as_ptr()),
-            );
-            let w_edge = wide("Pegada al borde");
-            let _ = AppendMenuW(
-                mode_menu,
-                if cfg.mode == BarMode::Edge {
-                    MF_STRING | MF_CHECKED
-                } else {
-                    MF_STRING
-                },
-                ID_MODE_EDGE,
-                PCWSTR(w_edge.as_ptr()),
-            );
-            let _ = AppendMenuW(mode_menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let w_compact = wide("Ancho corto (ajustado al contenido)");
-            let _ = AppendMenuW(
-                mode_menu,
-                if cfg.compact_width {
-                    MF_STRING | MF_CHECKED
-                } else {
-                    MF_STRING
-                },
-                ID_TOGGLE_COMPACT,
-                PCWSTR(w_compact.as_ptr()),
-            );
-            let w_auto = wide("Ocultar automáticamente (pantalla completa detrás)");
-            let _ = AppendMenuW(
-                mode_menu,
-                if cfg.auto_hide {
-                    MF_STRING | MF_CHECKED
-                } else {
-                    MF_STRING
-                },
-                ID_TOGGLE_AUTOHIDE,
-                PCWSTR(w_auto.as_ptr()),
-            );
-            let _ = AppendMenuW(mode_menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+            r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: dpi,
+            dpiY: dpi,
+            ..Default::default()
+        };
+        let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+            hwnd,
+            pixelSize: D2D_SIZE_U {
+                width: px_w.max(1) as u32,
+                height: px_h.max(1) as u32,
+            },
+            presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+        };
+        let Ok(rt) = d2d.CreateHwndRenderTarget(&rt_props, &hwnd_props) else {
+            let _ = DestroyWindow(hwnd);
+            return MenuAction::None;
+        };
+        rt.SetDpi(dpi, dpi);
+        rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
 
-            for (id, h, label) in [
-                (ID_H_32, 36, "Altura: Compacta (36px)"),
-                (ID_H_36, 40, "Altura: Equilibrada (40px)"),
-                (ID_H_42, 44, "Altura: Cómoda (44px)"),
-            ] {
-                let w = wide(label);
-                let _ = AppendMenuW(
-                    mode_menu,
-                    if cfg.height == h {
-                        MF_STRING | MF_CHECKED
-                    } else {
-                        MF_STRING
-                    },
-                    id,
-                    PCWSTR(w.as_ptr()),
-                );
-            }
+        let Ok(sec_fmt) = dwrite.CreateTextFormat(
+            w!("Segoe UI Variable Text"),
+            None,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            10.5,
+            w!(""),
+        ) else {
+            let _ = DestroyWindow(hwnd);
+            return MenuAction::None;
+        };
+        let _ = sec_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        let _ = sec_fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        let _ = sec_fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
 
-            let w_pos = wide("Forma y tamaño");
-            let _ = AppendMenuW(root, MF_POPUP, mode_menu.0 as usize, PCWSTR(w_pos.as_ptr()));
-        }
+        let Ok(row_fmt) = dwrite.CreateTextFormat(
+            w!("Segoe UI Variable Text"),
+            None,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            12.0,
+            w!(""),
+        ) else {
+            let _ = DestroyWindow(hwnd);
+            return MenuAction::None;
+        };
+        let _ = row_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        let _ = row_fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        let _ = row_fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
 
-        // Modules submenu
-        if let Ok(mod_menu) = CreatePopupMenu() {
-            for (id, enabled, label) in [
-                (ID_MOD_START, cfg.modules.start, "Botón Inicio"),
-                (ID_MOD_APPS, cfg.modules.apps, "Apps abiertas / fijadas"),
-                (ID_MOD_TRAY, cfg.modules.system_tray, "System Tray (^)"),
-                (ID_MOD_VOL, cfg.modules.volume, "Volumen"),
-                (ID_MOD_NET, cfg.modules.network, "Red"),
-                (ID_MOD_BAT, cfg.modules.battery, "Batería (si aplica)"),
-                (ID_MOD_CLOCK, cfg.modules.clock, "Reloj"),
-                (ID_MOD_DESKTOP, cfg.modules.show_desktop, "Mostrar escritorio"),
-            ] {
-                let w = wide(label);
-                let _ = AppendMenuW(
-                    mod_menu,
-                    if enabled {
-                        MF_STRING | MF_CHECKED
-                    } else {
-                        MF_STRING
-                    },
-                    id,
-                    PCWSTR(w.as_ptr()),
-                );
-            }
-            let w_mods = wide("Módulos");
-            let _ = AppendMenuW(root, MF_POPUP, mod_menu.0 as usize, PCWSTR(w_mods.as_ptr()));
-        }
+        let Ok(pill_fmt) = dwrite.CreateTextFormat(
+            w!("Segoe UI Variable Text"),
+            None,
+            DWRITE_FONT_WEIGHT_MEDIUM,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            11.0,
+            w!(""),
+        ) else {
+            let _ = DestroyWindow(hwnd);
+            return MenuAction::None;
+        };
+        let _ = pill_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        let _ = pill_fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        let _ = pill_fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
 
-        let _ = AppendMenuW(root, MF_SEPARATOR, 0, PCWSTR::null());
-        let w_set = wide("Configuración de TinyBar...");
-        let _ = AppendMenuW(root, MF_STRING, ID_OPEN_SETTINGS, PCWSTR(w_set.as_ptr()));
-        let w_cfg = wide("Abrir config.toml");
-        let _ = AppendMenuW(root, MF_STRING, ID_OPEN_CONFIG, PCWSTR(w_cfg.as_ptr()));
-
-        let w_quit = wide("Salir (restaurar barra de Windows)");
-        let _ = AppendMenuW(root, MF_STRING, ID_QUIT, PCWSTR(w_quit.as_ptr()));
+        MENU_STATE.with(|cell| {
+            *cell.borrow_mut() = Some(GlassMenuState {
+                hwnd,
+                dpi,
+                cfg: cfg.clone(),
+                dark,
+                app_pin_label,
+                dip_w,
+                dip_h,
+                zones: Vec::new(),
+                hovered: None,
+                tracking_mouse: false,
+                chosen: MenuAction::None,
+                done: false,
+                _d2d: d2d,
+                _dwrite: dwrite,
+                rt,
+                sec_fmt,
+                row_fmt,
+                pill_fmt,
+            });
+        });
 
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
+        let screen_w = GetSystemMetrics(SM_CXSCREEN);
+        let screen_h = GetSystemMetrics(SM_CYSCREEN);
+        let x = pt.x.clamp(10, (screen_w - px_w - 10).max(10));
+        let y = (pt.y - px_h - 6).clamp(10, (screen_h - px_h - 10).max(10));
+
+        let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, px_w, px_h, SWP_SHOWWINDOW);
+        let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
+        let _ = InvalidateRect(hwnd, None, false);
 
-        let cmd = TrackPopupMenu(
-            root,
-            TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
-            pt.x,
-            pt.y,
-            0,
-            hwnd,
-            None,
-        );
-        let _ = DestroyMenu(root);
-
-        match cmd.0 as usize {
-            ID_MAT_ACRYLIC => MenuAction::SetMaterial(BackdropMaterial::Acrylic),
-            ID_MAT_MICA => MenuAction::SetMaterial(BackdropMaterial::Mica),
-            ID_MAT_MICA_ALT => MenuAction::SetMaterial(BackdropMaterial::MicaAlt),
-            ID_MAT_SOLID => MenuAction::SetMaterial(BackdropMaterial::Solid),
-            ID_MODE_FLOATING => MenuAction::SetMode(BarMode::Floating),
-            ID_MODE_EDGE => MenuAction::SetMode(BarMode::Edge),
-            ID_TOGGLE_COMPACT => MenuAction::ToggleCompactWidth,
-            ID_TOGGLE_AUTOHIDE => MenuAction::ToggleAutoHide,
-            ID_H_32 => MenuAction::SetHeight(36),
-            ID_H_36 => MenuAction::SetHeight(40),
-            ID_H_42 => MenuAction::SetHeight(44),
-            ID_MOD_START => MenuAction::ToggleModule("start"),
-            ID_MOD_APPS => MenuAction::ToggleModule("apps"),
-            ID_MOD_TRAY => MenuAction::ToggleModule("system_tray"),
-            ID_MOD_VOL => MenuAction::ToggleModule("volume"),
-            ID_MOD_NET => MenuAction::ToggleModule("network"),
-            ID_MOD_BAT => MenuAction::ToggleModule("battery"),
-            ID_MOD_CLOCK => MenuAction::ToggleModule("clock"),
-            ID_MOD_DESKTOP => MenuAction::ToggleModule("show_desktop"),
-            ID_APP_PIN => app_target
-                .map(|(idx, _)| MenuAction::PinOrUnpinApp(idx))
-                .unwrap_or(MenuAction::None),
-            ID_APP_CLOSE => app_target
-                .map(|(idx, _)| MenuAction::CloseApp(idx))
-                .unwrap_or(MenuAction::None),
-            ID_OPEN_SETTINGS => MenuAction::OpenSettings,
-            ID_OPEN_CONFIG => MenuAction::OpenConfig,
-            ID_QUIT => MenuAction::Quit,
-            _ => MenuAction::None,
+        // Modal message pump until user clicks an option, presses Esc, or clicks outside
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+            let finished = MENU_STATE.with(|cell| {
+                cell.borrow().as_ref().map(|s| s.done).unwrap_or(true)
+            });
+            if finished {
+                break;
+            }
         }
+
+        let chosen = MENU_STATE.with(|cell| {
+            cell.borrow_mut()
+                .take()
+                .map(|s| s.chosen)
+                .unwrap_or(MenuAction::None)
+        });
+        let _ = DestroyWindow(hwnd);
+        chosen
     }
 }
