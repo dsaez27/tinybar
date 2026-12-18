@@ -13,11 +13,11 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetAncestor, GetClassNameW, GetForegroundWindow, GetLastActivePopup, GetWindow,
-    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-    IsWindow, IsWindowVisible, PostMessageW, SetForegroundWindow, ShowWindow, GA_ROOTOWNER,
-    GWL_EXSTYLE, GW_OWNER, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WM_CLOSE, WS_EX_APPWINDOW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    AllowSetForegroundWindow, EnumWindows, GetAncestor, GetClassNameW, GetForegroundWindow,
+    GetLastActivePopup, GetWindow, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
+    SetForegroundWindow, ShowWindow, ASFW_ANY, GA_ROOTOWNER, GWL_EXSTYLE, GW_OWNER, SW_MINIMIZE,
+    SW_RESTORE, SW_SHOW, WM_CLOSE, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
 use crate::config::PinnedApp;
@@ -250,7 +250,9 @@ pub fn collect_app_items(own_hwnd: HWND, pinned: &[PinnedApp]) -> Vec<AppItem> {
         if let Some((_, list)) = groups.iter().find(|(k, _)| k == &pin_lower) {
             consumed_keys.push(pin_lower.clone());
             let active_win = list.iter().find(|w| w.3).unwrap_or(&list[0]);
-            let all_hwnds: Vec<HWND> = list.iter().map(|w| w.0).collect();
+            let mut all_hwnds: Vec<HWND> = list.iter().map(|w| w.0).collect();
+            // Stable order by HWND value so cycling through 3+ windows never ping-pongs in Z-order
+            all_hwnds.sort_by_key(|h| h.0 as usize);
             items.push(AppItem {
                 hwnd: Some(active_win.0),
                 all_hwnds,
@@ -299,8 +301,15 @@ pub fn collect_app_items(own_hwnd: HWND, pinned: &[PinnedApp]) -> Vec<AppItem> {
     for key in ordered_keys {
         if let Some(list) = unpinned_map.remove(&key) {
             let active_win = list.iter().find(|w| w.3).unwrap_or(&list[0]);
-            let all_hwnds: Vec<HWND> = list.iter().map(|w| w.0).collect();
-            let icon_key = if !active_win.2.is_empty() {
+            let mut all_hwnds: Vec<HWND> = list.iter().map(|w| w.0).collect();
+            all_hwnds.sort_by_key(|h| h.0 as usize);
+            let is_uwp_host = active_win
+                .2
+                .to_lowercase()
+                .ends_with("\\applicationframehost.exe");
+            let icon_key = if is_uwp_host {
+                key.clone()
+            } else if !active_win.2.is_empty() {
                 format!("path:{}", active_win.2.to_lowercase())
             } else {
                 format!("hwnd:{}", active_win.0 .0 as isize)
@@ -344,6 +353,7 @@ pub fn activate_app_item(item: &AppItem) {
                 } else {
                     let _ = ShowWindow(next_hwnd, SW_SHOW);
                 }
+                let _ = AllowSetForegroundWindow(ASFW_ANY);
                 let _ = SetForegroundWindow(next_hwnd);
             }
         }
@@ -357,11 +367,13 @@ pub fn activate_app_item(item: &AppItem) {
             }
             if IsIconic(hwnd).as_bool() {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = AllowSetForegroundWindow(ASFW_ANY);
                 let _ = SetForegroundWindow(hwnd);
             } else if GetForegroundWindow() == hwnd {
                 let _ = ShowWindow(hwnd, SW_MINIMIZE);
             } else {
                 let _ = ShowWindow(hwnd, SW_SHOW);
+                let _ = AllowSetForegroundWindow(ASFW_ANY);
                 let _ = SetForegroundWindow(hwnd);
             }
         }

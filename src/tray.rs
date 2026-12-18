@@ -46,11 +46,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    EnumWindows, FindWindowW, GetCursorPos, GetSystemMetrics, GetWindowThreadProcessId, IsIconic,
+    EnumWindows, FindWindowW, GetCursorPos, GetWindowThreadProcessId, IsIconic,
     IsWindowVisible, KillTimer, LoadCursorW, PostMessageW, RegisterClassExW, SetCursorPos,
     SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TrackPopupMenu, CS_HREDRAW,
-    CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, MF_SEPARATOR, MF_STRING, SM_CXSCREEN, SM_CYSCREEN,
-    SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN,
+    CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, MF_SEPARATOR, MF_STRING, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN,
     TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED,
     WM_CLOSE, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
     WM_NCACTIVATE, WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
@@ -102,6 +101,7 @@ struct TrayFlyoutState {
     rt: ID2D1HwndRenderTarget,
     tooltip_fmt: IDWriteTextFormat,
     badge_fmt: IDWriteTextFormat,
+    cols: usize,
     entries: Vec<TrayEntry>,
     bitmaps: HashMap<String, Option<ID2D1Bitmap>>,
     hovered: Option<usize>,
@@ -724,8 +724,9 @@ impl TrayFlyoutState {
     }
 
     fn cell_rect(&self, idx: usize) -> D2D_RECT_F {
-        let col = idx % TRAY_COLS;
-        let row = idx / TRAY_COLS;
+        let cols = self.cols.max(1);
+        let col = idx % cols;
+        let row = idx / cols;
         let x = PAD + col as f32 * CELL_SZ;
         let y = PAD + row as f32 * CELL_SZ;
         D2D_RECT_F {
@@ -1114,6 +1115,16 @@ unsafe extern "system" fn tray_wndproc(
         WM_KEYDOWN => {
             let vk = wparam.0 as u16;
             if vk == VK_ESCAPE.0 {
+                let _ = ReleaseCapture();
+                let _ = KillTimer(hwnd, TIMER_TRAY_ANIM);
+                TRAY_STATE.with(|cell| {
+                    if let Ok(mut b) = cell.try_borrow_mut() {
+                        if let Some(st) = b.as_mut() {
+                            st.pressed_idx = None;
+                            st.dragging_idx = None;
+                        }
+                    }
+                });
                 tooltip::hide();
                 let _ = ShowWindow(hwnd, SW_HIDE);
             } else if vk == 0x0D {
@@ -1288,8 +1299,8 @@ unsafe extern "system" fn tray_wndproc(
                 persist_tray_order(&entries, main_hwnd, msg);
                 return LRESULT(0);
             }
-            let _ = ShowWindow(hwnd, SW_HIDE);
             if let Some(entry) = clicked {
+                let _ = ShowWindow(hwnd, SW_HIDE);
                 activate_tray_entry(&entry);
             }
             return LRESULT(0);
@@ -1566,6 +1577,7 @@ fn ensure_initialized(material: BackdropMaterial, glass_opacity: u8, dark: bool)
                 rt,
                 tooltip_fmt,
                 badge_fmt,
+                cols: TRAY_COLS,
                 entries: Vec::new(),
                 bitmaps: HashMap::new(),
                 hovered: None,
@@ -1611,9 +1623,13 @@ pub fn sync_theme(material: BackdropMaterial, glass_opacity: u8, dark: bool) {
     });
 }
 
-/// Returns the count of currently active background tray apps (used to auto-hide `^` when 0).
+/// Returns the count of currently active unpinned background tray apps (used to auto-hide `^` when 0).
 pub fn count_active_tray_apps() -> usize {
-    collect_tray_entries().len()
+    let pinned = Config::load().pinned_tray;
+    collect_tray_entries()
+        .into_iter()
+        .filter(|e| !pinned.iter().any(|p| p.eq_ignore_ascii_case(&e.exe_path)))
+        .count()
 }
 
 /// Returns active tray apps that the user pinned directly onto the main taskbar.
@@ -1697,11 +1713,16 @@ pub fn toggle_system_tray(
         st.order_saved_msg = order_saved_msg;
         unsafe {
             if IsWindowVisible(st.hwnd).as_bool() {
+                let _ = KillTimer(st.hwnd, TIMER_TRAY_ANIM);
                 let _ = ShowWindow(st.hwnd, SW_HIDE);
                 return None;
             }
 
-            st.entries = collect_tray_entries();
+            let pinned_set = Config::load().pinned_tray;
+            st.entries = collect_tray_entries()
+                .into_iter()
+                .filter(|e| !pinned_set.iter().any(|p| p.eq_ignore_ascii_case(&e.exe_path)))
+                .collect();
             // Prune stale bitmaps for apps that exited
             let active_paths: HashSet<&str> =
                 st.entries.iter().map(|e| e.exe_path.as_str()).collect();
@@ -1716,15 +1737,23 @@ pub fn toggle_system_tray(
             st.dark = dark;
 
             let count = st.entries.len();
+            let grid_cols = if count > 24 {
+                6
+            } else if count > 16 {
+                5
+            } else {
+                TRAY_COLS
+            };
+            st.cols = grid_cols;
             let cols = if count == 0 {
                 1
             } else {
-                count.min(TRAY_COLS)
+                count.min(grid_cols)
             };
             let rows = if count == 0 {
                 1
             } else {
-                count.div_ceil(TRAY_COLS).min(5)
+                count.div_ceil(grid_cols)
             };
 
             let dip_w = if count == 0 {
@@ -1754,12 +1783,13 @@ pub fn toggle_system_tray(
 
             backdrop::apply_popup_backdrop(st.hwnd, material, BarMode::Floating, dark, glass_opacity);
 
-            let screen_w = GetSystemMetrics(SM_CXSCREEN);
-            let screen_h = GetSystemMetrics(SM_CYSCREEN);
+            let mon = taskbar_native::monitor_rect_at(anchor_x, bar_top_y);
             let gap = (10.0 * scale).round() as i32;
             let slide_px = (10.0 * scale).round() as i32;
-            let x = (anchor_x - px_w / 2).clamp(10, (screen_w - px_w - 10).max(10));
-            let y = (bar_top_y - px_h - gap).clamp(10, (screen_h - px_h - 10).max(10));
+            let x = (anchor_x - px_w / 2)
+                .clamp(mon.left + 10, (mon.right - px_w - 10).max(mon.left + 10));
+            let y = (bar_top_y - px_h - gap)
+                .clamp(mon.top + 10, (mon.bottom - px_h - 10).max(mon.top + 10));
             st.win_x = x;
             st.win_y = y;
             st.slide_px = slide_px;

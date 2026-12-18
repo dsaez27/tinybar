@@ -28,8 +28,7 @@ use windows::Win32::Foundation::{
     GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MonitorFromWindow, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST,
+    GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -46,16 +45,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
     GetMessageW, GetSystemMetrics, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SetTimer, SetWindowPos, SetWindowsHookExW, TranslateMessage,
+    RegisterClassExW, SetTimer, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
     UnhookWindowsHookEx, CS_HREDRAW, CS_VREDRAW, EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY,
     EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, HHOOK, HWND_TOPMOST,
     IDC_ARROW, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE,
-    SWP_NOSIZE, SWP_SHOWWINDOW, WH_KEYBOARD_LL, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
-    WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCACTIVATE, WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SYSKEYDOWN,
-    WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP, WS_VISIBLE,
+    SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WH_KEYBOARD_LL, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE,
+    WM_ENDSESSION, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_PAINT, WM_RBUTTONUP,
+    WM_SETTINGCHANGE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
 use config::{Config, PinnedApp};
@@ -146,6 +145,7 @@ struct AppState {
     anim_running: bool,
     last_anim_tick: Instant,
     bar_hidden: bool,
+    fullscreen_hidden: bool,
     hide_progress: f32,
     mouse_away_since: Option<Instant>,
     menu_open: bool,
@@ -161,7 +161,6 @@ thread_local! {
 impl AppState {
     fn refresh_all(&mut self) {
         self.apps = collect_app_items(self.hwnd, &self.cfg.pinned);
-        self.renderer.clear_stale_icons(&self.apps);
         let tray_cnt = if self.cfg.modules.system_tray {
             self.pinned_tray = tray::collect_pinned_tray_entries(&self.cfg.pinned_tray);
             tray::count_active_tray_apps()
@@ -169,25 +168,50 @@ impl AppState {
             self.pinned_tray.clear();
             0
         };
+        self.renderer.clear_stale_icons(&self.apps, &self.pinned_tray);
         self.sys = poll_system_snapshot(self.cfg.clock_24h, tray_cnt);
         self.relayout_and_reposition();
         self.request_paint();
     }
 
     fn refresh_windows_only(&mut self) {
+        if self.dragging_app.is_some() {
+            return;
+        }
         if self.cfg.replace_native_taskbar {
             taskbar_native::ensure_native_taskbar_hidden();
         }
         self.apps = collect_app_items(self.hwnd, &self.cfg.pinned);
-        self.renderer.clear_stale_icons(&self.apps);
+        self.renderer.clear_stale_icons(&self.apps, &self.pinned_tray);
+        self.sync_fullscreen_visibility();
         self.relayout_and_reposition();
         self.request_paint();
+    }
+
+    fn sync_fullscreen_visibility(&mut self) {
+        let is_fs = !self.menu_open
+            && !tray::is_open()
+            && !calendar::is_open()
+            && taskbar_native::is_foreground_fullscreen(self.hwnd, self.active_monitor);
+        if is_fs != self.fullscreen_hidden {
+            self.fullscreen_hidden = is_fs;
+            unsafe {
+                if is_fs {
+                    tooltip::hide();
+                    preview::hide();
+                    let _ = ShowWindow(self.hwnd, SW_HIDE);
+                } else {
+                    let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                }
+            }
+        }
     }
 
     fn refresh_status_only(&mut self) {
         if self.cfg.replace_native_taskbar {
             taskbar_native::ensure_native_taskbar_hidden();
         }
+        self.sync_fullscreen_visibility();
         self.status_ticks = self.status_ticks.wrapping_add(1);
         // Check background tray count every 3 seconds so `^` auto-hides/shows cleanly with ~0% CPU
         let prev_pinned_tray_len = self.pinned_tray.len();
@@ -476,21 +500,19 @@ impl AppState {
                 }
             }
 
-            let hmon = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
-            let mut mi = MONITORINFO {
-                cbSize: size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            let (mon_left, mon_right, mon_bottom) =
-                if GetMonitorInfoW(hmon, &mut mi).as_bool() {
-                    (mi.rcMonitor.left, mi.rcMonitor.right, mi.rcMonitor.bottom)
-                } else {
-                    (0, i32::MAX, GetSystemMetrics(SM_CYSCREEN))
-                };
-            let near_bottom = pt.x >= mon_left && pt.x <= mon_right && pt.y >= mon_bottom - 6;
+            let (mon_left, mon_right, mon_bottom) = (
+                self.active_monitor.left,
+                self.active_monitor.right,
+                self.active_monitor.bottom,
+            );
+            let near_bottom = pt.x >= mon_left
+                && pt.x <= mon_right
+                && pt.y >= mon_bottom - 6
+                && pt.y <= mon_bottom;
             let over_bar = pt.x >= self.win_x - 8
                 && pt.x <= self.win_x + self.win_w_px + 8
-                && pt.y >= self.base_y - 12;
+                && pt.y >= self.base_y - 12
+                && pt.y <= mon_bottom;
 
             if self.bar_hidden {
                 if near_bottom {
@@ -589,14 +611,19 @@ impl AppState {
                 self.sync_autohide_timer();
                 self.relayout_and_reposition();
             }
-            MenuAction::PinOrUnpinApp(idx) => {
-                if let Some(app) = self.apps.get(idx).cloned() {
+            MenuAction::PinOrUnpinApp(icon_key) => {
+                if let Some(app) = self.apps.iter().find(|a| a.icon_key == icon_key).cloned() {
                     if app.is_pinned {
                         let lower = app.exe_path.to_lowercase();
                         self.cfg
                             .pinned
                             .retain(|p| p.exe_path.to_lowercase() != lower);
-                    } else if !app.exe_path.is_empty() {
+                    } else if !app.exe_path.is_empty()
+                        && !app
+                            .exe_path
+                            .to_lowercase()
+                            .ends_with("\\applicationframehost.exe")
+                    {
                         let name = std::path::Path::new(&app.exe_path)
                             .file_stem()
                             .and_then(|s| s.to_str())
@@ -610,11 +637,9 @@ impl AppState {
                     self.refresh_windows_only();
                 }
             }
-            MenuAction::CloseApp(idx) => {
-                if let Some(app) = self.apps.get(idx) {
-                    if let Some(hwnd) = app.hwnd {
-                        close_window(hwnd);
-                    }
+            MenuAction::CloseApp(hwnds) => {
+                for h in hwnds {
+                    close_window(h);
                 }
                 return;
             }
@@ -650,6 +675,10 @@ impl AppState {
             let _ = KillTimer(self.hwnd, TIMER_STATUS_ID);
             let _ = KillTimer(self.hwnd, TIMER_ANIM_ID);
             let _ = KillTimer(self.hwnd, TIMER_AUTOHIDE_ID);
+            let _ = KillTimer(self.hwnd, TIMER_REFRESH_ID);
+            let _ = KillTimer(self.hwnd, TIMER_PREVIEW_ID);
+            preview::hide();
+            tooltip::hide();
             for hook in self.hooks.drain(..) {
                 let _ = UnhookWinEvent(hook);
             }
@@ -860,6 +889,7 @@ fn clean_app_display_name(app: &AppItem) -> String {
                 "spotify" => "Spotify".to_string(),
                 "discord" => "Discord".to_string(),
                 "arke" => "Arke".to_string(),
+                "applicationframehost" => app.title.clone(),
                 other => {
                     let mut chars = other.chars();
                     match chars.next() {
@@ -1393,12 +1423,14 @@ unsafe extern "system" fn wndproc(
         }
         WM_RBUTTONUP => {
             tooltip::hide();
+            preview::hide();
+            let _ = KillTimer(hwnd, TIMER_PREVIEW_ID);
             let px = loword(lparam.0 as usize) as f32;
             let py = hiword(lparam.0 as usize) as f32;
 
             // Clone config & target app and release RefCell borrow BEFORE nested menu loop!
             let mut pinned_tray_menu_target: Option<TrayEntry> = None;
-            let menu_ctx: Option<(Config, Option<(usize, AppItem)>)> = STATE.with(|cell| {
+            let menu_ctx: Option<(Config, Option<AppItem>)> = STATE.with(|cell| {
                 let Ok(mut borrow) = cell.try_borrow_mut() else {
                     return None;
                 };
@@ -1411,7 +1443,7 @@ unsafe extern "system" fn wndproc(
                     return None;
                 }
                 let app_target = match hit {
-                    Some(ElementKind::App(idx)) => st.apps.get(idx).map(|a| (idx, a.clone())),
+                    Some(ElementKind::App(idx)) => st.apps.get(idx).cloned(),
                     _ => None,
                 };
                 Some((st.cfg.clone(), app_target))
@@ -1430,8 +1462,7 @@ unsafe extern "system" fn wndproc(
             }
 
             if let Some((cfg_copy, app_target)) = menu_ctx {
-                let target_ref = app_target.as_ref().map(|(i, a)| (*i, a));
-                let action = show_context_menu(hwnd, &cfg_copy, target_ref);
+                let action = show_context_menu(hwnd, &cfg_copy, app_target.as_ref());
                 STATE.with(|cell| {
                     if let Ok(mut b) = cell.try_borrow_mut() {
                         if let Some(st) = b.as_mut() {
@@ -1468,9 +1499,16 @@ unsafe extern "system" fn wndproc(
             return LRESULT(0);
         }
         WM_SETTINGCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED | WM_DISPLAYCHANGE => {
+            theme::invalidate_accent_cache();
             STATE.with(|cell| {
                 if let Ok(mut b) = cell.try_borrow_mut() {
                     if let Some(st) = b.as_mut() {
+                        if msg == WM_DISPLAYCHANGE {
+                            st.active_monitor = taskbar_native::monitor_rect_at(
+                                st.win_x + 10,
+                                st.win_y + 10,
+                            );
+                        }
                         st.apply_theme_and_backdrop();
                         st.relayout_and_reposition();
                         st.request_paint();
@@ -1480,6 +1518,9 @@ unsafe extern "system" fn wndproc(
             return LRESULT(0);
         }
         WM_CLOSE | WM_ENDSESSION => {
+            if msg == WM_ENDSESSION && wparam.0 == 0 {
+                return LRESULT(0);
+            }
             STATE.with(|cell| {
                 if let Ok(mut b) = cell.try_borrow_mut() {
                     if let Some(st) = b.as_mut() {
@@ -1646,6 +1687,7 @@ fn main() {
             anim_running: false,
             last_anim_tick: Instant::now(),
             bar_hidden: false,
+            fullscreen_hidden: false,
             hide_progress: 0.0,
             mouse_away_since: None,
             menu_open: false,
@@ -1669,7 +1711,9 @@ fn main() {
             DispatchMessageW(&msg);
         }
 
-        restore_native_taskbar();
+        if taskbar_native::is_native_hidden() {
+            restore_native_taskbar();
+        }
         CoUninitialize();
         std::process::exit(0);
     }

@@ -189,6 +189,8 @@ pub struct Config {
     pub replace_native_taskbar: bool,
     /// Show 24h clock format
     pub clock_24h: bool,
+    /// Intercept Alt+Space to open TinyStart (in addition to solo Win tap)
+    pub hijack_alt_space: bool,
     pub modules: ModulesConfig,
     pub pinned: Vec<PinnedApp>,
     /// Custom order of system tray icons (lowercase exe paths)
@@ -214,6 +216,7 @@ impl Default for Config {
             auto_hide: false,
             replace_native_taskbar: true,
             clock_24h: true,
+            hijack_alt_space: true,
             modules: ModulesConfig::default(),
             pinned: Vec::new(),
             tray_order: Vec::new(),
@@ -232,15 +235,26 @@ impl Config {
         PathBuf::from("tinybar.toml")
     }
 
+    pub fn sanitize(&mut self) {
+        self.glass_opacity = self.glass_opacity.min(100);
+        self.settings_opacity = self.settings_opacity.clamp(20, 100);
+        self.height = self.height.clamp(30, 64);
+        self.floating_margin = self.floating_margin.clamp(0, 48);
+        self.corner_radius = self.corner_radius.clamp(0.0, 24.0);
+    }
+
     pub fn load() -> Self {
         let path = Self::config_path();
         if path.exists() {
             if let Ok(content) = fs::read_to_string(&path) {
-                if let Ok(cfg) = toml::from_str::<Config>(&content) {
+                if let Ok(mut cfg) = toml::from_str::<Config>(&content) {
+                    cfg.sanitize();
                     return cfg;
                 }
             }
-            // Preserve invalid user config file on disk instead of overwriting it silently
+            // Back up invalid user config before falling back to defaults
+            let bak = path.with_extension("toml.bak");
+            let _ = fs::copy(&path, &bak);
             return Self::default();
         }
         let cfg = Self::default();
@@ -251,7 +265,13 @@ impl Config {
     pub fn save(&self) -> Result<(), String> {
         let path = Self::config_path();
         let text = toml::to_string_pretty(self).map_err(|e| e.to_string())?;
-        fs::write(&path, text).map_err(|e| e.to_string())
+        let tmp = path.with_extension("toml.tmp");
+        fs::write(&tmp, &text).map_err(|e| e.to_string())?;
+        if fs::rename(&tmp, &path).is_err() {
+            fs::write(&path, &text).map_err(|e| e.to_string())?;
+            let _ = fs::remove_file(&tmp);
+        }
+        Ok(())
     }
 }
 

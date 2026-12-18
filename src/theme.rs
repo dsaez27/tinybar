@@ -1,4 +1,5 @@
 use std::mem::size_of;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use windows::core::w;
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
@@ -52,50 +53,63 @@ pub const RADIUS_LG: f32 = 16.0;
 pub const ICON_TILE: f32 = 40.0;
 pub const ICON_INNER: f32 = 26.0;
 
+static CACHED_WIN_ACCENT_ABGR: AtomicU32 = AtomicU32::new(u32::MAX);
+
+pub fn invalidate_accent_cache() {
+    CACHED_WIN_ACCENT_ABGR.store(u32::MAX, Ordering::Relaxed);
+}
+
 /// Reads the live Windows 11 DWM accent color (`HKCU\Software\Microsoft\Windows\DWM\AccentColor`).
-/// Stored as ABGR `u32`. Lightens slightly in dark mode for crisp contrast on dark glass.
+/// Cached in-process (refreshed on `WM_DWMCOLORIZATIONCOLORCHANGED` / `WM_SETTINGCHANGE`).
 fn read_windows_accent(dark: bool) -> D2D1_COLOR_F {
-    unsafe {
-        let mut hkey = HKEY::default();
-        if RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            w!("Software\\Microsoft\\Windows\\DWM"),
-            0,
-            KEY_READ,
-            &mut hkey,
-        )
-        .is_ok()
-        {
-            let mut abgr: u32 = 0;
-            let mut size = size_of::<u32>() as u32;
-            let mut reg_type = REG_VALUE_TYPE::default();
-            let ok = RegQueryValueExW(
-                hkey,
-                w!("AccentColor"),
-                None,
-                Some(&mut reg_type),
-                Some(&mut abgr as *mut u32 as *mut u8),
-                Some(&mut size),
+    let mut abgr = CACHED_WIN_ACCENT_ABGR.load(Ordering::Relaxed);
+    if abgr == u32::MAX {
+        abgr = 0;
+        unsafe {
+            let mut hkey = HKEY::default();
+            if RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                w!("Software\\Microsoft\\Windows\\DWM"),
+                0,
+                KEY_READ,
+                &mut hkey,
             )
-            .is_ok();
-            let _ = RegCloseKey(hkey);
-            if ok && reg_type == REG_DWORD && size == size_of::<u32>() as u32 && abgr != 0 {
-                let mut r = (abgr & 0xFF) as f32 / 255.0;
-                let mut g = ((abgr >> 8) & 0xFF) as f32 / 255.0;
-                let mut b = ((abgr >> 16) & 0xFF) as f32 / 255.0;
-                if dark {
-                    // Gently lift very dark Windows accents so they stay legible on dark glass
-                    let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                    if lum < 0.45 {
-                        let lift = (0.48 - lum).min(0.32);
-                        r = (r + lift).min(1.0);
-                        g = (g + lift).min(1.0);
-                        b = (b + lift).min(1.0);
-                    }
+            .is_ok()
+            {
+                let mut val: u32 = 0;
+                let mut size = size_of::<u32>() as u32;
+                let mut reg_type = REG_VALUE_TYPE::default();
+                let ok = RegQueryValueExW(
+                    hkey,
+                    w!("AccentColor"),
+                    None,
+                    Some(&mut reg_type),
+                    Some(&mut val as *mut u32 as *mut u8),
+                    Some(&mut size),
+                )
+                .is_ok();
+                let _ = RegCloseKey(hkey);
+                if ok && reg_type == REG_DWORD && size == size_of::<u32>() as u32 && val != 0 {
+                    abgr = val;
                 }
-                return rgba(r, g, b, 1.0);
             }
         }
+        CACHED_WIN_ACCENT_ABGR.store(abgr, Ordering::Relaxed);
+    }
+    if abgr != 0 {
+        let mut r = (abgr & 0xFF) as f32 / 255.0;
+        let mut g = ((abgr >> 8) & 0xFF) as f32 / 255.0;
+        let mut b = ((abgr >> 16) & 0xFF) as f32 / 255.0;
+        if dark {
+            let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            if lum < 0.45 {
+                let lift = (0.48 - lum).min(0.32);
+                r = (r + lift).min(1.0);
+                g = (g + lift).min(1.0);
+                b = (b + lift).min(1.0);
+            }
+        }
+        return rgba(r, g, b, 1.0);
     }
     if dark {
         rgba(0.30, 0.76, 1.0, 1.0)
@@ -190,8 +204,8 @@ pub fn palette(preset: AccentPreset, dark: bool, glass_opacity: u8) -> ThemePale
             muted: rgba(0.66, 0.685, 0.73, 1.0),
             dim: rgba(0.45, 0.47, 0.53, 0.80),
             solid_bg: rgba(0.105, 0.108, 0.122, 0.99),
-            glass_tint: rgba(0.05 * op, 0.055 * op, 0.07 * op, op),
-            settings_tint: rgba(0.055 * settings_op, 0.06 * settings_op, 0.075 * settings_op, settings_op),
+            glass_tint: rgba(0.05, 0.055, 0.07, op),
+            settings_tint: rgba(0.055, 0.06, 0.075, settings_op),
             card_bg: rgba(1.0, 1.0, 1.0, 0.05),
             footer_bg: rgba(0.0, 0.0, 0.0, 0.18),
             hover_bg: rgba(1.0, 1.0, 1.0, 0.075),
@@ -211,8 +225,8 @@ pub fn palette(preset: AccentPreset, dark: bool, glass_opacity: u8) -> ThemePale
             muted: rgba(0.345, 0.365, 0.41, 1.0),
             dim: rgba(0.56, 0.58, 0.63, 0.80),
             solid_bg: rgba(0.955, 0.96, 0.972, 0.99),
-            glass_tint: rgba(0.98 * light_op, 0.985 * light_op, 1.0 * light_op, light_op),
-            settings_tint: rgba(0.97 * settings_op, 0.975 * settings_op, 0.99 * settings_op, settings_op),
+            glass_tint: rgba(0.98, 0.985, 1.0, light_op),
+            settings_tint: rgba(0.97, 0.975, 0.99, settings_op),
             card_bg: rgba(1.0, 1.0, 1.0, 0.65),
             footer_bg: rgba(0.0, 0.0, 0.0, 0.04),
             hover_bg: rgba(0.0, 0.0, 0.0, 0.055),

@@ -48,8 +48,25 @@ pub fn compute_layout(
     let pad_x = 12.0_f32;
     let pad_y = 4.0_f32;
     let item_h = (container_height - pad_y * 2.0).max(26.0);
-    let icon_btn_w = (item_h + 4.0).clamp(32.0, 38.0);
-    let gap = 4.0_f32;
+    let base_icon_w = (item_h + 4.0).clamp(32.0, 38.0);
+    // Estimate right-side status width so we can tighten app icons cleanly before overflow
+    let right_est = (if cfg.modules.system_tray && sys.tray_count > 0 { 28.0 } else { 0.0 })
+        + pinned_tray_count as f32 * 28.0
+        + if cfg.modules.volume && sys.volume.available { 32.0 } else { 0.0 }
+        + if cfg.modules.network { 32.0 } else { 0.0 }
+        + if cfg.modules.battery && sys.battery.is_some() { 50.0 } else { 0.0 }
+        + if cfg.modules.clock { if cfg.clock_24h { 54.0 } else { 76.0 } } else { 0.0 }
+        + if cfg.modules.show_desktop { 18.0 } else { 0.0 };
+    let start_est = if cfg.modules.start { base_icon_w + 16.0 } else { 0.0 };
+    let avail_for_apps = (container_width - pad_x * 2.0 - right_est - start_est - 20.0).max(60.0);
+    let (icon_btn_w, gap) = if !apps.is_empty()
+        && apps.len() as f32 * (base_icon_w + 4.0) > avail_for_apps
+    {
+        let per = (avail_for_apps / apps.len() as f32).floor();
+        ((per - 2.0).clamp(24.0, base_icon_w), 2.0_f32)
+    } else {
+        (base_icon_w, 4.0_f32)
+    };
 
     let mut left_children = Vec::new();
     let mut right_children = Vec::new();
@@ -58,9 +75,10 @@ pub fn compute_layout(
         if let Ok(n) = tree.new_leaf_with_context(
             Style {
                 size: Size {
-                    width: length(icon_btn_w),
+                    width: length(base_icon_w),
                     height: length(item_h),
                 },
+                flex_shrink: 0.0,
                 ..Default::default()
             },
             ElementKind::Start,
@@ -77,6 +95,7 @@ pub fn compute_layout(
                         width: length(7.0_f32),
                         height: length(item_h),
                     },
+                    flex_shrink: 0.0,
                     ..Default::default()
                 },
                 ElementKind::Separator,
@@ -91,6 +110,7 @@ pub fn compute_layout(
                         width: length(icon_btn_w),
                         height: length(item_h),
                     },
+                    flex_shrink: 0.0,
                     ..Default::default()
                 },
                 ElementKind::App(i),
@@ -181,7 +201,7 @@ pub fn compute_layout(
     }
 
     if cfg.modules.clock {
-        let clock_w = if cfg.clock_24h { 52.0_f32 } else { 68.0_f32 };
+        let clock_w = if cfg.clock_24h { 52.0_f32 } else { 74.0_f32 };
         if let Ok(n) = tree.new_leaf_with_context(
             Style {
                 size: Size {

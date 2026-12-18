@@ -29,15 +29,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    GetSystemMetrics, LoadCursorW, RegisterClassExW, SetForegroundWindow, SetWindowPos, ShowWindow,
-    TranslateMessage, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, MSG, SM_CXSCREEN,
-    SM_CYSCREEN, SWP_SHOWWINDOW, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCACTIVATE, WM_PAINT, WM_RBUTTONUP, WNDCLASSEXW,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    LoadCursorW, RegisterClassExW, SetForegroundWindow, SetWindowPos, ShowWindow, TranslateMessage,
+    CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, MSG, SWP_SHOWWINDOW, SW_SHOW, WA_INACTIVE,
+    WM_ACTIVATE, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_NCACTIVATE, WM_PAINT, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::backdrop;
 use crate::config::{BackdropMaterial, BarMode, BlurLevel, Config};
+use crate::taskbar_native;
 use crate::theme::{palette, rgba};
 use crate::windows_track::AppItem;
 
@@ -45,7 +45,7 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 const MENU_W: f32 = 274.0;
 const PAD: f32 = 10.0;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum MenuAction {
     None,
     SetMaterial(BackdropMaterial),
@@ -55,14 +55,14 @@ pub enum MenuAction {
     #[allow(dead_code)]
     ToggleCompactWidth,
     ToggleAutoHide,
-    PinOrUnpinApp(usize),
-    CloseApp(usize),
+    PinOrUnpinApp(String),
+    CloseApp(Vec<HWND>),
     OpenSettings,
     OpenConfig,
     Quit,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct MenuZone {
     rect: D2D_RECT_F,
     action: MenuAction,
@@ -73,11 +73,12 @@ struct GlassMenuState {
     dpi: f32,
     cfg: Config,
     dark: bool,
-    app_pin_label: Option<(usize, &'static str, bool)>, // (idx, pin_label, has_hwnd)
+    app_pin_info: Option<(String, &'static str, Vec<HWND>)>, // (icon_key, pin_label, all_hwnds)
     dip_w: f32,
     dip_h: f32,
     zones: Vec<MenuZone>,
     hovered: Option<MenuAction>,
+    pressed: Option<MenuAction>,
     tracking_mouse: bool,
     chosen: MenuAction,
     done: bool,
@@ -127,7 +128,7 @@ impl GlassMenuState {
     fn hit_test(&self, dx: f32, dy: f32) -> Option<MenuAction> {
         for z in &self.zones {
             if dx >= z.rect.left && dx <= z.rect.right && dy >= z.rect.top && dy <= z.rect.bottom {
-                return Some(z.action);
+                return Some(z.action.clone());
             }
         }
         None
@@ -204,19 +205,19 @@ impl GlassMenuState {
             let mut y = PAD;
 
             // Optional app-specific section
-            if let Some((idx, pin_lbl, has_hwnd)) = self.app_pin_label {
+            if let Some((ref icon_key, pin_lbl, ref hwnds)) = self.app_pin_info {
                 let r1 = D2D_RECT_F {
                     left: PAD,
                     top: y,
                     right: w - PAD,
                     bottom: y + 28.0,
                 };
-                let act1 = MenuAction::PinOrUnpinApp(idx);
+                let act1 = MenuAction::PinOrUnpinApp(icon_key.clone());
                 self.zones.push(MenuZone {
                     rect: r1,
-                    action: act1,
+                    action: act1.clone(),
                 });
-                if self.hovered == Some(act1) {
+                if self.hovered.as_ref() == Some(&act1) {
                     let rr = D2D1_ROUNDED_RECT {
                         rect: r1,
                         radiusX: 6.0,
@@ -236,19 +237,19 @@ impl GlassMenuState {
                 );
                 y += 30.0;
 
-                if has_hwnd {
+                if !hwnds.is_empty() {
                     let r2 = D2D_RECT_F {
                         left: PAD,
                         top: y,
                         right: w - PAD,
                         bottom: y + 28.0,
                     };
-                    let act2 = MenuAction::CloseApp(idx);
+                    let act2 = MenuAction::CloseApp(hwnds.clone());
                     self.zones.push(MenuZone {
                         rect: r2,
-                        action: act2,
+                        action: act2.clone(),
                     });
-                    if self.hovered == Some(act2) {
+                    if self.hovered.as_ref() == Some(&act2) {
                         let rr = D2D1_ROUNDED_RECT {
                             rect: r2,
                             radiusX: 6.0,
@@ -256,10 +257,15 @@ impl GlassMenuState {
                         };
                         self.rt.FillRoundedRectangle(&rr, &danger_b);
                     }
+                    let close_lbl = if hwnds.len() > 1 {
+                        format!("Cerrar ventanas ({})", hwnds.len())
+                    } else {
+                        "Cerrar ventana".to_string()
+                    };
                     draw_text(
                         &self.rt,
                         &self.row_fmt,
-                        "Cerrar ventana",
+                        &close_lbl,
                         D2D_RECT_F {
                             left: r2.left + 8.0,
                             ..r2
@@ -317,7 +323,7 @@ impl GlassMenuState {
                 let act = MenuAction::SetMaterial(*m);
                 self.zones.push(MenuZone {
                     rect: pr,
-                    action: act,
+                    action: act.clone(),
                 });
                 let active = self.cfg.material == *m
                     || (*m == BackdropMaterial::Mica && self.cfg.material == BackdropMaterial::MicaAlt);
@@ -328,7 +334,7 @@ impl GlassMenuState {
                 };
                 self.rt.FillRoundedRectangle(
                     &rr,
-                    if active || self.hovered == Some(act) {
+                    if active || self.hovered.as_ref() == Some(&act) {
                         &hover_b
                     } else {
                         &card_b
@@ -375,9 +381,10 @@ impl GlassMenuState {
                 let act = MenuAction::SetBlur(*b);
                 self.zones.push(MenuZone {
                     rect: pr,
-                    action: act,
+                    action: act.clone(),
                 });
-                let active = self.cfg.material == BackdropMaterial::Glass && self.cfg.blur_level == *b;
+                let is_glass = self.cfg.material == BackdropMaterial::Glass;
+                let active = is_glass && self.cfg.blur_level == *b;
                 let rr = D2D1_ROUNDED_RECT {
                     rect: pr,
                     radiusX: 6.0,
@@ -385,7 +392,7 @@ impl GlassMenuState {
                 };
                 self.rt.FillRoundedRectangle(
                     &rr,
-                    if active || self.hovered == Some(act) {
+                    if active || self.hovered.as_ref() == Some(&act) {
                         &hover_b
                     } else {
                         &card_b
@@ -397,7 +404,13 @@ impl GlassMenuState {
                     if active { 1.4 } else { 1.0 },
                     None,
                 );
-                draw_text(&self.rt, &self.pill_fmt, lbl, pr, &fg_b);
+                draw_text(
+                    &self.rt,
+                    &self.pill_fmt,
+                    lbl,
+                    pr,
+                    if is_glass { &fg_b } else { &muted_b },
+                );
             }
             y += 34.0;
 
@@ -435,7 +448,7 @@ impl GlassMenuState {
                 let act = MenuAction::SetOpacity(*val);
                 self.zones.push(MenuZone {
                     rect: pr,
-                    action: act,
+                    action: act.clone(),
                 });
                 let active = self.cfg.glass_opacity == *val;
                 let rr = D2D1_ROUNDED_RECT {
@@ -445,7 +458,7 @@ impl GlassMenuState {
                 };
                 self.rt.FillRoundedRectangle(
                     &rr,
-                    if active || self.hovered == Some(act) {
+                    if active || self.hovered.as_ref() == Some(&act) {
                         &hover_b
                     } else {
                         &card_b
@@ -511,7 +524,7 @@ impl GlassMenuState {
                 };
                 self.zones.push(MenuZone {
                     rect: pr,
-                    action: *act,
+                    action: act.clone(),
                 });
                 let rr = D2D1_ROUNDED_RECT {
                     rect: pr,
@@ -520,7 +533,7 @@ impl GlassMenuState {
                 };
                 self.rt.FillRoundedRectangle(
                     &rr,
-                    if *active || self.hovered == Some(*act) {
+                    if *active || self.hovered.as_ref() == Some(act) {
                         &hover_b
                     } else {
                         &card_b
@@ -565,9 +578,9 @@ impl GlassMenuState {
                 };
                 self.zones.push(MenuZone {
                     rect: rr_box,
-                    action: act,
+                    action: act.clone(),
                 });
-                if self.hovered == Some(act) {
+                if self.hovered.as_ref() == Some(&act) {
                     let rr = D2D1_ROUNDED_RECT {
                         rect: rr_box,
                         radiusX: 6.0,
@@ -681,6 +694,19 @@ unsafe extern "system" fn menu_wndproc(
             });
             return LRESULT(0);
         }
+        WM_LBUTTONDOWN => {
+            let px = loword(lparam.0 as usize) as f32;
+            let py = hiword(lparam.0 as usize) as f32;
+            MENU_STATE.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(st) = b.as_mut() {
+                        let sc = st.scale();
+                        st.pressed = st.hit_test(px / sc, py / sc);
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
         WM_LBUTTONUP => {
             let px = loword(lparam.0 as usize) as f32;
             let py = hiword(lparam.0 as usize) as f32;
@@ -688,9 +714,13 @@ unsafe extern "system" fn menu_wndproc(
                 if let Ok(mut b) = cell.try_borrow_mut() {
                     if let Some(st) = b.as_mut() {
                         let sc = st.scale();
-                        if let Some(act) = st.hit_test(px / sc, py / sc) {
-                            st.chosen = act;
-                            st.done = true;
+                        let released = st.hit_test(px / sc, py / sc);
+                        let pressed = st.pressed.take();
+                        if let Some(act) = released {
+                            if pressed.as_ref() == Some(&act) {
+                                st.chosen = act;
+                                st.done = true;
+                            }
                         }
                     }
                 }
@@ -715,20 +745,20 @@ unsafe extern "system" fn menu_wndproc(
 pub fn show_context_menu(
     _owner_hwnd: HWND,
     cfg: &Config,
-    app_target: Option<(usize, &AppItem)>,
+    app_target: Option<&AppItem>,
 ) -> MenuAction {
-    let app_pin_label = app_target.map(|(idx, app)| {
+    let app_pin_info = app_target.map(|app| {
         let lbl = if app.is_pinned {
             "Desfijar de TinyBar"
         } else {
             "Fijar en TinyBar"
         };
-        (idx, lbl, app.hwnd.is_some())
+        (app.icon_key.clone(), lbl, app.all_hwnds.clone())
     });
 
-    let app_extra_h = match app_pin_label {
-        Some((_, _, true)) => 70.0_f32,
-        Some((_, _, false)) => 40.0_f32,
+    let app_extra_h = match &app_pin_info {
+        Some((_, _, hwnds)) if !hwnds.is_empty() => 70.0_f32,
+        Some(_) => 40.0_f32,
         None => 0.0_f32,
     };
     let dip_w = MENU_W;
@@ -866,11 +896,12 @@ pub fn show_context_menu(
                 dpi,
                 cfg: cfg.clone(),
                 dark,
-                app_pin_label,
+                app_pin_info,
                 dip_w,
                 dip_h,
                 zones: Vec::new(),
                 hovered: None,
+                pressed: None,
                 tracking_mouse: false,
                 chosen: MenuAction::None,
                 done: false,
@@ -885,10 +916,16 @@ pub fn show_context_menu(
 
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
-        let screen_w = GetSystemMetrics(SM_CXSCREEN);
-        let screen_h = GetSystemMetrics(SM_CYSCREEN);
-        let x = pt.x.clamp(10, (screen_w - px_w - 10).max(10));
-        let y = (pt.y - px_h - 6).clamp(10, (screen_h - px_h - 10).max(10));
+        let mon = taskbar_native::monitor_rect_at(pt.x, pt.y);
+        let x = pt
+            .x
+            .clamp(mon.left + 10, (mon.right - px_w - 10).max(mon.left + 10));
+        // Prefer above cursor; flip below cursor if near top of monitor
+        let y = if pt.y - px_h - 6 >= mon.top + 10 {
+            pt.y - px_h - 6
+        } else {
+            (pt.y + 6).clamp(mon.top + 10, (mon.bottom - px_h - 10).max(mon.top + 10))
+        };
 
         let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, px_w, px_h, SWP_SHOWWINDOW);
         let _ = ShowWindow(hwnd, SW_SHOW);

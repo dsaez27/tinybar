@@ -210,52 +210,77 @@ pub fn extract_icon_from_path(path: &str) -> Option<IconRgba> {
 }
 
 /// Extracts the highest-resolution icon available for a running window:
-/// prefers Shell 48x48 exe icon first (crispest on HiDPI), then WM_GETICON(ICON_BIG) / GCLP_HICON.
+/// prefers `WM_GETICON(ICON_BIG)` for generic host EXEs (UWP `ApplicationFrameHost.exe`,
+/// Java/Python/Electron hosts) or when it provides a crisp >=32px icon, otherwise uses
+/// the high-res 48x48 Shell icon from `exe_path`.
 pub fn extract_icon_for_window(hwnd: Option<HWND>, exe_path: &str) -> Option<IconRgba> {
-    // 1. Prefer high-res 48x48 Shell icon from exe_path (almost always sharper than 16px/32px HWND icon)
+    let lower_exe = exe_path.to_lowercase();
+    let is_generic_host = lower_exe.ends_with("\\applicationframehost.exe")
+        || lower_exe.ends_with("\\javaw.exe")
+        || lower_exe.ends_with("\\java.exe")
+        || lower_exe.ends_with("\\pythonw.exe")
+        || lower_exe.ends_with("\\python.exe");
+
+    let hwnd_icon = hwnd.and_then(|h| unsafe {
+        let mut hicon = HICON::default();
+        let mut result: usize = 0;
+        if SendMessageTimeoutW(
+            h,
+            WM_GETICON,
+            WPARAM(ICON_BIG as usize),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            50,
+            Some(&mut result),
+        )
+        .0 != 0
+            && result != 0
+        {
+            hicon = HICON(result as *mut c_void);
+        }
+        if hicon.is_invalid() {
+            let raw = GetClassLongPtrW(h, GCLP_HICON);
+            if raw != 0 {
+                hicon = HICON(raw as *mut c_void);
+            }
+        }
+        if hicon.is_invalid() {
+            let raw = GetClassLongPtrW(h, GCLP_HICONSM);
+            if raw != 0 {
+                hicon = HICON(raw as *mut c_void);
+            }
+        }
+        if !hicon.is_invalid() {
+            hicon_to_premultiplied_bgra(hicon)
+        } else {
+            None
+        }
+    });
+
+    if is_generic_host {
+        if let Some(icon) = hwnd_icon {
+            return Some(icon);
+        }
+    } else if let Some(ref icon) = hwnd_icon {
+        if icon.width >= 32 && icon.height >= 32 {
+            // Prefer Shell 48x48 exe icon for regular desktop apps if available,
+            // unless exe_path is empty.
+            if !exe_path.is_empty() {
+                if let Some(shell_icon) = extract_icon_from_path(exe_path) {
+                    return Some(shell_icon);
+                }
+            }
+            return hwnd_icon;
+        }
+    }
+
     if !exe_path.is_empty() {
         if let Some(icon) = extract_icon_from_path(exe_path) {
             return Some(icon);
         }
     }
 
-    // 2. Fallback to window's own ICON_BIG / GCLP_HICON
-    if let Some(h) = hwnd {
-        unsafe {
-            let mut hicon = HICON::default();
-            let mut result: usize = 0;
-            if SendMessageTimeoutW(
-                h,
-                WM_GETICON,
-                WPARAM(ICON_BIG as usize),
-                LPARAM(0),
-                SMTO_ABORTIFHUNG,
-                50,
-                Some(&mut result),
-            )
-            .0 != 0
-                && result != 0
-            {
-                hicon = HICON(result as *mut c_void);
-            }
-            if hicon.is_invalid() {
-                let raw = GetClassLongPtrW(h, GCLP_HICON);
-                if raw != 0 {
-                    hicon = HICON(raw as *mut c_void);
-                }
-            }
-            if hicon.is_invalid() {
-                let raw = GetClassLongPtrW(h, GCLP_HICONSM);
-                if raw != 0 {
-                    hicon = HICON(raw as *mut c_void);
-                }
-            }
-            if !hicon.is_invalid() {
-                return hicon_to_premultiplied_bgra(hicon);
-            }
-        }
-    }
-    None
+    hwnd_icon
 }
 
 /// Converts an HICON into clean premultiplied BGRA pixels, properly handling both

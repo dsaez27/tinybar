@@ -32,19 +32,21 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetSystemMetrics, GetWindowRect,
-    IsIconic, IsWindow, IsWindowVisible, LoadCursorW, PostMessageW, RegisterClassExW,
-    SetForegroundWindow, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW,
-    SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW,
-    WM_CLOSE, WM_ERASEBKGND, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCACTIVATE, WM_PAINT, WNDCLASSEXW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowRect, IsIconic,
+    IsWindow, IsWindowVisible, KillTimer, LoadCursorW, PostMessageW, RegisterClassExW,
+    SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST,
+    IDC_ARROW, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW, WM_CLOSE,
+    WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_NCACTIVATE,
+    WM_PAINT, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::backdrop;
 use crate::config::{AccentPreset, BackdropMaterial, BarMode};
+use crate::taskbar_native;
 use crate::theme::{palette, rgba};
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const TIMER_PREVIEW_LEAVE: usize = 21;
 const HEADER_H: f32 = 26.0;
 const PAD: f32 = 8.0;
 const CARD_GAP: f32 = 8.0;
@@ -71,6 +73,7 @@ struct PreviewState {
     dip_h: f32,
     hovered_card: Option<usize>,
     hovered_close: Option<usize>,
+    pressed_card: Option<usize>,
     tracking_mouse: bool,
     _d2d: ID2D1Factory,
     _dwrite: IDWriteFactory,
@@ -182,14 +185,16 @@ impl PreviewState {
             self.rt.DrawRoundedRectangle(&outer, &border_b, 1.0, None);
 
             for (i, card) in self.cards.iter().enumerate() {
-                if self.hovered_card == Some(i) && self.cards.len() > 1 {
+                if self.hovered_card == Some(i) {
                     let card_rr = D2D1_ROUNDED_RECT {
                         rect: card.rect,
                         radiusX: 7.0,
                         radiusY: 7.0,
                     };
                     self.rt.FillRoundedRectangle(&card_rr, &hover_b);
-                    self.rt.DrawRoundedRectangle(&card_rr, &border_b, 1.0, None);
+                    if self.cards.len() > 1 {
+                        self.rt.DrawRoundedRectangle(&card_rr, &border_b, 1.0, None);
+                    }
                 }
 
                 draw_text(
@@ -241,7 +246,31 @@ unsafe extern "system" fn preview_wndproc(
             let _ = ValidateRect(hwnd, None);
             return LRESULT(0);
         }
+        WM_TIMER => {
+            if wparam.0 == TIMER_PREVIEW_LEAVE {
+                let _ = KillTimer(hwnd, TIMER_PREVIEW_LEAVE);
+                if !is_cursor_inside() {
+                    hide();
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_LBUTTONDOWN => {
+            let px = loword(lparam.0 as usize) as f32;
+            let py = hiword(lparam.0 as usize) as f32;
+            PREVIEW_STATE.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(st) = b.as_mut() {
+                        let sc = st.scale();
+                        let (hc, _) = st.hit_test(px / sc, py / sc);
+                        st.pressed_card = hc;
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
         WM_MOUSEMOVE => {
+            let _ = KillTimer(hwnd, TIMER_PREVIEW_LEAVE);
             let px = loword(lparam.0 as usize) as f32;
             let py = hiword(lparam.0 as usize) as f32;
             PREVIEW_STATE.with(|cell| {
@@ -276,10 +305,35 @@ unsafe extern "system" fn preview_wndproc(
                         st.tracking_mouse = false;
                         st.hovered_card = None;
                         st.hovered_close = None;
+                        st.pressed_card = None;
+                    }
+                }
+            });
+            // 140ms grace period so crossing the 8px gap back to the bar never flickers
+            SetTimer(hwnd, TIMER_PREVIEW_LEAVE, 140, None);
+            return LRESULT(0);
+        }
+        WM_MBUTTONUP => {
+            let px = loword(lparam.0 as usize) as f32;
+            let py = hiword(lparam.0 as usize) as f32;
+            let mut to_close: Option<HWND> = None;
+            PREVIEW_STATE.with(|cell| {
+                if let Ok(b) = cell.try_borrow() {
+                    if let Some(st) = b.as_ref() {
+                        let sc = st.scale();
+                        let (hc, _) = st.hit_test(px / sc, py / sc);
+                        if let Some(idx) = hc {
+                            to_close = st.cards.get(idx).map(|c| c.target_hwnd);
+                        }
                     }
                 }
             });
             hide();
+            if let Some(target) = to_close {
+                if IsWindow(target).as_bool() {
+                    let _ = PostMessageW(target, WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+            }
             return LRESULT(0);
         }
         WM_LBUTTONUP => {
@@ -287,13 +341,16 @@ unsafe extern "system" fn preview_wndproc(
             let py = hiword(lparam.0 as usize) as f32;
             let mut action: Option<(HWND, bool)> = None;
             PREVIEW_STATE.with(|cell| {
-                if let Ok(b) = cell.try_borrow() {
-                    if let Some(st) = b.as_ref() {
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(st) = b.as_mut() {
+                        let pressed = st.pressed_card.take();
                         let sc = st.scale();
                         let (hc, hcl) = st.hit_test(px / sc, py / sc);
                         if let Some(idx) = hc {
-                            if let Some(card) = st.cards.get(idx) {
-                                action = Some((card.target_hwnd, hcl == Some(idx)));
+                            if pressed == Some(idx) {
+                                if let Some(card) = st.cards.get(idx) {
+                                    action = Some((card.target_hwnd, hcl == Some(idx)));
+                                }
                             }
                         }
                     }
@@ -441,6 +498,7 @@ fn ensure_init(material: BackdropMaterial, glass_opacity: u8, dark: bool) {
                 dip_h: 160.0,
                 hovered_card: None,
                 hovered_close: None,
+                pressed_card: None,
                 tracking_mouse: false,
                 _d2d: d2d,
                 _dwrite: dwrite,
@@ -604,12 +662,14 @@ pub fn show_windows(
             });
             backdrop::apply_popup_backdrop(st.hwnd, material, BarMode::Floating, dark, glass_opacity);
 
-            let screen_w = GetSystemMetrics(SM_CXSCREEN);
-            let screen_h = GetSystemMetrics(SM_CYSCREEN);
+            let mon = taskbar_native::monitor_rect_at(anchor_center_x, bar_top_y);
             let gap = (8.0 * sc).round() as i32;
-            let x = (anchor_center_x - px_w / 2).clamp(8, (screen_w - px_w - 8).max(8));
-            let y = (bar_top_y - px_h - gap).clamp(8, (screen_h - px_h - 8).max(8));
+            let x = (anchor_center_x - px_w / 2)
+                .clamp(mon.left + 8, (mon.right - px_w - 8).max(mon.left + 8));
+            let y = (bar_top_y - px_h - gap)
+                .clamp(mon.top + 8, (mon.bottom - px_h - 8).max(mon.top + 8));
 
+            let _ = KillTimer(st.hwnd, TIMER_PREVIEW_LEAVE);
             let _ = SetWindowPos(
                 st.hwnd,
                 HWND_TOPMOST,
@@ -619,7 +679,6 @@ pub fn show_windows(
                 px_h,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
-            let _ = ShowWindow(st.hwnd, SW_SHOW);
             let _ = InvalidateRect(st.hwnd, None, false);
         }
     });

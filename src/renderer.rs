@@ -8,7 +8,7 @@ use windows::Win32::Graphics::Direct2D::Common::{
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-    D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_FACTORY_TYPE_SINGLE_THREADED,
     D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES,
     D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
@@ -269,11 +269,15 @@ impl Renderer {
         }
     }
 
-    pub fn clear_stale_icons(&mut self, apps: &[AppItem]) {
+    pub fn clear_stale_icons(&mut self, apps: &[AppItem], pinned_tray: &[TrayEntry]) {
         let valid: std::collections::HashSet<&str> =
             apps.iter().map(|a| a.icon_key.as_str()).collect();
         self.bitmap_cache.retain(|k, _| valid.contains(k.as_str()));
         self.icon_pixels.retain(|k, _| valid.contains(k.as_str()));
+        let valid_tray: std::collections::HashSet<&str> =
+            pinned_tray.iter().map(|e| e.exe_path.as_str()).collect();
+        self.pinned_tray_bitmaps
+            .retain(|k, _| valid_tray.contains(k.as_str()));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -444,8 +448,8 @@ impl Renderer {
                                 self.rt.FillRoundedRectangle(&rr, &active_brush);
                             }
 
-                            // Crisp high-res downsampled app icon with calm Fluent/macOS lift
-                            let base_sz = (item.height - 11.0).clamp(19.0, 23.0);
+                            // Crisp high-res downsampled app icon clamped to item.width so icons never overlap
+                            let base_sz = (item.height - 11.0).clamp(18.0, 23.0).min((item.width - 4.0).max(14.0));
                             let icon_sz = base_sz * (1.0 + lift * 0.06);
                             let ix = item.x + (item.width - icon_sz) * 0.5;
                             let iy = item.y + (item.height - icon_sz) * 0.5 - 1.2 - lift * 0.8;
@@ -603,12 +607,34 @@ impl Renderer {
                     }
                     ElementKind::Battery => {
                         if let Some(bat) = sys.battery {
-                            let label = if bat.charging {
-                                format!("⚡{}%", bat.percent)
+                            // Crisp Segoe Fluent Icons battery/charging glyph + percentage
+                            let glyph = if bat.charging {
+                                "\u{E945}" // LightningBolt
+                            } else if bat.percent >= 80 {
+                                "\u{E83F}" // Battery10
+                            } else if bat.percent >= 50 {
+                                "\u{E856}" // Battery6
+                            } else if bat.percent >= 20 {
+                                "\u{E853}" // Battery3
                             } else {
-                                format!("{}%", bat.percent)
+                                "\u{E850}" // Battery0
                             };
-                            draw_text(&self.rt, &self.small_fmt, &label, rect, &fg_brush);
+                            let icon_r = D2D_RECT_F {
+                                left: rect.left + 2.0,
+                                top: rect.top,
+                                right: rect.left + 18.0,
+                                bottom: rect.bottom,
+                            };
+                            let pct_r = D2D_RECT_F {
+                                left: rect.left + 16.0,
+                                top: rect.top,
+                                right: rect.right,
+                                bottom: rect.bottom,
+                            };
+                            let glyph_brush = if bat.charging { &accent_brush } else { &fg_brush };
+                            draw_text(&self.rt, &self.icon_fmt, glyph, icon_r, glyph_brush);
+                            let label = format!("{}%", bat.percent);
+                            draw_text(&self.rt, &self.small_fmt, &label, pct_r, &fg_brush);
                         }
                     }
                     ElementKind::Clock => {
@@ -661,7 +687,7 @@ unsafe fn draw_text(
         fmt,
         &rect,
         brush,
-        D2D1_DRAW_TEXT_OPTIONS_NONE,
+        D2D1_DRAW_TEXT_OPTIONS_CLIP,
         windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
     );
 }

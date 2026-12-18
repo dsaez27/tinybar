@@ -3,17 +3,20 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use windows::core::w;
-use windows::Win32::Foundation::{COLORREF, HWND, RECT};
-use windows::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, SetWindowRgn, HGDIOBJ, HRGN};
+use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT};
+use windows::Win32::Graphics::Gdi::{
+    CreateRectRgn, DeleteObject, GetMonitorInfoW, MonitorFromPoint, SetWindowRgn, HGDIOBJ, HRGN,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, FindWindowW, GetClassNameW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
-    IsWindow, IsWindowVisible, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, SystemParametersInfoW, GWL_EXSTYLE, HWND_BOTTOM, HWND_TOPMOST, LWA_ALPHA,
-    SM_CXSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPIF_SENDCHANGE,
-    SPI_GETWORKAREA, SPI_SETWORKAREA, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WS_EX_LAYERED,
-    WS_EX_TRANSPARENT,
+    FindWindowExW, FindWindowW, GetClassNameW, GetForegroundWindow, GetSystemMetrics,
+    GetWindowLongPtrW, GetWindowRect, IsWindow, IsWindowVisible, SetLayeredWindowAttributes,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, GWL_EXSTYLE, HWND_BOTTOM,
+    HWND_TOPMOST, LWA_ALPHA, SM_CXSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    SPIF_SENDCHANGE, SPI_GETWORKAREA, SPI_SETWORKAREA, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    WS_EX_LAYERED, WS_EX_TRANSPARENT,
 };
 
 use crate::config::BarMode;
@@ -120,9 +123,64 @@ unsafe fn restore_saved_workarea() {
 
 pub fn is_native_tray_hwnd(hwnd: HWND) -> bool {
     let raw = PRIMARY_TRAY_HWND.load(Ordering::Relaxed);
-    raw != 0
-        && hwnd.0 as isize == raw
-        && unsafe { IsWindow(hwnd).as_bool() }
+    if raw != 0 && hwnd.0 as isize == raw && unsafe { IsWindow(hwnd).as_bool() } {
+        return true;
+    }
+    unsafe { IsWindow(hwnd).as_bool() && tray_class_is_native(hwnd) }
+}
+
+/// Returns the monitor bounding rectangle containing `(x, y)` (for multi-monitor popup clamping).
+pub fn monitor_rect_at(x: i32, y: i32) -> RECT {
+    unsafe {
+        let hmon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            return mi.rcMonitor;
+        }
+        RECT {
+            left: 0,
+            top: 0,
+            right: GetSystemMetrics(SM_CXSCREEN),
+            bottom: GetSystemMetrics(SM_CYSCREEN),
+        }
+    }
+}
+
+/// Returns `true` if a non-desktop, non-TinyBar foreground window covers `mon_rc` (fullscreen game/video).
+pub fn is_foreground_fullscreen(own_hwnd: HWND, mon_rc: RECT) -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_invalid() || fg == own_hwnd || !IsWindowVisible(fg).as_bool() {
+            return false;
+        }
+        let mut class_buf = [0u16; 64];
+        let len = GetClassNameW(fg, &mut class_buf);
+        if len > 0 {
+            let cls = String::from_utf16_lossy(&class_buf[..len as usize]);
+            if matches!(
+                cls.as_str(),
+                "Progman"
+                    | "WorkerW"
+                    | "Shell_TrayWnd"
+                    | "Shell_SecondaryTrayWnd"
+                    | "TinyStartPaletteClass"
+                    | "TinySettingsWindowClass"
+            ) {
+                return false;
+            }
+        }
+        let mut rc = RECT::default();
+        if GetWindowRect(fg, &mut rc).is_err() {
+            return false;
+        }
+        rc.left <= mon_rc.left
+            && rc.top <= mon_rc.top
+            && rc.right >= mon_rc.right
+            && rc.bottom >= mon_rc.bottom
+    }
 }
 
 unsafe fn tray_class_is_native(hwnd: HWND) -> bool {
@@ -259,21 +317,28 @@ unsafe fn make_tray_visible(hwnd: HWND) {
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex as isize);
         let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
         let _ = ShowWindow(hwnd, SW_SHOW);
-        let mut rc = RECT::default();
-        if GetWindowRect(hwnd, &mut rc).is_ok() {
-            let screen_h = GetSystemMetrics(SM_CYSCREEN);
-            let screen_w = GetSystemMetrics(SM_CXSCREEN);
-            let tray_h = (rc.bottom - rc.top).clamp(40, 80);
-            if rc.top >= screen_h {
-                let _ = SetWindowPos(
-                    hwnd,
-                    HWND_TOPMOST,
-                    0,
-                    screen_h - tray_h,
-                    screen_w,
-                    tray_h,
-                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                );
+        // Only force primary-monitor reposition for Shell_TrayWnd (never stack Shell_SecondaryTrayWnd)
+        let mut cls_buf = [0u16; 64];
+        let clen = GetClassNameW(hwnd, &mut cls_buf);
+        let is_primary_cls = clen > 0
+            && String::from_utf16_lossy(&cls_buf[..clen as usize]) == "Shell_TrayWnd";
+        if is_primary_cls {
+            let mut rc = RECT::default();
+            if GetWindowRect(hwnd, &mut rc).is_ok() {
+                let screen_h = GetSystemMetrics(SM_CYSCREEN);
+                let screen_w = GetSystemMetrics(SM_CXSCREEN);
+                let tray_h = (rc.bottom - rc.top).clamp(40, 80);
+                if rc.top >= screen_h {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        HWND_TOPMOST,
+                        0,
+                        screen_h - tray_h,
+                        screen_w,
+                        tray_h,
+                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    );
+                }
             }
         }
     }
@@ -381,7 +446,7 @@ impl AppBarGuard {
             let screen_h = (mon_rc.bottom - mon_rc.top).max(240);
             let is_primary = mon_rc.left == 0 && mon_rc.top == 0;
 
-            let reserve_h = if auto_hide || compact_width || !is_primary {
+            let reserve_h = if auto_hide || compact_width || !is_primary || !is_native_hidden() {
                 0
             } else {
                 match mode {
@@ -390,20 +455,22 @@ impl AppBarGuard {
                 }
             };
 
-            if is_primary
+            if is_native_hidden()
                 && (reserve_h != self.last_reserve_h
-                    || screen_w != self.last_screen_w
-                    || screen_h != self.last_screen_h)
+                    || (is_primary
+                        && (screen_w != self.last_screen_w || screen_h != self.last_screen_h)))
             {
+                let prim_w = GetSystemMetrics(SM_CXSCREEN);
+                let prim_h = GetSystemMetrics(SM_CYSCREEN);
                 self.last_reserve_h = reserve_h;
-                self.last_screen_w = screen_w;
-                self.last_screen_h = screen_h;
+                self.last_screen_w = prim_w;
+                self.last_screen_h = prim_h;
                 save_workarea_once();
                 let mut work = RECT {
                     left: 0,
                     top: 0,
-                    right: screen_w,
-                    bottom: (screen_h - reserve_h).max(200),
+                    right: prim_w,
+                    bottom: (prim_h - reserve_h).max(200),
                 };
                 let _ = SystemParametersInfoW(
                     SPI_SETWORKAREA,

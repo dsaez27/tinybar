@@ -9,7 +9,7 @@ use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_MAINWINDOW, DWMSBT_NONE,
     DWMSBT_TABBEDWINDOW, DWMSBT_TRANSIENTWINDOW, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
     DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
-    DWMWCP_DONOTROUND, DWMWCP_ROUND, DWMWCP_ROUNDSMALL, DWM_SYSTEMBACKDROP_TYPE,
+    DWMWCP_DONOTROUND, DWMWCP_ROUND, DWM_SYSTEMBACKDROP_TYPE,
     DWM_WINDOW_CORNER_PREFERENCE,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
@@ -41,8 +41,10 @@ pub fn current_blur_level() -> BlurLevel {
 }
 
 pub fn should_clear_transparent(material: BackdropMaterial) -> bool {
-    matches!(material, BackdropMaterial::Acrylic)
-        || (material == BackdropMaterial::Glass && current_blur_level() == BlurLevel::Strong)
+    matches!(
+        material,
+        BackdropMaterial::Acrylic | BackdropMaterial::Mica | BackdropMaterial::MicaAlt
+    ) || (material == BackdropMaterial::Glass && current_blur_level() != BlurLevel::None)
 }
 
 /// Effective backdrop material & opacity for floating popups (context menu, tray,
@@ -183,7 +185,7 @@ pub fn apply_backdrop(
 
         let corner_pref: DWM_WINDOW_CORNER_PREFERENCE = match mode {
             BarMode::Floating => DWMWCP_ROUND,
-            BarMode::Edge => DWMWCP_ROUNDSMALL,
+            BarMode::Edge => DWMWCP_DONOTROUND,
         };
         let _ = DwmSetWindowAttribute(
             hwnd,

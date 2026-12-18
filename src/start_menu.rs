@@ -1832,7 +1832,8 @@ impl StartMenuState {
                         .sum();
                     let thumb_h = (view_h * (view_h / total_h)).clamp(28.0, view_h);
                     let max_scroll = (total_h - view_h).max(1.0);
-                    let ty = lr.top + (scrolled / max_scroll) * (view_h - thumb_h);
+                    let ratio = (scrolled / max_scroll).clamp(0.0, 1.0);
+                    let ty = lr.top + ratio * (view_h - thumb_h);
                     let sb_rr = D2D1_ROUNDED_RECT {
                         rect: D2D_RECT_F {
                             left: lr.right + crate::theme::SPACE_XS,
@@ -2386,7 +2387,8 @@ unsafe extern "system" fn start_wndproc(
                                     }
                                 }
                                 None => {
-                                    if st.pending_power.is_some() {
+                                    if st.actions_open || st.pending_power.is_some() {
+                                        st.actions_open = false;
                                         st.pending_power = None;
                                         st.request_paint();
                                     }
@@ -2982,6 +2984,13 @@ pub fn toggle(
         unsafe {
             if IsWindowVisible(st.hwnd).as_bool() {
                 hide_hwnd = Some(st.hwnd);
+                let _ = st.rt.Resize(&D2D_SIZE_U {
+                    width: 1,
+                    height: 1,
+                });
+                if st.bitmaps.len() > 64 {
+                    st.bitmaps.clear();
+                }
                 return None;
             }
 

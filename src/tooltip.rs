@@ -376,10 +376,12 @@ pub fn show(
 
 pub fn hide() {
     TIP_STATE.with(|cell| {
-        if let Some(st) = cell.borrow().as_ref() {
-            unsafe {
-                if IsWindowVisible(st.hwnd).as_bool() {
-                    let _ = ShowWindow(st.hwnd, SW_HIDE);
+        if let Ok(b) = cell.try_borrow() {
+            if let Some(st) = b.as_ref() {
+                unsafe {
+                    if IsWindowVisible(st.hwnd).as_bool() {
+                        let _ = ShowWindow(st.hwnd, SW_HIDE);
+                    }
                 }
             }
         }

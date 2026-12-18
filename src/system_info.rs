@@ -21,7 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, PostMessageW, SC_TASKLIST, SW_SHOW, WM_SYSCOMMAND,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct VolumeState {
     pub percent: u8,
     pub muted: bool,
@@ -158,11 +158,45 @@ pub fn get_volume_state() -> VolumeState {
     }
 }
 
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+
+fn cached_io_status() -> &'static Mutex<(VolumeState, NetworkState)> {
+    static CACHE: OnceLock<Mutex<(VolumeState, NetworkState)>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let init_vol = get_volume_state();
+        let init_net = NetworkState::Connected;
+        let m = Mutex::new((init_vol, init_net));
+        // Spawn a single lightweight background thread for out-of-proc COM polling
+        // so NetworkListManager / Audio RPC never stalls the UI thread or WH_KEYBOARD_LL.
+        std::thread::spawn(|| unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            loop {
+                let vol = get_volume_state();
+                let net = get_network_state();
+                if let Ok(mut g) = cached_io_status().lock() {
+                    *g = (vol, net);
+                }
+                std::thread::sleep(Duration::from_millis(1500));
+            }
+            #[allow(unreachable_code)]
+            CoUninitialize();
+        });
+        m
+    })
+}
+
 pub fn toggle_volume_mute() {
     if let Some(ep) = get_audio_endpoint() {
         unsafe {
             if let Ok(muted) = ep.GetMute() {
-                let _ = ep.SetMute(!muted.as_bool(), std::ptr::null());
+                let next_muted = !muted.as_bool();
+                let _ = ep.SetMute(next_muted, std::ptr::null());
+                if let Ok(mut g) = cached_io_status().lock() {
+                    g.0.muted = next_muted;
+                }
             }
         }
     }
@@ -176,6 +210,13 @@ pub fn adjust_volume(delta_percent: i32) {
                 let _ = ep.SetMasterVolumeLevelScalar(next, std::ptr::null());
                 if next > 0.0 {
                     let _ = ep.SetMute(false, std::ptr::null());
+                }
+                if let Ok(mut g) = cached_io_status().lock() {
+                    g.0.percent = (next * 100.0).round().clamp(0.0, 100.0) as u8;
+                    if next > 0.0 {
+                        g.0.muted = false;
+                    }
+                    g.0.available = true;
                 }
             }
         }
@@ -240,9 +281,13 @@ pub fn get_clock(use_24h: bool) -> (String, String) {
 
 pub fn poll_system_snapshot(use_24h: bool, tray_count: usize) -> SystemSnapshot {
     let (time_str, date_str) = get_clock(use_24h);
+    let (volume, network) = cached_io_status()
+        .lock()
+        .map(|g| *g)
+        .unwrap_or((VolumeState::default(), NetworkState::Connected));
     SystemSnapshot {
-        volume: get_volume_state(),
-        network: get_network_state(),
+        volume,
+        network,
         battery: get_battery_state(),
         tray_count,
         time_str,

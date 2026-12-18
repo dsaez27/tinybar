@@ -28,9 +28,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetSystemMetrics, IsWindowVisible, LoadCursorW,
-    PostMessageW, RegisterClassExW, SetForegroundWindow, SetWindowPos, ShowWindow, CS_HREDRAW,
-    CS_VREDRAW, HTCAPTION, HTCLIENT, HWND_TOP, IDC_ARROW, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, IsWindowVisible, LoadCursorW, PostMessageW,
+    RegisterClassExW, SetForegroundWindow, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW,
+    HTCAPTION, HTCLIENT, HWND_TOP, IDC_ARROW, SWP_NOACTIVATE,
     SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WM_CAPTURECHANGED, WM_CLOSE, WM_DPICHANGED,
     WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
     WM_NCACTIVATE, WM_NCHITTEST, WM_PAINT, WNDCLASSEXW, WS_EX_APPWINDOW, WS_POPUP,
@@ -42,6 +42,7 @@ use crate::config::{
     Config, PalettePosition,
 };
 use crate::system_info::open_uri;
+use crate::taskbar_native;
 use crate::theme::{accent_color, palette};
 
 const WIN_W: f32 = 760.0;
@@ -198,6 +199,7 @@ impl SettingsState {
             }
             Action::ResetDefaults => {
                 self.cfg = Config::default();
+                backdrop::set_blur_level(self.cfg.blur_level);
                 backdrop::apply_backdrop(
                     self.hwnd,
                     BackdropMaterial::Acrylic,
@@ -1119,8 +1121,8 @@ impl SettingsState {
                             rect: pr,
                             action: act,
                         });
-                        let active =
-                            self.cfg.material == BackdropMaterial::Glass && self.cfg.blur_level == *bl;
+                        let is_glass = self.cfg.material == BackdropMaterial::Glass;
+                        let active = is_glass && self.cfg.blur_level == *bl;
                         let rr = D2D1_ROUNDED_RECT {
                             rect: pr,
                             radiusX: 8.0,
@@ -1140,7 +1142,13 @@ impl SettingsState {
                             if active { 1.5 } else { 1.0 },
                             None,
                         );
-                        draw_text(&self.rt, &self.pill_fmt, bl.label(), pr, &fg_b);
+                        draw_text(
+                            &self.rt,
+                            &self.pill_fmt,
+                            bl.label(),
+                            pr,
+                            if is_glass { &fg_b } else { &muted_b },
+                        );
                     }
                     y += 70.0;
 
@@ -1764,6 +1772,16 @@ unsafe extern "system" fn settings_wndproc(
             let vk = wparam.0 as u16;
             if vk == VK_ESCAPE.0 {
                 let _ = ShowWindow(hwnd, SW_HIDE);
+                SETTINGS_STATE.with(|cell| {
+                    if let Ok(mut b) = cell.try_borrow_mut() {
+                        if let Some(st) = b.as_mut() {
+                            let _ = st.rt.Resize(&D2D_SIZE_U {
+                                width: 1,
+                                height: 1,
+                            });
+                        }
+                    }
+                });
             } else {
                 SETTINGS_STATE.with(|cell| {
                     if let Ok(mut b) = cell.try_borrow_mut() {
@@ -1981,7 +1999,8 @@ unsafe extern "system" fn settings_wndproc(
                                 let frac = ((dx - r.left) / (r.right - r.left)).clamp(0.0, 1.0);
                                 let op = (frac * 100.0).round() as u8;
                                 if op != st.cfg.glass_opacity {
-                                    st.apply_action(Action::SetOpacity(op));
+                                    st.cfg.glass_opacity = op;
+                                    st.request_paint();
                                 }
                             }
                             return;
@@ -1989,9 +2008,17 @@ unsafe extern "system" fn settings_wndproc(
                         if st.dragging_settings_opacity {
                             if let Some(r) = st.settings_slider_rect {
                                 let frac = ((dx - r.left) / (r.right - r.left)).clamp(0.0, 1.0);
-                                let op = (frac * 100.0).round() as u8;
+                                let op = ((frac * 100.0).round() as u8).clamp(20, 100);
                                 if op != st.cfg.settings_opacity {
-                                    st.apply_action(Action::SetSettingsOpacity(op));
+                                    st.cfg.settings_opacity = op;
+                                    backdrop::apply_backdrop(
+                                        st.hwnd,
+                                        BackdropMaterial::Acrylic,
+                                        BarMode::Floating,
+                                        st.dark,
+                                        op,
+                                    );
+                                    st.request_paint();
                                 }
                             }
                             return;
@@ -2031,6 +2058,7 @@ unsafe extern "system" fn settings_wndproc(
                             st.dragging_opacity = false;
                             st.dragging_settings_opacity = false;
                             was_dragging = true;
+                            st.notify_owner();
                             st.request_paint();
                             return;
                         }
@@ -2303,10 +2331,11 @@ pub fn open(owner_hwnd: HWND, notify_msg: u32, cfg: &Config, dark: bool) {
     if let Some((hwnd, px_w, px_h)) = show_params {
         unsafe {
             if !IsWindowVisible(hwnd).as_bool() {
-                let screen_w = GetSystemMetrics(SM_CXSCREEN);
-                let screen_h = GetSystemMetrics(SM_CYSCREEN);
-                let x = (screen_w - px_w) / 2;
-                let y = (screen_h - px_h) / 2;
+                let mut cur = POINT::default();
+                let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut cur);
+                let mon = taskbar_native::monitor_rect_at(cur.x, cur.y);
+                let x = mon.left + ((mon.right - mon.left) - px_w) / 2;
+                let y = mon.top + ((mon.bottom - mon.top) - px_h) / 2;
                 let _ = SetWindowPos(hwnd, HWND_TOP, x, y, px_w, px_h, SWP_SHOWWINDOW);
             }
             let _ = ShowWindow(hwnd, SW_SHOW);

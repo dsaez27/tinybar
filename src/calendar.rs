@@ -30,17 +30,18 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE, VK_LEFT, VK_RIGHT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetSystemMetrics, IsWindowVisible, KillTimer,
-    LoadCursorW, RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow,
-    CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, IsWindowVisible, KillTimer, LoadCursorW,
+    RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, CS_HREDRAW,
+    CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, SWP_NOACTIVATE,
     SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_ERASEBKGND,
-    WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_TIMER, WNDCLASSEXW,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_PAINT, WM_TIMER,
+    WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::backdrop;
 use crate::config::{AccentPreset, BackdropMaterial, BarMode};
 use crate::system_info::open_calendar_center;
+use crate::taskbar_native;
 use crate::theme::palette;
 
 const CAL_W: f32 = 328.0;
@@ -686,6 +687,7 @@ unsafe extern "system" fn cal_wndproc(
 ) -> LRESULT {
     match msg {
         WM_ERASEBKGND => return LRESULT(1),
+        WM_NCACTIVATE => return LRESULT(1),
         WM_PAINT => {
             CAL_STATE.with(|cell| {
                 if let Ok(mut b) = cell.try_borrow_mut() {
@@ -735,6 +737,7 @@ unsafe extern "system" fn cal_wndproc(
         WM_KEYDOWN => {
             let vk = wparam.0 as u16;
             if vk == VK_ESCAPE.0 {
+                let _ = KillTimer(hwnd, TIMER_CAL_ANIM);
                 let _ = ShowWindow(hwnd, SW_HIDE);
             } else if vk == VK_LEFT.0 || vk == VK_RIGHT.0 {
                 let delta = if vk == VK_LEFT.0 { -1 } else { 1 };
@@ -747,13 +750,13 @@ unsafe extern "system" fn cal_wndproc(
                     }
                 });
             } else if vk == 0x24 || vk == 0x54 {
-                // Home or 'T' jumps back to Today
+                // Home or 'T' jumps back to Today (and rebuilds calendar cells!)
                 CAL_STATE.with(|cell| {
                     if let Ok(mut b) = cell.try_borrow_mut() {
                         if let Some(st) = b.as_mut() {
-                            st.view_year = st.today_year;
-                            st.view_month = st.today_month;
-                            st.selected = Some((st.today_year, st.today_month, st.today_day));
+                            let (ty, tm, td) = (st.today_year, st.today_month, st.today_day);
+                            st.set_month(ty, tm);
+                            st.selected = Some((ty, tm, td));
                             st.request_paint();
                         }
                     }
@@ -1118,6 +1121,7 @@ pub fn toggle(
         let st = b.as_mut()?;
         unsafe {
             if IsWindowVisible(st.hwnd).as_bool() {
+                let _ = KillTimer(st.hwnd, TIMER_CAL_ANIM);
                 let _ = ShowWindow(st.hwnd, SW_HIDE);
                 return None;
             }
@@ -1146,12 +1150,13 @@ pub fn toggle(
             });
             backdrop::apply_popup_backdrop(st.hwnd, material, BarMode::Floating, dark, glass_opacity);
 
-            let screen_w = GetSystemMetrics(SM_CXSCREEN);
-            let screen_h = GetSystemMetrics(SM_CYSCREEN);
+            let mon = taskbar_native::monitor_rect_at(anchor_x, bar_top_y);
             let gap = (10.0 * scale).round() as i32;
             let slide_px = (12.0 * scale).round() as i32;
-            let x = (anchor_x - px_w / 2).clamp(10, (screen_w - px_w - 10).max(10));
-            let y = (bar_top_y - px_h - gap).clamp(10, (screen_h - px_h - 10).max(10));
+            let x = (anchor_x - px_w / 2)
+                .clamp(mon.left + 10, (mon.right - px_w - 10).max(mon.left + 10));
+            let y = (bar_top_y - px_h - gap)
+                .clamp(mon.top + 10, (mon.bottom - px_h - 10).max(mon.top + 10));
 
             st.target_x = x;
             st.target_y = y;
