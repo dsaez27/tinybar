@@ -150,10 +150,15 @@ struct BarBrushes {
     sep: ID2D1SolidColorBrush,
     border: ID2D1SolidColorBrush,
     top_hl: ID2D1SolidColorBrush,
+    low_bat: ID2D1SolidColorBrush,
 }
 
 pub struct Renderer {
-    _d2d_factory: ID2D1Factory,
+    hwnd: HWND,
+    width_px: u32,
+    height_px: u32,
+    dpi: f32,
+    d2d_factory: ID2D1Factory,
     _dwrite_factory: IDWriteFactory,
     rt: ID2D1HwndRenderTarget,
     text_fmt: IDWriteTextFormat,
@@ -246,10 +251,15 @@ impl Renderer {
                 sep: rt.CreateSolidColorBrush(&zero, None)?,
                 border: rt.CreateSolidColorBrush(&zero, None)?,
                 top_hl: rt.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 0.14), None)?,
+                low_bat: rt.CreateSolidColorBrush(&rgba(0.98, 0.45, 0.24, 1.0), None)?,
             };
 
             Ok(Self {
-                _d2d_factory: d2d_factory,
+                hwnd,
+                width_px: width_px.max(1),
+                height_px: height_px.max(1),
+                dpi,
+                d2d_factory,
                 _dwrite_factory: dwrite_factory,
                 rt,
                 text_fmt,
@@ -264,12 +274,84 @@ impl Renderer {
     }
 
     pub fn resize(&mut self, width_px: u32, height_px: u32, dpi: f32) {
+        self.width_px = width_px.max(1);
+        self.height_px = height_px.max(1);
+        self.dpi = dpi;
         unsafe {
             self.rt.SetDpi(dpi, dpi);
             let _ = self.rt.Resize(&D2D_SIZE_U {
-                width: width_px.max(1),
-                height: height_px.max(1),
+                width: self.width_px,
+                height: self.height_px,
             });
+        }
+    }
+
+    fn recreate_target(&mut self) {
+        unsafe {
+            let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: self.dpi,
+                dpiY: self.dpi,
+                ..Default::default()
+            };
+            let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+                hwnd: self.hwnd,
+                pixelSize: D2D_SIZE_U {
+                    width: self.width_px.max(1),
+                    height: self.height_px.max(1),
+                },
+                presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+            };
+            let Ok(rt) = self.d2d_factory.CreateHwndRenderTarget(&rt_props, &hwnd_props) else {
+                return;
+            };
+            rt.SetDpi(self.dpi, self.dpi);
+            rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            let zero = rgba(0.0, 0.0, 0.0, 0.0);
+            let (
+                Ok(fg),
+                Ok(muted),
+                Ok(hover),
+                Ok(active),
+                Ok(accent),
+                Ok(sep),
+                Ok(border),
+                Ok(top_hl),
+                Ok(low_bat),
+            ) = (
+                rt.CreateSolidColorBrush(&zero, None),
+                rt.CreateSolidColorBrush(&zero, None),
+                rt.CreateSolidColorBrush(&zero, None),
+                rt.CreateSolidColorBrush(&zero, None),
+                rt.CreateSolidColorBrush(&zero, None),
+                rt.CreateSolidColorBrush(&zero, None),
+                rt.CreateSolidColorBrush(&zero, None),
+                rt.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 0.14), None),
+                rt.CreateSolidColorBrush(&rgba(0.98, 0.45, 0.24, 1.0), None),
+            )
+            else {
+                return;
+            };
+            self.rt = rt;
+            self.brushes = BarBrushes {
+                fg,
+                muted,
+                hover,
+                active,
+                accent,
+                sep,
+                border,
+                top_hl,
+                low_bat,
+            };
+            self.bitmap_cache.clear();
+            self.pinned_tray_bitmaps.clear();
+            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(self.hwnd, None, false);
         }
     }
 
@@ -296,6 +378,7 @@ impl Renderer {
         pinned_tray: &[TrayEntry],
         sys: &SystemSnapshot,
         anim: &BarAnimState,
+        hovered: Option<ElementKind>,
     ) {
         let pal = palette(cfg.accent, dark, cfg.glass_opacity);
         unsafe {
@@ -325,6 +408,12 @@ impl Renderer {
             self.brushes.sep.SetColor(&pal.border);
             self.brushes.border.SetColor(&pal.border);
             self.brushes.top_hl.SetColor(&pal.specular_top);
+            let low_bat_col = if dark {
+                rgba(0.98, 0.45, 0.24, 1.0)
+            } else {
+                rgba(0.82, 0.24, 0.08, 1.0)
+            };
+            self.brushes.low_bat.SetColor(&low_bat_col);
 
             let fg_brush = self.brushes.fg.clone();
             let muted_brush = self.brushes.muted.clone();
@@ -332,6 +421,7 @@ impl Renderer {
             let active_brush = self.brushes.active.clone();
             let accent_brush = self.brushes.accent.clone();
             let sep_brush = self.brushes.sep.clone();
+            let low_bat_brush = self.brushes.low_bat.clone();
 
             // Fluent 2 / Liquid Glass 1px specular glass rim (replaces heavy DWM border/shadow)
             {
@@ -551,11 +641,7 @@ impl Renderer {
                                     .and_then(|rgba_img| rgba_img.to_d2d_bitmap(&self.rt));
                                 self.pinned_tray_bitmaps.insert(entry.exe_path.clone(), bmp);
                             }
-                            let is_hovered = anim.hover_alpha > 0.25
-                                && (anim.hover_x + anim.hover_w * 0.5
-                                    - (item.x + item.width * 0.5))
-                                    .abs()
-                                    < item.width * 0.5;
+                            let is_hovered = hovered == Some(ElementKind::PinnedTray(idx));
                             let icon_sz = if is_hovered { 17.0_f32 } else { 16.0_f32 };
                             let lift = if is_hovered { -0.8_f32 } else { 0.0_f32 };
                             let ix = item.x + (item.width - icon_sz) * 0.5;
@@ -650,28 +736,14 @@ impl Renderer {
                                 bottom: rect.bottom,
                             };
                             let low_bat = !bat.charging && bat.percent < 20;
-                            let low_col = if dark {
-                                rgba(0.98, 0.45, 0.24, 1.0)
-                            } else {
-                                rgba(0.82, 0.24, 0.08, 1.0)
-                            };
-                            let low_brush = if low_bat {
-                                self.rt.CreateSolidColorBrush(&low_col, None).ok()
-                            } else {
-                                None
-                            };
                             let glyph_brush = if bat.charging {
                                 &accent_brush
-                            } else if let Some(ref lb) = low_brush {
-                                lb
+                            } else if low_bat {
+                                &low_bat_brush
                             } else {
                                 &fg_brush
                             };
-                            let text_brush = if let Some(ref lb) = low_brush {
-                                lb
-                            } else {
-                                &fg_brush
-                            };
+                            let text_brush = if low_bat { &low_bat_brush } else { &fg_brush };
                             draw_text(&self.rt, &self.icon_fmt, glyph, icon_r, glyph_brush);
                             let label = format!("{}%", bat.percent);
                             draw_text(&self.rt, &self.small_fmt, &label, pct_r, text_brush);
@@ -699,7 +771,10 @@ impl Renderer {
                 }
             }
 
-            let _ = self.rt.EndDraw(None, None);
+            let res = self.rt.EndDraw(None, None);
+            if crate::theme::is_recreate_target(&res) {
+                self.recreate_target();
+            }
         }
     }
 

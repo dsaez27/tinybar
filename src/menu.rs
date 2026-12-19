@@ -15,10 +15,9 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
-    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_MEDIUM,
-    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
-    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
+    DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{InvalidateRect, ValidateRect};
@@ -29,14 +28,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    LoadCursorW, RegisterClassExW, SetForegroundWindow, SetWindowPos, ShowWindow, TranslateMessage,
+    IsWindow, LoadCursorW, RegisterClassExW, SetWindowPos, ShowWindow, TranslateMessage,
     CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, MSG, SWP_SHOWWINDOW, SW_SHOW, WA_INACTIVE,
-    WM_ACTIVATE, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_NCACTIVATE, WM_PAINT, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_ACTIVATE, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_NCACTIVATE, WM_PAINT, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::backdrop;
-use crate::config::{BackdropMaterial, BarMode, BlurLevel, Config};
+use crate::config::{BackdropMaterial, BarMode, Config};
 use crate::taskbar_native;
 use crate::theme::{apply_ellipsis_trimming, palette, rgba};
 use crate::windows_track::AppItem;
@@ -48,13 +48,8 @@ const PAD: f32 = 10.0;
 #[derive(Clone, PartialEq, Eq)]
 pub enum MenuAction {
     None,
-    SetMaterial(BackdropMaterial),
-    SetBlur(BlurLevel),
-    SetOpacity(u8),
-    SetMode(BarMode),
     #[allow(dead_code)]
     ToggleCompactWidth,
-    ToggleAutoHide,
     PinOrUnpinApp(String),
     CloseApp(Vec<HWND>),
     OpenSettings,
@@ -82,12 +77,13 @@ struct GlassMenuState {
     tracking_mouse: bool,
     chosen: MenuAction,
     done: bool,
-    _d2d: ID2D1Factory,
+    d2d: ID2D1Factory,
     _dwrite: IDWriteFactory,
     rt: ID2D1HwndRenderTarget,
-    sec_fmt: IDWriteTextFormat,
     row_fmt: IDWriteTextFormat,
-    pill_fmt: IDWriteTextFormat,
+    icon_fmt: Option<IDWriteTextFormat>,
+    px_w: u32,
+    px_h: u32,
 }
 
 thread_local! {
@@ -140,6 +136,36 @@ impl GlassMenuState {
         }
     }
 
+    fn recreate_target(&mut self) {
+        unsafe {
+            let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: self.dpi,
+                dpiY: self.dpi,
+                ..Default::default()
+            };
+            let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+                hwnd: self.hwnd,
+                pixelSize: D2D_SIZE_U {
+                    width: self.px_w.max(1),
+                    height: self.px_h.max(1),
+                },
+                presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+            };
+            if let Ok(rt) = self.d2d.CreateHwndRenderTarget(&rt_props, &hwnd_props) {
+                rt.SetDpi(self.dpi, self.dpi);
+                rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                self.rt = rt;
+                self.request_paint();
+            }
+        }
+    }
+
     fn paint(&mut self) {
         self.zones.clear();
         let w = self.dip_w;
@@ -171,15 +197,7 @@ impl GlassMenuState {
                 let _ = self.rt.EndDraw(None, None);
                 return;
             };
-            let Ok(card_b) = self.rt.CreateSolidColorBrush(&pal.card_bg, None) else {
-                let _ = self.rt.EndDraw(None, None);
-                return;
-            };
             let Ok(border_b) = self.rt.CreateSolidColorBrush(&pal.border, None) else {
-                let _ = self.rt.EndDraw(None, None);
-                return;
-            };
-            let Ok(accent_b) = self.rt.CreateSolidColorBrush(&pal.accent, None) else {
                 let _ = self.rt.EndDraw(None, None);
                 return;
             };
@@ -201,7 +219,6 @@ impl GlassMenuState {
             };
             self.rt.DrawRoundedRectangle(&outer_rr, &border_b, 1.0, None);
 
-            let inner_w = w - PAD * 2.0;
             let mut y = PAD;
 
             // Optional app-specific section
@@ -290,303 +307,12 @@ impl GlassMenuState {
                 y += 7.0;
             }
 
-            // Section: Material
-            draw_text(
-                &self.rt,
-                &self.sec_fmt,
-                "Material",
-                D2D_RECT_F {
-                    left: PAD + 2.0,
-                    top: y,
-                    right: w - PAD,
-                    bottom: y + 16.0,
-                },
-                &muted_b,
-            );
-            y += 18.0;
-            let mats = [
-                (BackdropMaterial::Glass, "Glass"),
-                (BackdropMaterial::Acrylic, "Acrylic"),
-                (BackdropMaterial::Mica, "Mica"),
-                (BackdropMaterial::Solid, "Sólido"),
-            ];
-            let gap = 5.0_f32;
-            let mat_w = (inner_w - gap * 3.0) / 4.0;
-            for (i, (m, lbl)) in mats.iter().enumerate() {
-                let x = PAD + i as f32 * (mat_w + gap);
-                let pr = D2D_RECT_F {
-                    left: x,
-                    top: y,
-                    right: x + mat_w,
-                    bottom: y + 26.0,
-                };
-                let act = MenuAction::SetMaterial(*m);
-                self.zones.push(MenuZone {
-                    rect: pr,
-                    action: act.clone(),
-                });
-                let active = self.cfg.material == *m
-                    || (*m == BackdropMaterial::Mica && self.cfg.material == BackdropMaterial::MicaAlt);
-                let rr = D2D1_ROUNDED_RECT {
-                    rect: pr,
-                    radiusX: 6.0,
-                    radiusY: 6.0,
-                };
-                self.rt.FillRoundedRectangle(
-                    &rr,
-                    if active || self.hovered.as_ref() == Some(&act) {
-                        &hover_b
-                    } else {
-                        &card_b
-                    },
-                );
-                self.rt.DrawRoundedRectangle(
-                    &rr,
-                    if active { &accent_b } else { &border_b },
-                    if active { 1.4 } else { 1.0 },
-                    None,
-                );
-                draw_text(&self.rt, &self.pill_fmt, lbl, pr, &fg_b);
-            }
-            y += 34.0;
-
-            // Section: Blur (Desenfoque)
-            draw_text(
-                &self.rt,
-                &self.sec_fmt,
-                "Desenfoque (Blur)",
-                D2D_RECT_F {
-                    left: PAD + 2.0,
-                    top: y,
-                    right: w - PAD,
-                    bottom: y + 16.0,
-                },
-                &muted_b,
-            );
-            y += 18.0;
-            let blurs = [
-                (BlurLevel::None, "Sin blur"),
-                (BlurLevel::Soft, "Suave"),
-                (BlurLevel::Strong, "Fuerte"),
-            ];
-            let blur_w = (inner_w - gap * 2.0) / 3.0;
-            for (i, (b, lbl)) in blurs.iter().enumerate() {
-                let x = PAD + i as f32 * (blur_w + gap);
-                let pr = D2D_RECT_F {
-                    left: x,
-                    top: y,
-                    right: x + blur_w,
-                    bottom: y + 26.0,
-                };
-                let act = MenuAction::SetBlur(*b);
-                let is_glass = self.cfg.material == BackdropMaterial::Glass;
-                if is_glass {
-                    self.zones.push(MenuZone {
-                        rect: pr,
-                        action: act.clone(),
-                    });
-                }
-                let active = is_glass && self.cfg.blur_level == *b;
-                let hovered = is_glass && self.hovered.as_ref() == Some(&act);
-                let rr = D2D1_ROUNDED_RECT {
-                    rect: pr,
-                    radiusX: 6.0,
-                    radiusY: 6.0,
-                };
-                self.rt.FillRoundedRectangle(
-                    &rr,
-                    if active || hovered {
-                        &hover_b
-                    } else {
-                        &card_b
-                    },
-                );
-                self.rt.DrawRoundedRectangle(
-                    &rr,
-                    if active { &accent_b } else { &border_b },
-                    if active { 1.4 } else { 1.0 },
-                    None,
-                );
-                draw_text(
-                    &self.rt,
-                    &self.pill_fmt,
-                    lbl,
-                    pr,
-                    if is_glass { &fg_b } else { &muted_b },
-                );
-            }
-            y += 34.0;
-
-            // Section: Opacidad rápida
-            let op_hdr = format!("Opacidad ({}%)", self.cfg.glass_opacity);
-            draw_text(
-                &self.rt,
-                &self.sec_fmt,
-                &op_hdr,
-                D2D_RECT_F {
-                    left: PAD + 2.0,
-                    top: y,
-                    right: w - PAD,
-                    bottom: y + 16.0,
-                },
-                &muted_b,
-            );
-            y += 18.0;
-            let ops: [(u8, &str); 5] = [
-                (0, "0%"),
-                (15, "15%"),
-                (35, "35%"),
-                (65, "65%"),
-                (100, "100%"),
-            ];
-            let op_w = (inner_w - gap * 4.0) / 5.0;
-            for (i, (val, lbl)) in ops.iter().enumerate() {
-                let x = PAD + i as f32 * (op_w + gap);
-                let pr = D2D_RECT_F {
-                    left: x,
-                    top: y,
-                    right: x + op_w,
-                    bottom: y + 24.0,
-                };
-                let act = MenuAction::SetOpacity(*val);
-                self.zones.push(MenuZone {
-                    rect: pr,
-                    action: act.clone(),
-                });
-                let active = self.cfg.glass_opacity == *val;
-                let rr = D2D1_ROUNDED_RECT {
-                    rect: pr,
-                    radiusX: 6.0,
-                    radiusY: 6.0,
-                };
-                self.rt.FillRoundedRectangle(
-                    &rr,
-                    if active || self.hovered.as_ref() == Some(&act) {
-                        &hover_b
-                    } else {
-                        &card_b
-                    },
-                );
-                self.rt.DrawRoundedRectangle(
-                    &rr,
-                    if active { &accent_b } else { &border_b },
-                    if active { 1.4 } else { 1.0 },
-                    None,
-                );
-                draw_text(&self.rt, &self.pill_fmt, lbl, pr, &fg_b);
-            }
-            y += 32.0;
-
-            // Divider
-            y += 2.0;
-            self.rt.DrawLine(
-                D2D_POINT_2F { x: PAD + 2.0, y },
-                D2D_POINT_2F {
-                    x: w - PAD - 2.0,
-                    y,
-                },
-                &border_b,
-                1.0,
-                None,
-            );
-            y += 8.0;
-
-            // Quick bar layout toggles (Flotante / Borde + Corto / Auto-ocultar)
-            let half_w = (inner_w - gap) / 2.0;
-            let layout_pills = [
-                (
-                    MenuAction::SetMode(if self.cfg.mode == BarMode::Floating {
-                        BarMode::Edge
-                    } else {
-                        BarMode::Floating
-                    }),
-                    if self.cfg.mode == BarMode::Floating {
-                        "Modo: Flotante"
-                    } else {
-                        "Modo: Borde"
-                    },
-                    self.cfg.mode == BarMode::Floating,
-                ),
-                (
-                    MenuAction::ToggleAutoHide,
-                    if self.cfg.auto_hide {
-                        "Auto-ocultar ✓"
-                    } else {
-                        "Auto-ocultar"
-                    },
-                    self.cfg.auto_hide,
-                ),
-            ];
-            for (i, (act, lbl, active)) in layout_pills.iter().enumerate() {
-                let x = PAD + i as f32 * (half_w + gap);
-                let pr = D2D_RECT_F {
-                    left: x,
-                    top: y,
-                    right: x + half_w,
-                    bottom: y + 26.0,
-                };
-                self.zones.push(MenuZone {
-                    rect: pr,
-                    action: act.clone(),
-                });
-                let rr = D2D1_ROUNDED_RECT {
-                    rect: pr,
-                    radiusX: 6.0,
-                    radiusY: 6.0,
-                };
-                self.rt.FillRoundedRectangle(
-                    &rr,
-                    if *active || self.hovered.as_ref() == Some(act) {
-                        &hover_b
-                    } else {
-                        &card_b
-                    },
-                );
-                self.rt.DrawRoundedRectangle(
-                    &rr,
-                    if *active { &accent_b } else { &border_b },
-                    if *active { 1.3 } else { 1.0 },
-                    None,
-                );
-                draw_text(&self.rt, &self.pill_fmt, lbl, pr, &fg_b);
-            }
-            y += 34.0;
-
-            // Divider
-            y += 2.0;
-            self.rt.DrawLine(
-                D2D_POINT_2F { x: PAD + 2.0, y },
-                D2D_POINT_2F {
-                    x: w - PAD - 2.0,
-                    y,
-                },
-                &border_b,
-                1.0,
-                None,
-            );
-            y += 7.0;
-
-            // Action rows (with crisp Segoe Fluent Icons)
+            // Action rows (with crisp cached Segoe Fluent Icons)
             let rows = [
                 (MenuAction::OpenSettings, "\u{E713}", "Configuración de TinyBar…", false),
                 (MenuAction::OpenConfig, "\u{E8E5}", "Abrir config.toml", false),
                 (MenuAction::Quit, "\u{E7E8}", "Salir (restaurar barra de Windows)", true),
             ];
-            let icon_fmt_opt = self._dwrite
-                .CreateTextFormat(
-                    w!("Segoe Fluent Icons"),
-                    None,
-                    DWRITE_FONT_WEIGHT_NORMAL,
-                    DWRITE_FONT_STYLE_NORMAL,
-                    DWRITE_FONT_STRETCH_NORMAL,
-                    12.5,
-                    w!(""),
-                )
-                .ok();
-            if let Some(ref ifmt) = icon_fmt_opt {
-                let _ = ifmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-                let _ = ifmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            }
             for (act, glyph, lbl, is_danger) in rows {
                 let rr_box = D2D_RECT_F {
                     left: PAD,
@@ -609,7 +335,7 @@ impl GlassMenuState {
                         if is_danger { &danger_b } else { &hover_b },
                     );
                 }
-                if let Some(ref ifmt) = icon_fmt_opt {
+                if let Some(ref ifmt) = self.icon_fmt {
                     draw_text(
                         &self.rt,
                         ifmt,
@@ -635,7 +361,10 @@ impl GlassMenuState {
                 y += 30.0;
             }
 
-            let _ = self.rt.EndDraw(None, None);
+            let res = self.rt.EndDraw(None, None);
+            if crate::theme::is_recreate_target(&res) {
+                self.recreate_target();
+            }
         }
     }
 }
@@ -768,6 +497,16 @@ unsafe extern "system" fn menu_wndproc(
             });
             return LRESULT(0);
         }
+        WM_CLOSE | WM_DESTROY => {
+            MENU_STATE.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(st) = b.as_mut() {
+                        st.done = true;
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
         _ => {}
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -778,6 +517,10 @@ pub fn show_context_menu(
     cfg: &Config,
     app_target: Option<&AppItem>,
 ) -> MenuAction {
+    // Prevent modal re-entrancy while another context menu pump is active
+    if MENU_STATE.with(|cell| cell.try_borrow().map(|b| b.is_some()).unwrap_or(true)) {
+        return MenuAction::None;
+    }
     let app_pin_info = app_target.map(|app| {
         let lbl = if app.is_pinned {
             "Desfijar de TinyBar"
@@ -793,7 +536,7 @@ pub fn show_context_menu(
         None => 0.0_f32,
     };
     let dip_w = MENU_W;
-    let dip_h = PAD * 2.0 + app_extra_h + 295.0;
+    let dip_h = PAD * 2.0 + app_extra_h + 88.0;
 
     unsafe {
         let hinstance = GetModuleHandleW(None).unwrap_or_default();
@@ -873,22 +616,6 @@ pub fn show_context_menu(
         rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
 
-        let Ok(sec_fmt) = dwrite.CreateTextFormat(
-            w!("Segoe UI Variable Text"),
-            None,
-            DWRITE_FONT_WEIGHT_SEMI_BOLD,
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
-            10.5,
-            w!(""),
-        ) else {
-            let _ = DestroyWindow(hwnd);
-            return MenuAction::None;
-        };
-        let _ = sec_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-        let _ = sec_fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        apply_ellipsis_trimming(&dwrite, &sec_fmt);
-
         let Ok(row_fmt) = dwrite.CreateTextFormat(
             w!("Segoe UI Variable Text"),
             None,
@@ -905,21 +632,21 @@ pub fn show_context_menu(
         let _ = row_fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         apply_ellipsis_trimming(&dwrite, &row_fmt);
 
-        let Ok(pill_fmt) = dwrite.CreateTextFormat(
-            w!("Segoe UI Variable Text"),
-            None,
-            DWRITE_FONT_WEIGHT_MEDIUM,
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
-            11.0,
-            w!(""),
-        ) else {
-            let _ = DestroyWindow(hwnd);
-            return MenuAction::None;
-        };
-        let _ = pill_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-        let _ = pill_fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        apply_ellipsis_trimming(&dwrite, &pill_fmt);
+        let icon_fmt = dwrite
+            .CreateTextFormat(
+                w!("Segoe Fluent Icons"),
+                None,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                12.5,
+                w!(""),
+            )
+            .ok();
+        if let Some(ref ifmt) = icon_fmt {
+            let _ = ifmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            let _ = ifmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        }
 
         MENU_STATE.with(|cell| {
             *cell.borrow_mut() = Some(GlassMenuState {
@@ -936,12 +663,13 @@ pub fn show_context_menu(
                 tracking_mouse: false,
                 chosen: MenuAction::None,
                 done: false,
-                _d2d: d2d,
+                d2d,
                 _dwrite: dwrite,
                 rt,
-                sec_fmt,
                 row_fmt,
-                pill_fmt,
+                icon_fmt,
+                px_w: px_w.max(1) as u32,
+                px_h: px_h.max(1) as u32,
             });
         });
 
@@ -962,16 +690,26 @@ pub fn show_context_menu(
 
         let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, px_w, px_h, SWP_SHOWWINDOW);
         let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = SetForegroundWindow(hwnd);
+        taskbar_native::activate_popup(hwnd);
         let _ = InvalidateRect(hwnd, None, false);
 
         // Modal message pump until user clicks an option, presses Esc, or clicks outside
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+        loop {
+            let ret = GetMessageW(&mut msg, HWND::default(), 0, 0).0;
+            if ret <= 0 {
+                if ret == 0 {
+                    windows::Win32::UI::WindowsAndMessaging::PostQuitMessage(msg.wParam.0 as i32);
+                }
+                break;
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
             let finished = MENU_STATE.with(|cell| {
-                cell.borrow().as_ref().map(|s| s.done).unwrap_or(true)
+                cell.try_borrow()
+                    .ok()
+                    .and_then(|b| b.as_ref().map(|s| s.done))
+                    .unwrap_or(true)
             });
             if finished {
                 break;
@@ -984,7 +722,9 @@ pub fn show_context_menu(
                 .map(|s| s.chosen)
                 .unwrap_or(MenuAction::None)
         });
-        let _ = DestroyWindow(hwnd);
+        if IsWindow(hwnd).as_bool() {
+            let _ = DestroyWindow(hwnd);
+        }
         chosen
     }
 }

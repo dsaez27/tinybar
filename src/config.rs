@@ -240,7 +240,11 @@ impl Config {
         self.settings_opacity = self.settings_opacity.clamp(20, 100);
         self.height = self.height.clamp(30, 64);
         self.floating_margin = self.floating_margin.clamp(0, 48);
-        self.corner_radius = self.corner_radius.clamp(0.0, 24.0);
+        self.corner_radius = if self.corner_radius.is_finite() {
+            self.corner_radius.clamp(0.0, 24.0)
+        } else {
+            12.0
+        };
     }
 
     pub fn load() -> Self {
@@ -339,18 +343,20 @@ mod tests {
 
     #[test]
     fn test_config_toml_roundtrip() {
-        let mut cfg = Config::default();
-        cfg.material = BackdropMaterial::MicaAlt;
-        cfg.accent = AccentPreset::Emerald;
-        cfg.glass_opacity = 40;
-        cfg.palette_position = PalettePosition::TopCenter;
-        cfg.height = 36;
-        cfg.compact_width = true;
-        cfg.auto_hide = true;
-        cfg.tray_order = vec![
-            "c:\\apps\\first.exe".to_string(),
-            "c:\\apps\\second.exe".to_string(),
-        ];
+        let cfg = Config {
+            material: BackdropMaterial::MicaAlt,
+            accent: AccentPreset::Emerald,
+            glass_opacity: 40,
+            palette_position: PalettePosition::TopCenter,
+            height: 36,
+            compact_width: true,
+            auto_hide: true,
+            tray_order: vec![
+                "c:\\apps\\first.exe".to_string(),
+                "c:\\apps\\second.exe".to_string(),
+            ],
+            ..Default::default()
+        };
 
         let serialized = toml::to_string_pretty(&cfg).expect("serialize");
         let parsed: Config = toml::from_str(&serialized).expect("deserialize");

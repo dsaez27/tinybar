@@ -21,7 +21,7 @@ mod windows_track;
 
 use std::cell::RefCell;
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::time::Instant;
 
 use windows::core::w;
@@ -41,7 +41,7 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, ReleaseCapture, SendInput, SetCapture, TrackMouseEvent, INPUT, INPUT_0,
     INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, TME_LEAVE, TRACKMOUSEEVENT, VIRTUAL_KEY,
-    VK_CONTROL, VK_LWIN, VK_RWIN, VK_SPACE,
+    VK_CONTROL, VK_LWIN, VK_RWIN, VK_SHIFT, VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
@@ -49,13 +49,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterClassExW, SetTimer, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
     UnhookWindowsHookEx, CS_HREDRAW, CS_VREDRAW, EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY,
     EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, HHOOK, HWND_TOPMOST,
-    IDC_ARROW, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE,
-    SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WH_KEYBOARD_LL, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE,
-    WM_ENDSESSION, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_PAINT, WM_RBUTTONUP,
-    WM_SETTINGCHANGE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    IDC_ARROW, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG, SHOW_WINDOW_CMD, SM_CXSCREEN, SM_CYSCREEN,
+    SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WH_KEYBOARD_LL,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CAPTURECHANGED, WM_CLOSE,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE,
+    WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
 use config::{Config, PinnedApp};
@@ -65,7 +65,9 @@ use renderer::{BarAnimState, Renderer};
 use system_info::{
     adjust_volume, open_uri, poll_system_snapshot, show_desktop, SystemSnapshot,
 };
-use taskbar_native::{hide_native_taskbar, restore_native_taskbar, AppBarGuard};
+use taskbar_native::{
+    hide_native_taskbar, restore_native_taskbar, AppBarGuard, PendingBarPosition,
+};
 use tray::{toggle_system_tray, TrayEntry};
 use windows_track::{
     activate_app_item, close_window, collect_app_items, get_window_title, launch_exe, AppItem,
@@ -94,6 +96,8 @@ type CalToggleInfo = (
 );
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_MOUSEACTIVATE: u32 = 0x0021;
+const MA_NOACTIVATE: isize = 3;
 const WM_DPICHANGED: u32 = 0x02E0;
 const WM_DWMCOLORIZATIONCOLORCHANGED: u32 = 0x0320;
 const WM_APPBAR_CALLBACK: u32 = WM_APP + 1;
@@ -109,12 +113,47 @@ const TIMER_AUTOHIDE_ID: usize = 3;
 const TIMER_REFRESH_ID: usize = 4;
 const TIMER_PREVIEW_ID: usize = 5;
 const APP_DRAG_THRESHOLD_DIP: f32 = 6.0;
+const AUTOHIDE_HIDE_DELAY_MS: u128 = 1100;
 const VK_MASK_KEY: u16 = 0xE8; // Unassigned virtual key to suppress native Start on solo Win tap
 
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
+static HIJACK_ALT_SPACE: AtomicBool = AtomicBool::new(true);
 static REFRESH_PENDING: AtomicBool = AtomicBool::new(false);
 static WIN_DOWN: AtomicBool = AtomicBool::new(false);
 static WIN_COMBO_USED: AtomicBool = AtomicBool::new(false);
+static SWALLOW_SPACE_UP: AtomicBool = AtomicBool::new(false);
+static LAST_SPACE_SWALLOW_MS: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Default)]
+struct DeferredBarWin32 {
+    pos: Option<PendingBarPosition>,
+    show_cmd: Option<(HWND, SHOW_WINDOW_CMD)>,
+    hide_overlays: bool,
+}
+
+impl DeferredBarWin32 {
+    fn apply(self) {
+        if self.hide_overlays {
+            tooltip::hide();
+            preview::hide();
+        }
+        if let Some((hwnd, cmd)) = self.show_cmd {
+            unsafe {
+                let _ = ShowWindow(hwnd, cmd);
+            }
+        }
+        if let Some(pos) = self.pos {
+            pos.apply();
+        }
+    }
+}
+
+enum DeferredMenuOp {
+    OpenSettings(Config, bool),
+    OpenUri(String),
+    CloseWindows(Vec<HWND>),
+    Quit(HWND),
+}
 
 struct AppState {
     hwnd: HWND,
@@ -135,6 +174,7 @@ struct AppState {
     win_w_dip: f32,
     win_h_dip: f32,
     hovered: Option<ElementKind>,
+    pressed_kind: Option<ElementKind>,
     tracking_mouse: bool,
     pressed_app: Option<usize>,
     press_x_dip: f32,
@@ -150,6 +190,7 @@ struct AppState {
     mouse_away_since: Option<Instant>,
     menu_open: bool,
     cleaned_up: bool,
+    pending_win32: DeferredBarWin32,
     hooks: Vec<HWINEVENTHOOK>,
     kb_hook: Option<HHOOK>,
 }
@@ -158,12 +199,30 @@ thread_local! {
     static STATE: RefCell<Option<AppState>> = const { RefCell::new(None) };
 }
 
+fn flush_bar_win32() {
+    let ops = STATE.with(|cell| {
+        cell.try_borrow_mut()
+            .ok()
+            .and_then(|mut b| b.as_mut().map(|st| st.take_deferred_win32()))
+    });
+    if let Some(ops) = ops {
+        ops.apply();
+    }
+}
+
 impl AppState {
+    fn take_deferred_win32(&mut self) -> DeferredBarWin32 {
+        std::mem::take(&mut self.pending_win32)
+    }
     fn refresh_all(&mut self) {
         self.apps = collect_app_items(self.hwnd, &self.cfg.pinned);
         let tray_cnt = if self.cfg.modules.system_tray {
-            self.pinned_tray = tray::collect_pinned_tray_entries(&self.cfg.pinned_tray);
-            tray::count_active_tray_apps()
+            let (pinned, unpinned_cnt) = tray::collect_pinned_and_unpinned_count(
+                &self.cfg.pinned_tray,
+                &self.cfg.tray_order,
+            );
+            self.pinned_tray = pinned;
+            unpinned_cnt
         } else {
             self.pinned_tray.clear();
             0
@@ -189,6 +248,10 @@ impl AppState {
     }
 
     fn sync_fullscreen_visibility(&mut self) {
+        // Standalone TinyStart (Win+Space) over a fullscreen app must never wake the hidden bar
+        if self.fullscreen_hidden && start_menu::is_open() {
+            return;
+        }
         let is_fs = !self.menu_open
             && !tray::is_open()
             && !calendar::is_open()
@@ -196,20 +259,17 @@ impl AppState {
             && taskbar_native::is_foreground_fullscreen(self.hwnd, self.active_monitor);
         if is_fs != self.fullscreen_hidden {
             self.fullscreen_hidden = is_fs;
-            unsafe {
-                if is_fs {
-                    tooltip::hide();
-                    preview::hide();
-                    let _ = ShowWindow(self.hwnd, SW_HIDE);
-                } else {
-                    let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-                }
+            if is_fs {
+                self.pending_win32.hide_overlays = true;
+                self.pending_win32.show_cmd = Some((self.hwnd, SW_HIDE));
+            } else {
+                self.pending_win32.show_cmd = Some((self.hwnd, SW_SHOWNOACTIVATE));
             }
         } else if is_fs {
             // Defensively keep bar hidden if any message/reposition tried to reveal it
             unsafe {
                 if windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(self.hwnd).as_bool() {
-                    let _ = ShowWindow(self.hwnd, SW_HIDE);
+                    self.pending_win32.show_cmd = Some((self.hwnd, SW_HIDE));
                 }
             }
         }
@@ -218,26 +278,51 @@ impl AppState {
     fn refresh_status_only(&mut self) {
         if self.cfg.replace_native_taskbar {
             taskbar_native::ensure_native_taskbar_hidden();
+        } else {
+            tray::ensure_proxy_topmost();
         }
         self.sync_fullscreen_visibility();
         self.status_ticks = self.status_ticks.wrapping_add(1);
         // Check background tray count every 3 seconds so `^` auto-hides/shows cleanly with ~0% CPU
-        let prev_pinned_tray_len = self.pinned_tray.len();
+        let prev_pinned_len = self.pinned_tray.len();
+        let prev_pinned_sig: Vec<(String, String)> = self
+            .pinned_tray
+            .iter()
+            .map(|e| (e.exe_path.clone(), e.name.clone()))
+            .collect();
         let tray_cnt = if self.cfg.modules.system_tray && self.status_ticks.is_multiple_of(3) {
-            self.pinned_tray = tray::collect_pinned_tray_entries(&self.cfg.pinned_tray);
-            tray::count_active_tray_apps()
+            let (pinned, unpinned_cnt) = tray::collect_pinned_and_unpinned_count(
+                &self.cfg.pinned_tray,
+                &self.cfg.tray_order,
+            );
+            self.pinned_tray = pinned;
+            unpinned_cnt
         } else {
             self.sys.tray_count
         };
         let next = poll_system_snapshot(self.cfg.clock_24h, tray_cnt);
-        let pinned_tray_changed = self.pinned_tray.len() != prev_pinned_tray_len;
-        if next != self.sys || pinned_tray_changed {
-            let layout_changed = pinned_tray_changed
+        let pinned_len_changed = self.pinned_tray.len() != prev_pinned_len;
+        let pinned_content_changed = pinned_len_changed
+            || self
+                .pinned_tray
+                .iter()
+                .zip(prev_pinned_sig.iter())
+                .any(|(e, (p, n))| e.exe_path != *p || e.name != *n);
+        if pinned_content_changed {
+            self.renderer.clear_stale_icons(&self.apps, &self.pinned_tray);
+        }
+        if next != self.sys || pinned_content_changed {
+            let date_changed = next.date_str != self.sys.date_str;
+            let layout_changed = pinned_len_changed
                 || (next.battery.is_some() != self.sys.battery.is_some())
                 || ((next.tray_count > 0) != (self.sys.tray_count > 0));
             self.sys = next;
             if layout_changed {
                 self.relayout_and_reposition();
+            }
+            quick_settings::sync_snapshot(&self.sys);
+            if date_changed {
+                calendar::sync_date_if_open();
             }
             self.request_paint();
         }
@@ -343,6 +428,7 @@ impl AppState {
     }
 
     fn apply_theme_and_backdrop(&mut self) {
+        HIJACK_ALT_SPACE.store(self.cfg.hijack_alt_space, Ordering::Relaxed);
         self.dark = backdrop::is_dark_mode();
         backdrop::set_blur_level(self.cfg.blur_level);
         backdrop::apply_backdrop(
@@ -376,22 +462,39 @@ impl AppState {
             self.cfg.glass_opacity,
             self.dark,
         );
+        settings_ui::sync_theme(self.dark);
+        self.request_paint();
     }
 
     fn relayout_and_reposition(&mut self) {
-        self.dpi = unsafe { (GetDpiForWindow(self.hwnd) as f32).max(96.0) };
+        self.relayout_and_reposition_with_dpi(None);
+    }
+
+    fn relayout_and_reposition_with_dpi(&mut self, dpi_override: Option<f32>) {
+        self.dpi = dpi_override
+            .unwrap_or_else(|| unsafe { (GetDpiForWindow(self.hwnd) as f32).max(96.0) });
         let sc = self.scale();
         let h_dip = self.cfg.height.clamp(30, 64) as f32;
         let h_px = (h_dip * sc).round() as i32;
         let margin_px = (self.cfg.floating_margin as f32 * sc).round() as i32;
 
-        // First measure natural compact width in logical DIPs
+        // First measure natural compact width against the monitor's available width (not the
+        // old potentially-narrow `self.win_w_dip`), so adding apps expands a compact dock cleanly
+        // instead of prematurely shrinking icons down to 24px.
+        let mon_avail_dip = ((self.active_monitor.right - self.active_monitor.left)
+            .saturating_sub(if self.cfg.mode == config::BarMode::Floating {
+                margin_px * 2
+            } else {
+                0
+            }) as f32
+            / sc)
+            .max(260.0);
         let measured = compute_layout(
             &self.cfg,
             &self.apps,
             self.pinned_tray.len(),
             &self.sys,
-            self.win_w_dip.max(260.0),
+            mon_avail_dip,
             h_dip,
         );
         let desired_w_px = (measured.content_width * sc).ceil() as i32;
@@ -399,7 +502,7 @@ impl AppState {
         let hide_travel = self.hide_travel_px();
         let hide_offset = (self.hide_progress * hide_travel as f32).round() as i32;
 
-        let (x, y, w_px, new_h_px) = self.appbar.update_position(
+        let pending_pos = self.appbar.update_position(
             self.cfg.mode,
             h_px,
             margin_px,
@@ -410,6 +513,8 @@ impl AppState {
             self.active_monitor,
             self.fullscreen_hidden,
         );
+        let (x, y, w_px, new_h_px) = (pending_pos.x, pending_pos.y, pending_pos.w, pending_pos.h);
+        self.pending_win32.pos = Some(pending_pos);
 
         let size_changed = w_px != self.win_w_px || new_h_px != self.win_h_px;
         self.win_x = x;
@@ -451,6 +556,7 @@ impl AppState {
             &self.pinned_tray,
             &self.sys,
             &self.anim,
+            self.hovered,
         );
     }
 
@@ -549,7 +655,7 @@ impl AppState {
                 self.mouse_away_since = None;
             } else {
                 let since = *self.mouse_away_since.get_or_insert_with(Instant::now);
-                if since.elapsed().as_millis() >= 420 {
+                if since.elapsed().as_millis() >= AUTOHIDE_HIDE_DELAY_MS {
                     tooltip::hide();
                     self.hovered = None;
                     self.bar_hidden = true;
@@ -559,20 +665,29 @@ impl AppState {
         }
     }
 
-    fn step_anim(&mut self) {
+    fn step_anim(
+        &mut self,
+    ) -> Option<(HWND, i32, i32, windows::Win32::UI::WindowsAndMessaging::SET_WINDOW_POS_FLAGS)>
+    {
         let now = Instant::now();
         let dt = now.duration_since(self.last_anim_tick).as_secs_f32().clamp(0.001, 0.05);
         self.last_anim_tick = now;
         let mut keep_going = self.anim.step(dt, &self.layout, &self.apps, self.hovered);
 
-        // Smooth auto-hide vertical slide animation
+        // Smooth asymmetric auto-hide vertical slide animation:
+        // fast responsive reveal (~120ms), graceful unhurried glide down (~380ms).
         let target_hide = if self.cfg.auto_hide && self.bar_hidden {
             1.0_f32
         } else {
             0.0_f32
         };
-        if (target_hide - self.hide_progress).abs() > 0.004 {
-            let speed = 1.0 - (-18.0 * dt).exp();
+        if (target_hide - self.hide_progress).abs() > 0.003 {
+            let rate = if target_hide > self.hide_progress {
+                8.5_f32
+            } else {
+                22.0_f32
+            };
+            let speed = 1.0 - (-rate * dt).exp();
             self.hide_progress += (target_hide - self.hide_progress) * speed;
             keep_going = true;
         } else if (target_hide - self.hide_progress).abs() > 0.0 {
@@ -580,20 +695,17 @@ impl AppState {
         }
 
         let desired_y = self.base_y + (self.hide_progress * self.hide_travel_px() as f32).round() as i32;
-        if desired_y != self.win_y {
+        let move_cmd = if desired_y != self.win_y {
             self.win_y = desired_y;
-            unsafe {
-                let _ = SetWindowPos(
-                    self.hwnd,
-                    HWND_TOPMOST,
-                    self.win_x,
-                    self.win_y,
-                    0,
-                    0,
-                    SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                );
-            }
-        }
+            let flags = if self.fullscreen_hidden {
+                SWP_NOSIZE | SWP_NOACTIVATE
+            } else {
+                SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW
+            };
+            Some((self.hwnd, self.win_x, self.win_y, flags))
+        } else {
+            None
+        };
 
         self.request_paint();
         if !keep_going && self.anim_running {
@@ -602,38 +714,14 @@ impl AppState {
                 let _ = KillTimer(self.hwnd, TIMER_ANIM_ID);
             }
         }
+        move_cmd
     }
 
-    fn handle_menu_action(&mut self, action: MenuAction) {
+    fn handle_menu_action(&mut self, action: MenuAction) -> Option<DeferredMenuOp> {
         match action {
-            MenuAction::None => return,
-            MenuAction::SetMaterial(mat) => {
-                self.cfg.material = mat;
-                self.apply_theme_and_backdrop();
-            }
-            MenuAction::SetBlur(blur) => {
-                self.cfg.blur_level = blur;
-                if self.cfg.material != config::BackdropMaterial::Glass {
-                    self.cfg.material = config::BackdropMaterial::Glass;
-                }
-                self.apply_theme_and_backdrop();
-            }
-            MenuAction::SetOpacity(op) => {
-                self.cfg.glass_opacity = op.min(100);
-                self.apply_theme_and_backdrop();
-            }
-            MenuAction::SetMode(mode) => {
-                self.cfg.mode = mode;
-                self.apply_theme_and_backdrop();
-                self.relayout_and_reposition();
-            }
+            MenuAction::None => return None,
             MenuAction::ToggleCompactWidth => {
                 self.cfg.compact_width = !self.cfg.compact_width;
-                self.relayout_and_reposition();
-            }
-            MenuAction::ToggleAutoHide => {
-                self.cfg.auto_hide = !self.cfg.auto_hide;
-                self.sync_autohide_timer();
                 self.relayout_and_reposition();
             }
             MenuAction::PinOrUnpinApp(icon_key) => {
@@ -663,32 +751,26 @@ impl AppState {
                 }
             }
             MenuAction::CloseApp(hwnds) => {
-                for h in hwnds {
-                    close_window(h);
-                }
-                return;
+                return Some(DeferredMenuOp::CloseWindows(hwnds));
             }
             MenuAction::OpenSettings => {
-                settings_ui::open(self.hwnd, WM_CONFIG_UPDATED, &self.cfg, self.dark);
-                return;
+                return Some(DeferredMenuOp::OpenSettings(self.cfg.clone(), self.dark));
             }
             MenuAction::OpenConfig => {
                 let _ = self.cfg.save();
                 let path = Config::config_path();
                 if let Some(s) = path.to_str() {
-                    open_uri(s);
+                    return Some(DeferredMenuOp::OpenUri(s.to_string()));
                 }
-                return;
+                return None;
             }
             MenuAction::Quit => {
-                unsafe {
-                    let _ = PostMessageW(self.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
-                }
-                return;
+                return Some(DeferredMenuOp::Quit(self.hwnd));
             }
         }
         let _ = self.cfg.save();
         self.request_paint();
+        None
     }
 
     fn cleanup(&mut self) {
@@ -712,6 +794,7 @@ impl AppState {
             }
         }
         self.appbar.unregister();
+        tray::shutdown_tray_proxy();
         if taskbar_native::is_native_hidden() {
             restore_native_taskbar();
         }
@@ -739,9 +822,9 @@ unsafe extern "system" fn win_event_proc(
     let main_raw = MAIN_HWND.load(Ordering::Relaxed);
     if main_raw != 0 && !REFRESH_PENDING.swap(true, Ordering::AcqRel) {
         let main_hwnd = HWND(main_raw as *mut std::ffi::c_void);
-        if hwnd != main_hwnd {
-            let _ = PostMessageW(main_hwnd, WM_REFRESH_WINDOWS, WPARAM(0), LPARAM(0));
-        } else {
+        if hwnd == main_hwnd
+            || PostMessageW(main_hwnd, WM_REFRESH_WINDOWS, WPARAM(0), LPARAM(0)).is_err()
+        {
             REFRESH_PENDING.store(false, Ordering::Release);
         }
     }
@@ -781,13 +864,24 @@ unsafe extern "system" fn keyboard_hook_proc(
                 }
                 // Alt+Space toggles the Command Palette (TinyStart) like Raycast/Spotlight
                 let alt_down = (kb.flags.0 & LLKHF_ALTDOWN_BIT) != 0;
+                let shift_down = GetAsyncKeyState(VK_SHIFT.0 as i32) < 0;
                 if vk == VK_SPACE.0
                     && alt_down
+                    && !shift_down
+                    && HIJACK_ALT_SPACE.load(Ordering::Relaxed)
                     && !WIN_DOWN.load(Ordering::SeqCst)
                     && GetAsyncKeyState(VK_CONTROL.0 as i32) >= 0
                 {
                     let main_raw = MAIN_HWND.load(Ordering::Relaxed);
                     if main_raw != 0 {
+                        let now_ms = windows::Win32::System::SystemInformation::GetTickCount64();
+                        let prev_ms = LAST_SPACE_SWALLOW_MS.swap(now_ms, Ordering::SeqCst);
+                        // Swallow OS key-repeat while Space stays held (with 1200ms self-heal if UAC ate keyup)
+                        if SWALLOW_SPACE_UP.swap(true, Ordering::SeqCst)
+                            && now_ms.saturating_sub(prev_ms) < 1200
+                        {
+                            return LRESULT(1);
+                        }
                         // Mask Alt so releasing it never focuses the previous app's menu bar
                         let mask_inputs = [
                             INPUT {
@@ -816,6 +910,51 @@ unsafe extern "system" fn keyboard_hook_proc(
                         return LRESULT(1);
                     }
                 }
+                // Win+Space toggles TinyStart independently of the taskbar (even when hidden/fullscreen)
+                if vk == VK_SPACE.0
+                    && WIN_DOWN.load(Ordering::SeqCst)
+                    && !alt_down
+                    && !shift_down
+                    && GetAsyncKeyState(VK_CONTROL.0 as i32) >= 0
+                {
+                    WIN_COMBO_USED.store(true, Ordering::SeqCst);
+                    let main_raw = MAIN_HWND.load(Ordering::Relaxed);
+                    if main_raw != 0 {
+                        let now_ms = windows::Win32::System::SystemInformation::GetTickCount64();
+                        let prev_ms = LAST_SPACE_SWALLOW_MS.swap(now_ms, Ordering::SeqCst);
+                        // Swallow OS key-repeat while Space stays held (with 1200ms self-heal if UAC ate keyup)
+                        if SWALLOW_SPACE_UP.swap(true, Ordering::SeqCst)
+                            && now_ms.saturating_sub(prev_ms) < 1200
+                        {
+                            return LRESULT(1);
+                        }
+                        let mask_inputs = [
+                            INPUT {
+                                r#type: INPUT_KEYBOARD,
+                                Anonymous: INPUT_0 {
+                                    ki: KEYBDINPUT {
+                                        wVk: VIRTUAL_KEY(VK_MASK_KEY),
+                                        ..Default::default()
+                                    },
+                                },
+                            },
+                            INPUT {
+                                r#type: INPUT_KEYBOARD,
+                                Anonymous: INPUT_0 {
+                                    ki: KEYBDINPUT {
+                                        wVk: VIRTUAL_KEY(VK_MASK_KEY),
+                                        dwFlags: KEYEVENTF_KEYUP,
+                                        ..Default::default()
+                                    },
+                                },
+                            },
+                        ];
+                        SendInput(&mask_inputs, size_of::<INPUT>() as i32);
+                        let main_hwnd = HWND(main_raw as *mut std::ffi::c_void);
+                        let _ = PostMessageW(main_hwnd, WM_TOGGLE_START, WPARAM(1), LPARAM(0));
+                        return LRESULT(1);
+                    }
+                }
                 if is_win {
                     if !WIN_DOWN.swap(true, Ordering::SeqCst) {
                         WIN_COMBO_USED.store(false, Ordering::SeqCst);
@@ -824,6 +963,11 @@ unsafe extern "system" fn keyboard_hook_proc(
                     // User pressed Win + another key (e.g., Win+E, Win+D, Win+Shift+S): let shortcut work!
                     WIN_COMBO_USED.store(true, Ordering::SeqCst);
                 }
+            } else if (msg == WM_KEYUP || msg == WM_SYSKEYUP)
+                && vk == VK_SPACE.0
+                && SWALLOW_SPACE_UP.swap(false, Ordering::SeqCst)
+            {
+                return LRESULT(1);
             } else if (msg == WM_KEYUP || msg == WM_SYSKEYUP) && is_win {
                 let was_down = WIN_DOWN.swap(false, Ordering::SeqCst);
                 let combo = WIN_COMBO_USED.swap(false, Ordering::SeqCst);
@@ -898,6 +1042,14 @@ fn install_win_event_hooks() -> Vec<HWINEVENTHOOK> {
 
 fn clean_app_display_name(app: &AppItem) -> String {
     if !app.exe_path.is_empty() {
+        // Pinned UWP apps store `shell:AppsFolder\<AUMID>` as exe_path; show their clean title instead of raw AUMID
+        if app
+            .exe_path
+            .get(..17)
+            .is_some_and(|p| p.eq_ignore_ascii_case("shell:appsfolder\\"))
+        {
+            return app.title.clone();
+        }
         if let Some(stem) = std::path::Path::new(&app.exe_path)
             .file_stem()
             .and_then(|s| s.to_str())
@@ -944,6 +1096,8 @@ unsafe extern "system" fn wndproc(
 ) -> LRESULT {
     match msg {
         WM_ERASEBKGND => return LRESULT(1),
+        // Never steal foreground from open popups or active apps when clicking the bar
+        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE),
         // Keep Mica / Mica Alt active visually even when another app is focused
         WM_NCACTIVATE => return LRESULT(1),
         WM_PAINT => {
@@ -963,20 +1117,37 @@ unsafe extern "system" fn wndproc(
             return LRESULT(0);
         }
         WM_TOGGLE_START => {
+            tooltip::hide();
+            preview::hide();
+            tray::hide();
+            calendar::hide();
+            quick_settings::hide();
+            let standalone = wparam.0 == 1;
             let mut start_info: Option<StartToggleInfo> = None;
             STATE.with(|cell| {
                 if let Ok(mut b) = cell.try_borrow_mut() {
                     if let Some(st) = b.as_mut() {
                         // The palette is an independent centered overlay: it does
                         // not need (or wake) the bar, hidden or not.
-                        let anchor_x = if st.cfg.compact_width || st.cfg.mode == config::BarMode::Floating {
-                            st.win_x + st.win_w_px / 2
+                        // When triggered via Win+Space (standalone), anchor to the cursor's monitor.
+                        let (anchor_x, anchor_y) = if standalone {
+                            let mut cur = POINT::default();
+                            if GetCursorPos(&mut cur).is_ok() {
+                                (cur.x, cur.y)
+                            } else {
+                                (st.win_x + st.win_w_px / 2, st.base_y)
+                            }
                         } else {
-                            st.win_x + (220.0 * st.scale()).round() as i32
+                            let ax = if st.cfg.compact_width || st.cfg.mode == config::BarMode::Floating {
+                                st.win_x + st.win_w_px / 2
+                            } else {
+                                st.win_x + (220.0 * st.scale()).round() as i32
+                            };
+                            (ax, st.base_y)
                         };
                         start_info = Some((
                             anchor_x,
-                            st.base_y,
+                            anchor_y,
                             st.cfg.height,
                             st.cfg.material,
                             st.cfg.accent,
@@ -1008,22 +1179,52 @@ unsafe extern "system" fn wndproc(
             return LRESULT(0);
         }
         WM_CONFIG_UPDATED => {
+            let mut native_bar_op: Option<bool> = None; // Some(true)=hide, Some(false)=restore
+            let mut do_full_refresh = false;
             STATE.with(|cell| {
                 if let Ok(mut b) = cell.try_borrow_mut() {
                     if let Some(st) = b.as_mut() {
-                        let prev_replace = st.cfg.replace_native_taskbar;
-                        st.cfg = Config::load();
-                        if st.cfg.replace_native_taskbar && !prev_replace {
-                            hide_native_taskbar();
-                        } else if !st.cfg.replace_native_taskbar && prev_replace {
-                            restore_native_taskbar();
+                        if wparam.0 == 1 {
+                            // Live in-memory opacity preview from Settings slider (zero disk I/O)
+                            let op = (lparam.0 as u8).min(100);
+                            if st.cfg.glass_opacity != op {
+                                st.cfg.glass_opacity = op;
+                                st.apply_theme_and_backdrop();
+                            }
+                        } else {
+                            let prev_replace = st.cfg.replace_native_taskbar;
+                            st.cfg = Config::load();
+                            if st.cfg.replace_native_taskbar && !prev_replace {
+                                native_bar_op = Some(true);
+                            } else if !st.cfg.replace_native_taskbar && prev_replace {
+                                native_bar_op = Some(false);
+                            }
+                            do_full_refresh = true;
                         }
-                        st.sync_autohide_timer();
-                        st.apply_theme_and_backdrop();
-                        st.refresh_all();
                     }
                 }
             });
+            // Invariant 1: execute native taskbar hide/restore (SPIF_SENDCHANGE) outside STATE borrow
+            match native_bar_op {
+                Some(true) => hide_native_taskbar(),
+                Some(false) => {
+                    restore_native_taskbar();
+                    tray::ensure_proxy_topmost();
+                }
+                None => {}
+            }
+            if do_full_refresh {
+                STATE.with(|cell| {
+                    if let Ok(mut b) = cell.try_borrow_mut() {
+                        if let Some(st) = b.as_mut() {
+                            st.sync_autohide_timer();
+                            st.apply_theme_and_backdrop();
+                            st.refresh_all();
+                        }
+                    }
+                });
+            }
+            flush_bar_win32();
             return LRESULT(0);
         }
         WM_TRAY_ORDER_SAVED => {
@@ -1037,6 +1238,7 @@ unsafe extern "system" fn wndproc(
                     }
                 }
             });
+            flush_bar_win32();
             return LRESULT(0);
         }
         WM_TIMER => {
@@ -1048,14 +1250,19 @@ unsafe extern "system" fn wndproc(
                         }
                     }
                 });
+                flush_bar_win32();
             } else if wparam.0 == TIMER_ANIM_ID {
-                STATE.with(|cell| {
+                let move_cmd = STATE.with(|cell| {
                     if let Ok(mut b) = cell.try_borrow_mut() {
                         if let Some(st) = b.as_mut() {
-                            st.step_anim();
+                            return st.step_anim();
                         }
                     }
+                    None
                 });
+                if let Some((h, x, y, flags)) = move_cmd {
+                    let _ = SetWindowPos(h, HWND_TOPMOST, x, y, 0, 0, flags);
+                }
             } else if wparam.0 == TIMER_AUTOHIDE_ID {
                 STATE.with(|cell| {
                     if let Ok(mut b) = cell.try_borrow_mut() {
@@ -1064,6 +1271,7 @@ unsafe extern "system" fn wndproc(
                         }
                     }
                 });
+                flush_bar_win32();
             } else if wparam.0 == TIMER_REFRESH_ID {
                 let _ = KillTimer(hwnd, TIMER_REFRESH_ID);
                 REFRESH_PENDING.store(false, Ordering::Release);
@@ -1074,6 +1282,7 @@ unsafe extern "system" fn wndproc(
                         }
                     }
                 });
+                flush_bar_win32();
             } else if wparam.0 == TIMER_PREVIEW_ID {
                 let _ = KillTimer(hwnd, TIMER_PREVIEW_ID);
                 type PreviewReq = (
@@ -1150,7 +1359,9 @@ unsafe extern "system" fn wndproc(
                         let sc = st.scale();
                         let dx = px / sc;
                         let dy = py / sc;
-                        if let Some(ElementKind::App(idx)) = hit_test(&st.layout, dx, dy) {
+                        let hit = hit_test(&st.layout, dx, dy);
+                        st.pressed_kind = hit;
+                        if let Some(ElementKind::App(idx)) = hit {
                             st.pressed_app = Some(idx);
                             st.press_x_dip = dx;
                             st.dragging_app = None;
@@ -1168,6 +1379,7 @@ unsafe extern "system" fn wndproc(
             STATE.with(|cell| {
                 if let Ok(mut b) = cell.try_borrow_mut() {
                     if let Some(st) = b.as_mut() {
+                        st.pressed_kind = None;
                         st.pressed_app = None;
                         st.dragging_app = None;
                     }
@@ -1261,6 +1473,7 @@ unsafe extern "system" fn wndproc(
                     }
                 }
             });
+            flush_bar_win32();
             return LRESULT(0);
         }
         WM_MOUSELEAVE => {
@@ -1284,28 +1497,35 @@ unsafe extern "system" fn wndproc(
             return LRESULT(0);
         }
         WM_LBUTTONUP => {
-            let _ = ReleaseCapture();
             tooltip::hide();
             preview::hide();
             let _ = KillTimer(hwnd, TIMER_PREVIEW_ID);
             let px = loword(lparam.0 as usize) as f32;
             let py = hiword(lparam.0 as usize) as f32;
 
-            let was_dragging = STATE.with(|cell| {
+            // Read & clear drag/press state BEFORE ReleaseCapture(), because ReleaseCapture()
+            // dispatches WM_CAPTURECHANGED synchronously and would wipe pressed_kind & dragging_app!
+            let (was_dragging, had_capture) = STATE.with(|cell| {
                 if let Ok(mut b) = cell.try_borrow_mut() {
                     if let Some(st) = b.as_mut() {
+                        let captured = st.pressed_app.is_some();
                         let dragged = st.dragging_app.is_some();
                         st.pressed_app = None;
                         st.dragging_app = None;
                         if dragged {
+                            st.pressed_kind = None;
                             let _ = st.cfg.save();
-                            return true;
+                            return (true, captured);
                         }
+                        return (false, captured);
                     }
                 }
-                false
+                (false, false)
             });
             if was_dragging {
+                if had_capture {
+                    let _ = ReleaseCapture();
+                }
                 return LRESULT(0);
             }
             type TrayInfo = (
@@ -1320,59 +1540,84 @@ unsafe extern "system" fn wndproc(
             let mut cal_info: Option<CalToggleInfo> = None;
             let mut start_info: Option<StartToggleInfo> = None;
             let mut app_to_activate: Option<AppItem> = None;
-            let mut pinned_tray_to_activate: Option<TrayEntry> = None;
+            let mut pinned_tray_to_activate: Option<(TrayEntry, Option<RECT>)> = None;
             let mut clicked_kind: Option<ElementKind> = None;
 
             STATE.with(|cell| {
-                if let Some(st) = cell.borrow().as_ref() {
-                    let sc = st.scale();
-                    clicked_kind = hit_test(&st.layout, px / sc, py / sc);
-                    if let Some(ElementKind::Start) = clicked_kind {
-                        let anchor_x = if st.cfg.compact_width || st.cfg.mode == config::BarMode::Floating {
-                            st.win_x + st.win_w_px / 2
-                        } else {
-                            st.win_x + (220.0 * sc).round() as i32
-                        };
-                        start_info = Some((
-                            anchor_x,
-                            st.base_y,
-                            st.cfg.height,
-                            st.cfg.material,
-                            st.cfg.accent,
-                            st.cfg.glass_opacity,
-                            st.dark,
-                            st.cfg.pinned.clone(),
-                            st.cfg.palette_position,
-                        ));
-                    } else if let Some(ElementKind::App(idx)) = clicked_kind {
-                        app_to_activate = st.apps.get(idx).cloned();
-                    } else if let Some(ElementKind::SystemTray) = clicked_kind {
-                        tray_info = Some((
-                            st.win_x + px as i32,
-                            st.win_y,
-                            st.cfg.material,
-                            st.cfg.accent,
-                            st.cfg.glass_opacity,
-                            st.dark,
-                        ));
-                    } else if let Some(ElementKind::PinnedTray(idx)) = clicked_kind {
-                        pinned_tray_to_activate = st.pinned_tray.get(idx).cloned();
-                    } else if let Some(ElementKind::Clock) = clicked_kind {
-                        cal_info = Some((
-                            st.win_x + px as i32,
-                            st.win_y,
-                            st.cfg.height,
-                            st.cfg.material,
-                            st.cfg.accent,
-                            st.cfg.glass_opacity,
-                            st.dark,
-                        ));
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(st) = b.as_mut() {
+                        let sc = st.scale();
+                        let pressed = st.pressed_kind.take();
+                        let released = hit_test(&st.layout, px / sc, py / sc);
+                        if pressed == released {
+                            clicked_kind = released;
+                        }
+                        if let Some(ElementKind::Start) = clicked_kind {
+                            let anchor_x = if st.cfg.compact_width || st.cfg.mode == config::BarMode::Floating {
+                                st.win_x + st.win_w_px / 2
+                            } else {
+                                st.win_x + (220.0 * sc).round() as i32
+                            };
+                            start_info = Some((
+                                anchor_x,
+                                st.base_y,
+                                st.cfg.height,
+                                st.cfg.material,
+                                st.cfg.accent,
+                                st.cfg.glass_opacity,
+                                st.dark,
+                                st.cfg.pinned.clone(),
+                                st.cfg.palette_position,
+                            ));
+                        } else if let Some(ElementKind::App(idx)) = clicked_kind {
+                            app_to_activate = st.apps.get(idx).cloned();
+                        } else if let Some(ElementKind::SystemTray) = clicked_kind {
+                            tray_info = Some((
+                                st.win_x + px as i32,
+                                st.win_y,
+                                st.cfg.material,
+                                st.cfg.accent,
+                                st.cfg.glass_opacity,
+                                st.dark,
+                            ));
+                        } else if let Some(ElementKind::PinnedTray(idx)) = clicked_kind {
+                            if let Some(entry) = st.pinned_tray.get(idx).cloned() {
+                                let icon_rc = st
+                                    .layout
+                                    .items
+                                    .iter()
+                                    .find(|it| it.kind == ElementKind::PinnedTray(idx))
+                                    .map(|it| RECT {
+                                        left: st.win_x + (it.x * sc).round() as i32,
+                                        top: st.win_y + (it.y * sc).round() as i32,
+                                        right: st.win_x + ((it.x + it.width) * sc).round() as i32,
+                                        bottom: st.win_y + ((it.y + it.height) * sc).round() as i32,
+                                    });
+                                pinned_tray_to_activate = Some((entry, icon_rc));
+                            }
+                        } else if let Some(ElementKind::Clock) = clicked_kind {
+                            cal_info = Some((
+                                st.win_x + px as i32,
+                                st.win_y,
+                                st.cfg.height,
+                                st.cfg.material,
+                                st.cfg.accent,
+                                st.cfg.glass_opacity,
+                                st.dark,
+                            ));
+                        }
                     }
                 }
             });
+            if had_capture {
+                let _ = ReleaseCapture();
+            }
 
             match clicked_kind {
                 Some(ElementKind::Start) => {
+                    tray::hide();
+                    quick_settings::hide();
+                    calendar::hide();
                     if let Some((ax, bar_y, bar_h, mat, acc, op, dark, pinned, pos)) = start_info {
                         start_menu::toggle(ax, bar_y, bar_h, mat, acc, op, dark, &pinned, pos);
                     }
@@ -1383,18 +1628,24 @@ unsafe extern "system" fn wndproc(
                     }
                 }
                 Some(ElementKind::SystemTray) => {
+                    start_menu::hide();
+                    quick_settings::hide();
+                    calendar::hide();
                     if let Some((ax, bar_y, mat, acc, op, dark)) = tray_info {
                         toggle_system_tray(hwnd, WM_TRAY_ORDER_SAVED, ax, bar_y, mat, acc, op, dark);
                     }
                 }
                 Some(ElementKind::PinnedTray(_)) => {
-                    if let Some(entry) = pinned_tray_to_activate {
-                        tray::activate_tray_entry_pub(&entry);
+                    if let Some((entry, icon_rc)) = pinned_tray_to_activate {
+                        tray::activate_tray_entry_pub(hwnd, &entry, icon_rc);
                     }
                 }
                 Some(ElementKind::Volume)
                 | Some(ElementKind::Network)
                 | Some(ElementKind::Battery) => {
+                    start_menu::hide();
+                    tray::hide();
+                    calendar::hide();
                     type QsReq = (
                         i32,
                         i32,
@@ -1435,6 +1686,9 @@ unsafe extern "system" fn wndproc(
                     }
                 }
                 Some(ElementKind::Clock) => {
+                    start_menu::hide();
+                    tray::hide();
+                    quick_settings::hide();
                     if let Some((ax, bar_y, bar_h, mat, acc, op, dark)) = cal_info {
                         calendar::toggle(ax, bar_y, bar_h, mat, acc, op, dark);
                     }
@@ -1451,14 +1705,16 @@ unsafe extern "system" fn wndproc(
             let py = hiword(lparam.0 as usize) as f32;
             let mut exe_to_launch: Option<String> = None;
             STATE.with(|cell| {
-                if let Some(st) = cell.borrow().as_ref() {
-                    let sc = st.scale();
-                    if let Some(ElementKind::App(idx)) = hit_test(&st.layout, px / sc, py / sc) {
+                if let Ok(b) = cell.try_borrow() {
+                    if let Some(st) = b.as_ref() {
+                        let sc = st.scale();
+                        if let Some(ElementKind::App(idx)) = hit_test(&st.layout, px / sc, py / sc) {
                         if let Some(app) = st.apps.get(idx) {
                             if !app.exe_path.is_empty() {
                                 exe_to_launch = Some(app.exe_path.clone());
                             }
                         }
+                    }
                     }
                 }
             });
@@ -1471,19 +1727,22 @@ unsafe extern "system" fn wndproc(
             let delta = hiword(wparam.0);
             let step = if delta > 0 { 4 } else { -4 };
             let over_vol = STATE.with(|cell| {
-                cell.borrow()
-                    .as_ref()
-                    .map(|st| st.hovered == Some(ElementKind::Volume))
+                cell.try_borrow()
+                    .ok()
+                    .and_then(|b| b.as_ref().map(|st| st.hovered == Some(ElementKind::Volume)))
                     .unwrap_or(false)
             });
             if over_vol {
                 adjust_volume(step);
                 STATE.with(|cell| {
-                    if let Some(st) = cell.borrow_mut().as_mut() {
-                        st.refresh_status_only();
-                        st.update_hover_tooltip();
+                    if let Ok(mut b) = cell.try_borrow_mut() {
+                        if let Some(st) = b.as_mut() {
+                            st.refresh_status_only();
+                            st.update_hover_tooltip();
+                        }
                     }
                 });
+                flush_bar_win32();
             }
             return LRESULT(0);
         }
@@ -1495,28 +1754,42 @@ unsafe extern "system" fn wndproc(
             let py = hiword(lparam.0 as usize) as f32;
 
             // Clone config & target app and release RefCell borrow BEFORE nested menu loop!
-            let mut pinned_tray_menu_target: Option<TrayEntry> = None;
+            let mut pinned_tray_menu_target: Option<(TrayEntry, Option<RECT>)> = None;
             let menu_ctx: Option<(Config, Option<AppItem>)> = STATE.with(|cell| {
                 let Ok(mut borrow) = cell.try_borrow_mut() else {
                     return None;
                 };
                 let st = borrow.as_mut()?;
-                st.menu_open = true;
                 let sc = st.scale();
                 let hit = hit_test(&st.layout, px / sc, py / sc);
                 if let Some(ElementKind::PinnedTray(idx)) = hit {
-                    pinned_tray_menu_target = st.pinned_tray.get(idx).cloned();
+                    if let Some(entry) = st.pinned_tray.get(idx).cloned() {
+                        let icon_rc = st
+                            .layout
+                            .items
+                            .iter()
+                            .find(|it| it.kind == ElementKind::PinnedTray(idx))
+                            .map(|it| RECT {
+                                left: st.win_x + (it.x * sc).round() as i32,
+                                top: st.win_y + (it.y * sc).round() as i32,
+                                right: st.win_x + ((it.x + it.width) * sc).round() as i32,
+                                bottom: st.win_y + ((it.y + it.height) * sc).round() as i32,
+                            });
+                        st.menu_open = true;
+                        pinned_tray_menu_target = Some((entry, icon_rc));
+                    }
                     return None;
                 }
                 let app_target = match hit {
                     Some(ElementKind::App(idx)) => st.apps.get(idx).cloned(),
                     _ => None,
                 };
+                st.menu_open = true;
                 Some((st.cfg.clone(), app_target))
             });
 
-            if let Some(entry) = pinned_tray_menu_target {
-                tray::open_pinned_tray_menu(hwnd, &entry, WM_TRAY_ORDER_SAVED);
+            if let Some((entry, icon_rc)) = pinned_tray_menu_target {
+                tray::open_pinned_tray_menu(hwnd, &entry, WM_TRAY_ORDER_SAVED, icon_rc);
                 STATE.with(|cell| {
                     if let Ok(mut b) = cell.try_borrow_mut() {
                         if let Some(st) = b.as_mut() {
@@ -1529,14 +1802,34 @@ unsafe extern "system" fn wndproc(
 
             if let Some((cfg_copy, app_target)) = menu_ctx {
                 let action = show_context_menu(hwnd, &cfg_copy, app_target.as_ref());
-                STATE.with(|cell| {
+                let deferred_op = STATE.with(|cell| {
                     if let Ok(mut b) = cell.try_borrow_mut() {
                         if let Some(st) = b.as_mut() {
                             st.menu_open = false;
-                            st.handle_menu_action(action);
+                            return st.handle_menu_action(action);
                         }
                     }
+                    None
                 });
+                flush_bar_win32();
+                if let Some(op) = deferred_op {
+                    match op {
+                        DeferredMenuOp::OpenSettings(cfg_snap, dark) => {
+                            settings_ui::open(hwnd, WM_CONFIG_UPDATED, &cfg_snap, dark);
+                        }
+                        DeferredMenuOp::OpenUri(uri) => {
+                            open_uri(&uri);
+                        }
+                        DeferredMenuOp::CloseWindows(hwnds) => {
+                            for h in hwnds {
+                                close_window(h);
+                            }
+                        }
+                        DeferredMenuOp::Quit(h) => {
+                            let _ = PostMessageW(h, WM_CLOSE, WPARAM(0), LPARAM(0));
+                        }
+                    }
+                }
             }
             return LRESULT(0);
         }
@@ -1545,12 +1838,12 @@ unsafe extern "system" fn wndproc(
             STATE.with(|cell| {
                 if let Ok(mut b) = cell.try_borrow_mut() {
                     if let Some(st) = b.as_mut() {
-                        st.dpi = new_dpi;
-                        st.relayout_and_reposition();
+                        st.relayout_and_reposition_with_dpi(Some(new_dpi));
                         st.request_paint();
                     }
                 }
             });
+            flush_bar_win32();
             return LRESULT(0);
         }
         WM_APPBAR_CALLBACK => {
@@ -1562,6 +1855,7 @@ unsafe extern "system" fn wndproc(
                     }
                 }
             });
+            flush_bar_win32();
             return LRESULT(0);
         }
         WM_SETTINGCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED | WM_DISPLAYCHANGE => {
@@ -1572,7 +1866,7 @@ unsafe extern "system" fn wndproc(
                         if msg == WM_DISPLAYCHANGE {
                             st.active_monitor = taskbar_native::monitor_rect_at(
                                 st.win_x + 10,
-                                st.win_y + 10,
+                                st.base_y + 10,
                             );
                         }
                         st.apply_theme_and_backdrop();
@@ -1581,6 +1875,7 @@ unsafe extern "system" fn wndproc(
                     }
                 }
             });
+            flush_bar_win32();
             return LRESULT(0);
         }
         WM_CLOSE | WM_ENDSESSION => {
@@ -1625,6 +1920,7 @@ fn main() {
     // Panic hook: NEVER leave the user without a taskbar
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        tray::shutdown_tray_proxy();
         restore_native_taskbar();
         default_hook(info);
     }));
@@ -1677,7 +1973,9 @@ fn main() {
             return;
         };
 
+        HIJACK_ALT_SPACE.store(cfg.hijack_alt_space, Ordering::Relaxed);
         MAIN_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
+        start_menu::set_config_notify(hwnd, WM_CONFIG_UPDATED);
 
         let dpi = (GetDpiForWindow(hwnd) as f32).max(96.0);
         let dark = backdrop::is_dark_mode();
@@ -1696,15 +1994,14 @@ fn main() {
             return;
         };
 
-        let init_tray = if cfg.modules.system_tray {
-            tray::count_active_tray_apps()
+        // Start the lightweight Shell_TrayWnd notification proxy so tray icons capture their
+        // live callbacks and right-click opens each app's authentic native context menu.
+        tray::init_tray_proxy(hwnd, WM_TRAY_ORDER_SAVED);
+
+        let (init_pinned_tray, init_tray) = if cfg.modules.system_tray {
+            tray::collect_pinned_and_unpinned_count(&cfg.pinned_tray, &cfg.tray_order)
         } else {
-            0
-        };
-        let init_pinned_tray = if cfg.modules.system_tray {
-            tray::collect_pinned_tray_entries(&cfg.pinned_tray)
-        } else {
-            Vec::new()
+            (Vec::new(), 0)
         };
         let sys = poll_system_snapshot(cfg.clock_24h, init_tray);
         let apps = collect_app_items(hwnd, &cfg.pinned);
@@ -1738,6 +2035,7 @@ fn main() {
             win_w_dip: init_w as f32,
             win_h_dip: init_h as f32,
             hovered: None,
+            pressed_kind: None,
             tracking_mouse: false,
             pressed_app: None,
             press_x_dip: 0.0,
@@ -1758,29 +2056,64 @@ fn main() {
             mouse_away_since: None,
             menu_open: false,
             cleaned_up: false,
+            pending_win32: DeferredBarWin32::default(),
             hooks,
             kb_hook,
         };
         state.sync_autohide_timer();
         state.refresh_all();
+        let init_win32 = state.take_deferred_win32();
 
         STATE.with(|cell| {
             *cell.borrow_mut() = Some(state);
         });
+        init_win32.apply();
 
         // 1-second timer only for clock / battery / network updates (0% idle CPU)
         SetTimer(hwnd, TIMER_STATUS_ID, 1000, None);
 
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        loop {
+            let ret = GetMessageW(&mut msg, None, 0, 0).0;
+            if ret <= 0 {
+                break;
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
 
+        tray::shutdown_tray_proxy();
         if taskbar_native::is_native_hidden() {
             restore_native_taskbar();
         }
         CoUninitialize();
         std::process::exit(0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_clean_app_display_name_utf8_boundary_safe() {
+        // Byte index 17 lands inside multibyte 'ñ' in "C:\\Users\\Abcdefgñ\\miapp.exe" (len 16 before 'ñ')
+        let item = AppItem {
+            hwnd: None,
+            all_hwnds: Vec::new(),
+            title: "Mi App".to_string(),
+            exe_path: "C:\\Users\\Abcdefgñ\\miapp.exe".to_string(),
+            is_active: false,
+            is_pinned: false,
+            icon_key: String::new(),
+        };
+        assert_eq!(clean_app_display_name(&item), "Miapp");
+
+        let uwp = AppItem {
+            exe_path: "shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".to_string(),
+            title: "Calculadora".to_string(),
+            ..item
+        };
+        assert_eq!(clean_app_display_name(&uwp), "Calculadora");
     }
 }

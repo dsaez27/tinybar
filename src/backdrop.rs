@@ -216,18 +216,9 @@ pub fn apply_backdrop(
                     set_accent_policy(hwnd, ACCENT_DISABLED, 0);
                 }
                 BlurLevel::Soft => {
-                    // Windows 11 native Transient Acrylic backdrop (lighter, cleaner blur)
-                    set_accent_policy(hwnd, ACCENT_DISABLED, 0);
-                    let soft_bt: DWM_SYSTEMBACKDROP_TYPE = DWMSBT_TRANSIENTWINDOW;
-                    let _ = DwmSetWindowAttribute(
-                        hwnd,
-                        DWMWA_SYSTEMBACKDROP_TYPE,
-                        &soft_bt as *const DWM_SYSTEMBACKDROP_TYPE as *const c_void,
-                        size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
-                    );
-                }
-                BlurLevel::Strong => {
-                    // Full Acrylic frosted blur with adjustable tint
+                    // Light, always-on Acrylic blur on Windows 11 24H2–26H2.
+                    // Never pass pure black (0x000000) or alpha < 28 to ACCENT_ENABLE_ACRYLICBLURBEHIND
+                    // with DWMSBT_NONE, or DWM collapses it into a solid black rectangle at low opacity.
                     let none_bt: DWM_SYSTEMBACKDROP_TYPE = DWMSBT_NONE;
                     let _ = DwmSetWindowAttribute(
                         hwnd,
@@ -235,16 +226,25 @@ pub fn apply_backdrop(
                         &none_bt as *const DWM_SYSTEMBACKDROP_TYPE as *const c_void,
                         size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
                     );
-                    let alpha = ((glass_opacity.min(100) as f32 / 100.0) * 255.0)
-                        .round()
-                        .clamp(1.0, 255.0) as u32;
-                    let bgr: u32 = if glass_opacity == 0 {
-                        0x0000_0000
-                    } else if dark {
-                        0x0018_1412
-                    } else {
-                        0x00FA_F8F6
-                    };
+                    let op = glass_opacity.min(100) as f32 / 100.0;
+                    let alpha = (28.0 + op * 140.0).round().clamp(28.0, 175.0) as u32;
+                    // AccentPolicy.gradient_color uses 0xAABBGGRR byte order
+                    let bgr: u32 = if dark { 0x0032_2824 } else { 0x00FA_F6F4 };
+                    let abgr = (alpha << 24) | bgr;
+                    set_accent_policy(hwnd, ACCENT_ENABLE_ACRYLICBLURBEHIND, abgr);
+                }
+                BlurLevel::Strong => {
+                    // Full frosted Acrylic blur with a noticeably denser veil than Soft.
+                    let none_bt: DWM_SYSTEMBACKDROP_TYPE = DWMSBT_NONE;
+                    let _ = DwmSetWindowAttribute(
+                        hwnd,
+                        DWMWA_SYSTEMBACKDROP_TYPE,
+                        &none_bt as *const DWM_SYSTEMBACKDROP_TYPE as *const c_void,
+                        size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
+                    );
+                    let op = glass_opacity.min(100) as f32 / 100.0;
+                    let alpha = (88.0 + op * 167.0).round().clamp(88.0, 255.0) as u32;
+                    let bgr: u32 = if dark { 0x0018_1412 } else { 0x00FA_F8F6 };
                     let abgr = (alpha << 24) | bgr;
                     set_accent_policy(hwnd, ACCENT_ENABLE_ACRYLICBLURBEHIND, abgr);
                 }
@@ -258,19 +258,10 @@ pub fn apply_backdrop(
                     &none_bt as *const DWM_SYSTEMBACKDROP_TYPE as *const c_void,
                     size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
                 );
-                // Minimum alpha 0x01 keeps Windows 11 Acrylic blur active at 0% (0x00 disables blur!)
-                let alpha = ((glass_opacity.min(100) as f32 / 100.0) * 255.0)
-                    .round()
-                    .clamp(1.0, 255.0) as u32;
-                // At 0% opacity use pure clear 0x000000 for maximum crystal transparency;
-                // otherwise subtle dark slate in dark mode or frosted white in light mode.
-                let bgr: u32 = if glass_opacity == 0 {
-                    0x0000_0000
-                } else if dark {
-                    0x0018_1412
-                } else {
-                    0x00FA_F8F6
-                };
+                // Safe non-zero alpha + non-black RGB prevents Win11 26H2 solid-black fallback
+                let op = glass_opacity.min(100) as f32 / 100.0;
+                let alpha = (24.0 + op * 231.0).round().clamp(24.0, 255.0) as u32;
+                let bgr: u32 = if dark { 0x0018_1412 } else { 0x00FA_F8F6 };
                 let abgr = (alpha << 24) | bgr;
                 set_accent_policy(hwnd, ACCENT_ENABLE_ACRYLICBLURBEHIND, abgr);
             }

@@ -40,6 +40,14 @@ pub fn rgba(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F { r, g, b, a }
 }
 
+/// Returns `true` if a Direct2D `EndDraw` result failed with `D2DERR_RECREATE_TARGET` (0x8899000C),
+/// indicating the device/swapchain was lost (GPU reset, RDP, sleep/wake) and the render target must be recreated.
+pub fn is_recreate_target(res: &windows::core::Result<()>) -> bool {
+    const D2DERR_RECREATE_TARGET_HR: windows::core::HRESULT =
+        windows::core::HRESULT(0x8899_000Cu32 as i32);
+    matches!(res, Err(e) if e.code() == D2DERR_RECREATE_TARGET_HR)
+}
+
 /// Applies single-line `NO_WRAP` and character-level ellipsis (`…`) trimming to a DirectWrite text format.
 pub fn apply_ellipsis_trimming(dwrite: &IDWriteFactory, fmt: &IDWriteTextFormat) {
     unsafe {

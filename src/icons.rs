@@ -158,7 +158,10 @@ pub fn extract_icon_from_path(path: &str) -> Option<IconRgba> {
     if path.is_empty() {
         return None;
     }
-    if path.starts_with("shell:") {
+    if path
+        .get(..6)
+        .is_some_and(|p| p.eq_ignore_ascii_case("shell:"))
+    {
         return extract_icon_from_shell_item(path);
     }
     let wide: Vec<u16> = Path::new(path)

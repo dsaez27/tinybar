@@ -34,7 +34,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::backdrop;
-use crate::config::{AccentPreset, BackdropMaterial, BarMode};
+use crate::config::{AccentPreset, BackdropMaterial, BarMode, BlurLevel};
 use crate::theme::{apply_ellipsis_trimming, palette, rgba};
 
 const TIP_H_DIP: f32 = 25.0;
@@ -43,9 +43,10 @@ struct TooltipState {
     hwnd: HWND,
     dpi: f32,
     material: BackdropMaterial,
+    blur_level: BlurLevel,
     glass_opacity: u8,
     dark: bool,
-    _d2d: ID2D1Factory,
+    d2d: ID2D1Factory,
     dwrite: IDWriteFactory,
     rt: ID2D1HwndRenderTarget,
     text_fmt: IDWriteTextFormat,
@@ -53,6 +54,8 @@ struct TooltipState {
     fg_brush: ID2D1SolidColorBrush,
     text: String,
     dip_w: f32,
+    px_w: u32,
+    px_h: u32,
 }
 
 thread_local! {
@@ -60,6 +63,45 @@ thread_local! {
 }
 
 impl TooltipState {
+    fn recreate_target(&mut self) {
+        unsafe {
+            let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: self.dpi,
+                dpiY: self.dpi,
+                ..Default::default()
+            };
+            let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+                hwnd: self.hwnd,
+                pixelSize: D2D_SIZE_U {
+                    width: self.px_w.max(1),
+                    height: self.px_h.max(1),
+                },
+                presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+            };
+            let Ok(rt) = self.d2d.CreateHwndRenderTarget(&rt_props, &hwnd_props) else {
+                return;
+            };
+            rt.SetDpi(self.dpi, self.dpi);
+            rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            let zero = rgba(0.0, 0.0, 0.0, 0.0);
+            if let (Ok(border_brush), Ok(fg_brush)) = (
+                rt.CreateSolidColorBrush(&zero, None),
+                rt.CreateSolidColorBrush(&zero, None),
+            ) {
+                self.rt = rt;
+                self.border_brush = border_brush;
+                self.fg_brush = fg_brush;
+                let _ = InvalidateRect(self.hwnd, None, false);
+            }
+        }
+    }
+
     fn paint(&mut self) {
         let dark = self.dark;
         let w = self.dip_w;
@@ -107,10 +149,16 @@ impl TooltipState {
                 DWRITE_MEASURING_MODE_NATURAL,
             );
 
-            let _ = self.rt.EndDraw(None, None);
+            let res = self.rt.EndDraw(None, None);
+            if crate::theme::is_recreate_target(&res) {
+                self.recreate_target();
+            }
         }
     }
 }
+
+const WM_MOUSEACTIVATE: u32 = 0x0021;
+const MA_NOACTIVATE: isize = 3;
 
 unsafe extern "system" fn tip_wndproc(
     hwnd: HWND,
@@ -120,6 +168,7 @@ unsafe extern "system" fn tip_wndproc(
 ) -> LRESULT {
     match msg {
         WM_ERASEBKGND => return LRESULT(1),
+        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE),
         WM_PAINT => {
             TIP_STATE.with(|cell| {
                 if let Ok(mut b) = cell.try_borrow_mut() {
@@ -243,9 +292,10 @@ fn ensure_init(material: BackdropMaterial, glass_opacity: u8, dark: bool) {
                 hwnd,
                 dpi,
                 material,
+                blur_level: backdrop::current_blur_level(),
                 glass_opacity,
                 dark,
-                _d2d: d2d,
+                d2d,
                 dwrite,
                 rt,
                 text_fmt,
@@ -253,6 +303,8 @@ fn ensure_init(material: BackdropMaterial, glass_opacity: u8, dark: bool) {
                 fg_brush,
                 text: String::new(),
                 dip_w: 100.0,
+                px_w: 100,
+                px_h: 28,
             });
         });
     }
@@ -279,7 +331,7 @@ pub fn show(
         };
         let st = b.as_mut()?;
         unsafe {
-            let dpi = (GetDpiForWindow(st.hwnd) as f32).max(96.0);
+            let dpi = crate::taskbar_native::monitor_dpi_at(anchor_x_px, bar_top_y_px);
             let scale = dpi / 96.0;
 
             let clean = text.trim().to_string();
@@ -297,12 +349,18 @@ pub fn show(
             let px_w = (dip_w * scale).round() as i32;
             let px_h = (TIP_H_DIP * scale).round() as i32;
 
-            let theme_changed =
-                st.material != material || st.dark != dark || st.glass_opacity != glass_opacity;
+            let cur_blur = backdrop::current_blur_level();
+            let theme_changed = st.material != material
+                || st.blur_level != cur_blur
+                || st.dark != dark
+                || st.glass_opacity != glass_opacity;
             st.dpi = dpi;
             st.dip_w = dip_w;
+            st.px_w = px_w.max(1) as u32;
+            st.px_h = px_h.max(1) as u32;
             st.text = clean;
             st.material = material;
+            st.blur_level = cur_blur;
             st.glass_opacity = glass_opacity;
             st.dark = dark;
 
@@ -368,15 +426,21 @@ pub fn show(
 }
 
 pub fn hide() {
+    let mut hide_hwnd: Option<HWND> = None;
     TIP_STATE.with(|cell| {
         if let Ok(b) = cell.try_borrow() {
             if let Some(st) = b.as_ref() {
                 unsafe {
                     if IsWindowVisible(st.hwnd).as_bool() {
-                        let _ = ShowWindow(st.hwnd, SW_HIDE);
+                        hide_hwnd = Some(st.hwnd);
                     }
                 }
             }
         }
     });
+    if let Some(h) = hide_hwnd {
+        unsafe {
+            let _ = ShowWindow(h, SW_HIDE);
+        }
+    }
 }

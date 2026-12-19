@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::mem::size_of;
+use std::time::Instant;
 
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -47,6 +48,7 @@ use crate::theme::{apply_ellipsis_trimming, palette, rgba};
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_PREVIEW_LEAVE: usize = 21;
+const TIMER_PREVIEW_ANIM: usize = 22;
 const HEADER_H: f32 = 26.0;
 const PAD: f32 = 8.0;
 const CARD_GAP: f32 = 8.0;
@@ -75,7 +77,13 @@ struct PreviewState {
     hovered_close: Option<usize>,
     pressed_card: Option<usize>,
     tracking_mouse: bool,
-    _d2d: ID2D1Factory,
+    anim_start: Instant,
+    target_x: i32,
+    target_y: i32,
+    slide_px: i32,
+    px_w: u32,
+    px_h: u32,
+    d2d: ID2D1Factory,
     _dwrite: IDWriteFactory,
     rt: ID2D1HwndRenderTarget,
     title_fmt: IDWriteTextFormat,
@@ -115,6 +123,36 @@ unsafe fn draw_text(
 impl PreviewState {
     fn scale(&self) -> f32 {
         (self.dpi / 96.0).max(1.0)
+    }
+
+    fn recreate_target(&mut self) {
+        unsafe {
+            let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: self.dpi,
+                dpiY: self.dpi,
+                ..Default::default()
+            };
+            let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+                hwnd: self.hwnd,
+                pixelSize: D2D_SIZE_U {
+                    width: self.px_w.max(1),
+                    height: self.px_h.max(1),
+                },
+                presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+            };
+            if let Ok(rt) = self.d2d.CreateHwndRenderTarget(&rt_props, &hwnd_props) {
+                rt.SetDpi(self.dpi, self.dpi);
+                rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                self.rt = rt;
+                let _ = InvalidateRect(self.hwnd, None, false);
+            }
+        }
     }
 
     fn unregister_all_thumbs(&mut self) {
@@ -221,7 +259,10 @@ impl PreviewState {
                 draw_text(&self.rt, &self.icon_fmt, "\u{E8BB}", card.close_rect, &fg_b);
             }
 
-            let _ = self.rt.EndDraw(None, None);
+            let res = self.rt.EndDraw(None, None);
+            if crate::theme::is_recreate_target(&res) {
+                self.recreate_target();
+            }
         }
     }
 }
@@ -234,6 +275,7 @@ unsafe extern "system" fn preview_wndproc(
 ) -> LRESULT {
     match msg {
         WM_ERASEBKGND => return LRESULT(1),
+        0x0021 => return LRESULT(3), // WM_MOUSEACTIVATE => MA_NOACTIVATE
         WM_NCACTIVATE => return LRESULT(1),
         WM_PAINT => {
             PREVIEW_STATE.with(|cell| {
@@ -251,6 +293,32 @@ unsafe extern "system" fn preview_wndproc(
                 let _ = KillTimer(hwnd, TIMER_PREVIEW_LEAVE);
                 if !is_cursor_inside() {
                     hide();
+                }
+            } else if wparam.0 == TIMER_PREVIEW_ANIM {
+                let mut pos_cmd: Option<(HWND, i32, i32, bool)> = None;
+                PREVIEW_STATE.with(|cell| {
+                    if let Ok(b) = cell.try_borrow() {
+                        if let Some(st) = b.as_ref() {
+                            let t = (st.anim_start.elapsed().as_secs_f32() / 0.12).clamp(0.0, 1.0);
+                            let eased = 1.0 - (1.0 - t).powi(3);
+                            let dy = ((1.0 - eased) * st.slide_px as f32).round() as i32;
+                            pos_cmd = Some((st.hwnd, st.target_x, st.target_y + dy, t >= 1.0));
+                        }
+                    }
+                });
+                if let Some((h, x, y, done)) = pos_cmd {
+                    let _ = SetWindowPos(
+                        h,
+                        HWND_TOPMOST,
+                        x,
+                        y,
+                        0,
+                        0,
+                        SWP_NOACTIVATE | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE,
+                    );
+                    if done {
+                        let _ = KillTimer(h, TIMER_PREVIEW_ANIM);
+                    }
                 }
             }
             return LRESULT(0);
@@ -500,7 +568,13 @@ fn ensure_init(material: BackdropMaterial, glass_opacity: u8, dark: bool) {
                 hovered_close: None,
                 pressed_card: None,
                 tracking_mouse: false,
-                _d2d: d2d,
+                anim_start: Instant::now(),
+                target_x: 0,
+                target_y: 0,
+                slide_px: 8,
+                px_w: 1,
+                px_h: 1,
+                d2d,
                 _dwrite: dwrite,
                 rt,
                 title_fmt,
@@ -542,7 +616,7 @@ pub fn show_windows(
     }
     ensure_init(material, glass_opacity, dark);
 
-    let mut pos_cmd: Option<(HWND, i32, i32, i32, i32)> = None;
+    let mut pos_cmd: Option<(HWND, i32, i32, i32, i32, bool)> = None;
     PREVIEW_STATE.with(|cell| {
         let Ok(mut b) = cell.try_borrow_mut() else {
             return;
@@ -661,6 +735,8 @@ pub fn show_windows(
             st.dpi = dpi;
             st.dip_w = dip_w;
             st.dip_h = dip_h;
+            st.px_w = px_w.max(1) as u32;
+            st.px_h = px_h.max(1) as u32;
             st.rt.SetDpi(dpi, dpi);
             let _ = st.rt.Resize(&D2D_SIZE_U {
                 width: px_w.max(1) as u32,
@@ -677,11 +753,18 @@ pub fn show_windows(
                 .clamp(mon.top + margin, (mon.bottom - px_h - margin).max(mon.top + margin));
 
             let _ = KillTimer(st.hwnd, TIMER_PREVIEW_LEAVE);
-            pos_cmd = Some((st.hwnd, x, y, px_w, px_h));
+            let slide_px = (8.0 * sc).round() as i32;
+            let already_visible = IsWindowVisible(st.hwnd).as_bool();
+            st.target_x = x;
+            st.target_y = y;
+            st.slide_px = slide_px;
+            st.anim_start = Instant::now();
+            let start_y = if already_visible { y } else { y + slide_px };
+            pos_cmd = Some((st.hwnd, x, start_y, px_w, px_h, !already_visible));
         }
     });
     // Invariant 1: call SetWindowPos only after releasing PREVIEW_STATE borrow
-    if let Some((hwnd, x, y, px_w, px_h)) = pos_cmd {
+    if let Some((hwnd, x, y, px_w, px_h, animate)) = pos_cmd {
         unsafe {
             let _ = SetWindowPos(
                 hwnd,
@@ -692,6 +775,11 @@ pub fn show_windows(
                 px_h,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
+            if animate {
+                SetTimer(hwnd, TIMER_PREVIEW_ANIM, 8, None);
+            } else {
+                let _ = KillTimer(hwnd, TIMER_PREVIEW_ANIM);
+            }
             let _ = InvalidateRect(hwnd, None, false);
         }
     }
@@ -708,6 +796,7 @@ pub fn hide() {
                 st.hovered_close = None;
                 unsafe {
                     let _ = KillTimer(st.hwnd, TIMER_PREVIEW_LEAVE);
+                    let _ = KillTimer(st.hwnd, TIMER_PREVIEW_ANIM);
                     if IsWindowVisible(st.hwnd).as_bool() {
                         hide_hwnd = Some(st.hwnd);
                     }

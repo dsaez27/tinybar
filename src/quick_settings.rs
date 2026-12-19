@@ -29,7 +29,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, IsWindowVisible, KillTimer, LoadCursorW,
-    PostMessageW, RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow,
+    PostMessageW, RegisterClassExW, SetTimer, SetWindowPos, ShowWindow,
     CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE,
     WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCACTIVATE, WM_PAINT, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW,
@@ -37,7 +37,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::backdrop;
-use crate::config::{AccentPreset, BackdropMaterial};
+use crate::config::{AccentPreset, BackdropMaterial, BarMode};
 use crate::system_info::{
     self, BatteryState, NetworkState, SystemSnapshot, VolumeState,
 };
@@ -47,6 +47,8 @@ use crate::theme::{
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_DPICHANGED: u32 = 0x02E0;
+const WM_BRIGHTNESS_READY: u32 = 0x8000 + 81;
 const QS_W: f32 = 340.0;
 const QS_H: f32 = 412.0;
 const TIMER_QS_ANIM: usize = 31;
@@ -86,9 +88,9 @@ struct TileDef {
 
 const TILES: [TileDef; 6] = [
     TileDef {
-        glyph: "\u{E701}", // Wifi
-        label: "Wi-Fi",
-        uri: "ms-settings:network-wifi",
+        glyph: "\u{E701}", // Wifi / Network
+        label: "Red",
+        uri: "ms-settings:network",
     },
     TileDef {
         glyph: "\u{E702}", // Bluetooth
@@ -127,16 +129,25 @@ struct QsState {
     glass_opacity: u8,
     dark: bool,
     vol: VolumeState,
+    brightness: u8,
+    brightness_supported: bool,
     net: NetworkState,
     battery: Option<BatteryState>,
     hovered: Option<QsHit>,
+    pressed: Option<QsHit>,
     dragging_vol: bool,
+    dragging_bright: bool,
     tracking_mouse: bool,
+    opening: bool,
+    programmatic_hide: bool,
     anim_start: Instant,
+    last_deactivated: Option<Instant>,
     target_x: i32,
     target_y: i32,
     slide_px: i32,
-    _d2d: ID2D1Factory,
+    px_w: u32,
+    px_h: u32,
+    d2d: ID2D1Factory,
     _dwrite: IDWriteFactory,
     rt: ID2D1HwndRenderTarget,
     title_fmt: IDWriteTextFormat,
@@ -147,6 +158,7 @@ struct QsState {
     icon_lg_fmt: IDWriteTextFormat,
     zones: Vec<(D2D_RECT_F, QsHit)>,
     vol_track: Option<D2D_RECT_F>,
+    bright_track: Option<D2D_RECT_F>,
 }
 
 thread_local! {
@@ -164,6 +176,36 @@ impl QsState {
         }
     }
 
+    fn recreate_target(&mut self) {
+        unsafe {
+            let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: self.dpi,
+                dpiY: self.dpi,
+                ..Default::default()
+            };
+            let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+                hwnd: self.hwnd,
+                pixelSize: D2D_SIZE_U {
+                    width: self.px_w.max(1),
+                    height: self.px_h.max(1),
+                },
+                presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+            };
+            if let Ok(rt) = self.d2d.CreateHwndRenderTarget(&rt_props, &hwnd_props) {
+                rt.SetDpi(self.dpi, self.dpi);
+                rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                self.rt = rt;
+                self.request_paint();
+            }
+        }
+    }
+
     fn hit_test(&self, dx: f32, dy: f32) -> Option<QsHit> {
         for (r, hit) in &self.zones {
             if dx >= r.left && dx <= r.right && dy >= r.top && dy <= r.bottom {
@@ -176,37 +218,22 @@ impl QsState {
     fn paint(&mut self) {
         self.zones.clear();
         self.vol_track = None;
+        self.bright_track = None;
 
         let w = QS_W;
         let h = QS_H;
         let dark = self.dark;
-        let (eff_mat, eff_op) = backdrop::popup_backdrop_params(self.material, self.glass_opacity);
-        let pal = palette(self.accent, dark, eff_op);
+        let pal = palette(self.accent, dark, self.glass_opacity);
 
         unsafe {
             self.rt.BeginDraw();
-            self.rt.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
-
-            // Smooth frosted D2D tint over native DWMSBT_TRANSIENTWINDOW blur
-            let tint = if eff_mat == BackdropMaterial::Solid {
-                pal.solid_bg
-            } else if dark {
-                let a = (0.74 + (eff_op as f32 / 100.0) * 0.24).clamp(0.74, 0.99);
-                rgba(0.085, 0.09, 0.105, a)
+            // Match taskbar backdrop & opacity 1:1 (Glass, Acrylic, Mica, Mica Alt, Solid)
+            if self.material == BackdropMaterial::Solid {
+                self.rt.Clear(Some(&pal.solid_bg));
+            } else if backdrop::should_clear_transparent(self.material) {
+                self.rt.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
             } else {
-                let a = (0.78 + (eff_op as f32 / 100.0) * 0.21).clamp(0.78, 0.99);
-                rgba(0.96, 0.965, 0.98, a)
-            };
-            if let Ok(bg_b) = self.rt.CreateSolidColorBrush(&tint, None) {
-                self.rt.FillRectangle(
-                    &D2D_RECT_F {
-                        left: 0.0,
-                        top: 0.0,
-                        right: w,
-                        bottom: h,
-                    },
-                    &bg_b,
-                );
+                self.rt.Clear(Some(&pal.glass_tint));
             }
 
             let (
@@ -621,17 +648,25 @@ impl QsState {
                 None,
             );
 
-            // Brightness & Display quick row (real ms-settings:display)
-            let disp_r = D2D_RECT_F {
-                left: PAD + 4.0,
-                top: div_y + 3.0,
-                right: w - PAD - 4.0,
-                bottom: y + ctrl_h - 4.0,
+            // Brightness slider row (matches Volume slider 1:1; chevron opens ms-settings:display)
+            let br_top = div_y + 4.0;
+            let br_bot = y + ctrl_h - 6.0;
+            let br_icon_r = D2D_RECT_F {
+                left: PAD + 6.0,
+                top: br_top,
+                right: PAD + 38.0,
+                bottom: br_bot,
             };
-            self.zones.push((disp_r, QsHit::DisplayRow));
+            let br_open_r = D2D_RECT_F {
+                left: w - PAD - 36.0,
+                top: br_top,
+                right: w - PAD - 6.0,
+                bottom: br_bot,
+            };
+            self.zones.push((br_open_r, QsHit::DisplayRow));
             if self.hovered == Some(QsHit::DisplayRow) {
                 let drr = D2D1_ROUNDED_RECT {
-                    rect: disp_r,
+                    rect: br_open_r,
                     radiusX: 7.0,
                     radiusY: 7.0,
                 };
@@ -640,33 +675,88 @@ impl QsState {
             draw_text(
                 &self.rt,
                 &self.icon_fmt,
-                "\u{E706}", // Brightness
-                D2D_RECT_F {
-                    left: disp_r.left + 6.0,
-                    right: disp_r.left + 30.0,
-                    ..disp_r
-                },
-                &fg_b,
+                "\u{E706}",
+                br_icon_r,
+                if self.brightness_supported { &fg_b } else { &muted_b },
             );
+            draw_text(&self.rt, &self.icon_fmt, "\u{E76C}", br_open_r, &muted_b);
+
+            let b_cy = (br_top + br_bot) * 0.5;
+            self.bright_track = if self.brightness_supported {
+                Some(D2D_RECT_F {
+                    left: track_left,
+                    top: br_top,
+                    right: track_right,
+                    bottom: br_bot,
+                })
+            } else {
+                None
+            };
+            let b_bg = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: track_left,
+                    top: b_cy - track_h * 0.5,
+                    right: track_right,
+                    bottom: b_cy + track_h * 0.5,
+                },
+                radiusX: 2.5,
+                radiusY: 2.5,
+            };
+            self.rt.FillRoundedRectangle(&b_bg, &track_b);
+            if self.brightness_supported {
+                let b_frac = (self.brightness.min(100) as f32) / 100.0;
+                let b_thumb_x = track_left + b_frac * (track_right - track_left);
+                if b_thumb_x > track_left + 1.0 {
+                    let b_fill = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: track_left,
+                            top: b_cy - track_h * 0.5,
+                            right: b_thumb_x,
+                            bottom: b_cy + track_h * 0.5,
+                        },
+                        radiusX: 2.5,
+                        radiusY: 2.5,
+                    };
+                    self.rt.FillRoundedRectangle(&b_fill, &accent_b);
+                }
+                let b_tr = if self.dragging_bright { 8.5 } else { 7.5 };
+                self.rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F {
+                            x: b_thumb_x,
+                            y: b_cy,
+                        },
+                        radiusX: b_tr,
+                        radiusY: b_tr,
+                    },
+                    &accent_b,
+                );
+                self.rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F {
+                            x: b_thumb_x,
+                            y: b_cy,
+                        },
+                        radiusX: b_tr - 2.5,
+                        radiusY: b_tr - 2.5,
+                    },
+                    &accent_fg_b,
+                );
+            }
+            let b_pct_lbl = if self.brightness_supported {
+                format!("{}%", self.brightness)
+            } else {
+                "N/D".to_string()
+            };
             draw_text(
                 &self.rt,
-                &self.sub_fmt,
-                "Brillo y configuración de pantalla",
+                &self.pct_fmt,
+                &b_pct_lbl,
                 D2D_RECT_F {
-                    left: disp_r.left + 36.0,
-                    right: disp_r.right - 28.0,
-                    ..disp_r
-                },
-                &fg_b,
-            );
-            draw_text(
-                &self.rt,
-                &self.icon_fmt,
-                "\u{E76C}", // ChevronRight
-                D2D_RECT_F {
-                    left: disp_r.right - 26.0,
-                    right: disp_r.right - 6.0,
-                    ..disp_r
+                    left: track_right + 6.0,
+                    top: br_top,
+                    right: w - PAD - 42.0,
+                    bottom: br_bot,
                 },
                 &muted_b,
             );
@@ -775,7 +865,10 @@ impl QsState {
                 draw_text(&self.rt, &self.icon_fmt, glyph, rect, &muted_b);
             }
 
-            let _ = self.rt.EndDraw(None, None);
+            let res = self.rt.EndDraw(None, None);
+            if crate::theme::is_recreate_target(&res) {
+                self.recreate_target();
+            }
         }
     }
 }
@@ -806,6 +899,39 @@ fn hiword(val: usize) -> i16 {
     ((val >> 16) & 0xFFFF) as i16
 }
 
+unsafe fn hide_qs_window(hwnd: HWND, record_deactivate: bool) {
+    let _ = KillTimer(hwnd, TIMER_QS_ANIM);
+    QS_STATE.with(|cell| {
+        if let Ok(mut b) = cell.try_borrow_mut() {
+            if let Some(st) = b.as_mut() {
+                st.programmatic_hide = true;
+            }
+        }
+    });
+    let _ = ShowWindow(hwnd, SW_HIDE);
+    QS_STATE.with(|cell| {
+        if let Ok(mut b) = cell.try_borrow_mut() {
+            if let Some(st) = b.as_mut() {
+                st.programmatic_hide = false;
+                st.dragging_vol = false;
+                st.dragging_bright = false;
+                st.hovered = None;
+                st.pressed = None;
+                st.tracking_mouse = false;
+                st.last_deactivated = if record_deactivate {
+                    Some(Instant::now())
+                } else {
+                    None
+                };
+                let _ = st.rt.Resize(&D2D_SIZE_U {
+                    width: 1,
+                    height: 1,
+                });
+            }
+        }
+    });
+}
+
 unsafe extern "system" fn qs_wndproc(
     hwnd: HWND,
     msg: u32,
@@ -824,6 +950,75 @@ unsafe extern "system" fn qs_wndproc(
                 }
             });
             let _ = ValidateRect(hwnd, None);
+            return LRESULT(0);
+        }
+        WM_BRIGHTNESS_READY => {
+            if (lparam.0 as u64) != system_info::brightness_generation() {
+                return LRESULT(0);
+            }
+            let raw = wparam.0;
+            QS_STATE.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(st) = b.as_mut() {
+                        if raw == system_info::BRIGHTNESS_UNSUPPORTED_WPARAM {
+                            if st.brightness_supported {
+                                st.brightness_supported = false;
+                                st.dragging_bright = false;
+                                if IsWindowVisible(st.hwnd).as_bool() {
+                                    st.request_paint();
+                                }
+                            }
+                        } else {
+                            let pct = (raw as u8).min(100);
+                            let changed = !st.brightness_supported
+                                || (!st.dragging_bright && st.brightness != pct);
+                            st.brightness_supported = true;
+                            if !st.dragging_bright {
+                                st.brightness = pct;
+                            }
+                            if changed && IsWindowVisible(st.hwnd).as_bool() {
+                                st.request_paint();
+                            }
+                        }
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_DPICHANGED => {
+            let new_dpi = ((wparam.0 & 0xFFFF) as f32).max(96.0);
+            let suggested = if lparam.0 != 0 {
+                Some(*(lparam.0 as *const windows::Win32::Foundation::RECT))
+            } else {
+                None
+            };
+            let mut pos_cmd: Option<(i32, i32, i32, i32)> = None;
+            QS_STATE.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(st) = b.as_mut() {
+                        let sc = new_dpi / 96.0;
+                        let px_w = (QS_W * sc).round().max(1.0) as i32;
+                        let px_h = (QS_H * sc).round().max(1.0) as i32;
+                        st.dpi = new_dpi;
+                        st.px_w = px_w as u32;
+                        st.px_h = px_h as u32;
+                        st.rt.SetDpi(new_dpi, new_dpi);
+                        let _ = st.rt.Resize(&D2D_SIZE_U {
+                            width: st.px_w,
+                            height: st.px_h,
+                        });
+                        if let Some(rc) = suggested {
+                            st.target_x = rc.left;
+                            st.target_y = rc.top;
+                        }
+                        pos_cmd = Some((st.target_x, st.target_y, px_w, px_h));
+                    }
+                }
+            });
+            if let Some((x, y, w, h)) = pos_cmd {
+                let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+                let _ = InvalidateRect(hwnd, None, false);
+            }
             return LRESULT(0);
         }
         WM_TIMER => {
@@ -859,20 +1054,41 @@ unsafe extern "system" fn qs_wndproc(
         }
         WM_ACTIVATE => {
             if (wparam.0 & 0xFFFF) == WA_INACTIVE as usize {
-                hide();
+                let mut hide_now = false;
+                let mut was_dragging = false;
+                QS_STATE.with(|cell| {
+                    if let Ok(mut b) = cell.try_borrow_mut() {
+                        if let Some(st) = b.as_mut() {
+                            if st.opening || st.programmatic_hide {
+                                return;
+                            }
+                            was_dragging = st.dragging_vol || st.dragging_bright;
+                            st.dragging_vol = false;
+                            st.dragging_bright = false;
+                            hide_now = true;
+                        }
+                    }
+                });
+                if was_dragging {
+                    let _ = ReleaseCapture();
+                }
+                if hide_now {
+                    hide_qs_window(hwnd, true);
+                }
             }
             return LRESULT(0);
         }
         WM_KEYDOWN => {
             if wparam.0 as u16 == VK_ESCAPE.0 {
                 hide();
+                return LRESULT(0);
             }
-            return LRESULT(0);
         }
         WM_MOUSEMOVE => {
             let px = loword(lparam.0 as usize) as f32;
             let py = hiword(lparam.0 as usize) as f32;
             let mut set_vol: Option<u8> = None;
+            let mut set_bright: Option<u8> = None;
             QS_STATE.with(|cell| {
                 if let Ok(mut b) = cell.try_borrow_mut() {
                     if let Some(st) = b.as_mut() {
@@ -893,12 +1109,23 @@ unsafe extern "system" fn qs_wndproc(
                             if let Some(r) = st.vol_track {
                                 let frac = ((dx - r.left) / (r.right - r.left)).clamp(0.0, 1.0);
                                 let pct = (frac * 100.0).round() as u8;
-                                if pct != st.vol.percent || st.vol.muted {
+                                let next_muted = if pct > 0 { false } else { st.vol.muted };
+                                if pct != st.vol.percent || next_muted != st.vol.muted {
                                     st.vol.percent = pct;
-                                    if pct > 0 {
-                                        st.vol.muted = false;
-                                    }
+                                    st.vol.muted = next_muted;
                                     set_vol = Some(pct);
+                                    st.request_paint();
+                                }
+                            }
+                            return;
+                        }
+                        if st.dragging_bright {
+                            if let Some(r) = st.bright_track {
+                                let frac = ((dx - r.left) / (r.right - r.left)).clamp(0.0, 1.0);
+                                let pct = (frac * 100.0).round() as u8;
+                                if pct != st.brightness {
+                                    st.brightness = pct;
+                                    set_bright = Some(pct);
                                     st.request_paint();
                                 }
                             }
@@ -914,6 +1141,9 @@ unsafe extern "system" fn qs_wndproc(
             });
             if let Some(p) = set_vol {
                 system_info::set_volume_percent(p);
+            }
+            if let Some(b) = set_bright {
+                system_info::set_brightness_percent(b);
             }
             return LRESULT(0);
         }
@@ -935,8 +1165,9 @@ unsafe extern "system" fn qs_wndproc(
             QS_STATE.with(|cell| {
                 if let Ok(mut b) = cell.try_borrow_mut() {
                     if let Some(st) = b.as_mut() {
-                        if st.dragging_vol {
+                        if st.dragging_vol || st.dragging_bright {
                             st.dragging_vol = false;
+                            st.dragging_bright = false;
                             st.request_paint();
                         }
                     }
@@ -949,35 +1180,67 @@ unsafe extern "system" fn qs_wndproc(
             let py = hiword(lparam.0 as usize) as f32;
             let mut captured = false;
             let mut set_vol: Option<u8> = None;
+            let mut set_bright: Option<u8> = None;
             QS_STATE.with(|cell| {
                 if let Ok(mut b) = cell.try_borrow_mut() {
                     if let Some(st) = b.as_mut() {
                         let sc = st.scale();
                         let dx = px / sc;
                         let dy = py / sc;
-                        if let Some(r) = st.vol_track {
-                            if dx >= r.left - 8.0
-                                && dx <= r.right + 8.0
-                                && dy >= r.top
-                                && dy <= r.bottom
-                            {
-                                st.dragging_vol = true;
-                                captured = true;
-                                let frac = ((dx - r.left) / (r.right - r.left)).clamp(0.0, 1.0);
-                                let pct = (frac * 100.0).round() as u8;
-                                st.vol.percent = pct;
-                                if pct > 0 {
-                                    st.vol.muted = false;
+                        if st.vol.available {
+                            if let Some(r) = st.vol_track {
+                                // Keep strictly right of MuteBtn (right = PAD + 38.0) so clicking Mute never grabs slider
+                                if dx >= (r.left - 6.0).max(PAD + 39.0)
+                                    && dx <= r.right + 10.0
+                                    && dy >= r.top - 4.0
+                                    && dy <= r.bottom + 4.0
+                                {
+                                    st.dragging_vol = true;
+                                    st.hovered = None;
+                                    captured = true;
+                                    let frac = ((dx - r.left) / (r.right - r.left)).clamp(0.0, 1.0);
+                                    let pct = (frac * 100.0).round() as u8;
+                                    st.vol.percent = pct;
+                                    if pct > 0 {
+                                        st.vol.muted = false;
+                                    }
+                                    set_vol = Some(pct);
+                                    st.request_paint();
                                 }
-                                set_vol = Some(pct);
-                                st.request_paint();
                             }
+                        }
+                        if !captured && st.brightness_supported {
+                            if let Some(r) = st.bright_track {
+                                if dx >= (r.left - 6.0).max(PAD + 39.0)
+                                    && dx <= r.right + 10.0
+                                    && dy >= r.top - 4.0
+                                    && dy <= r.bottom + 4.0
+                                {
+                                    st.dragging_bright = true;
+                                    st.hovered = None;
+                                    captured = true;
+                                    let frac =
+                                        ((dx - r.left) / (r.right - r.left)).clamp(0.0, 1.0);
+                                    let pct = (frac * 100.0).round() as u8;
+                                    st.brightness = pct;
+                                    set_bright = Some(pct);
+                                    st.request_paint();
+                                }
+                            }
+                        }
+                        if !captured {
+                            st.pressed = st.hit_test(dx, dy);
+                        } else {
+                            st.pressed = None;
                         }
                     }
                 }
             });
             if let Some(p) = set_vol {
                 system_info::set_volume_percent(p);
+            }
+            if let Some(b) = set_bright {
+                system_info::set_brightness_percent(b);
             }
             if captured {
                 SetCapture(hwnd);
@@ -993,31 +1256,36 @@ unsafe extern "system" fn qs_wndproc(
             QS_STATE.with(|cell| {
                 if let Ok(mut b) = cell.try_borrow_mut() {
                     if let Some(st) = b.as_mut() {
-                        if st.dragging_vol {
+                        if st.dragging_vol || st.dragging_bright {
                             st.dragging_vol = false;
+                            st.dragging_bright = false;
                             was_dragging = true;
                             st.request_paint();
                             return;
                         }
                         let sc = st.scale();
+                        let pressed = st.pressed.take();
                         if let Some(hit) = st.hit_test(px / sc, py / sc) {
-                            action = match hit {
-                                QsHit::MediaPrev => QsAction::MediaPrev,
-                                QsHit::MediaPlayPause => QsAction::MediaPlayPause,
-                                QsHit::MediaNext => QsAction::MediaNext,
-                                QsHit::MuteBtn => QsAction::ToggleMute,
-                                QsHit::Tile(i) => {
-                                    TILES.get(i).map(|t| QsAction::OpenUri(t.uri)).unwrap_or(QsAction::None)
-                                }
-                                QsHit::SoundSettings => QsAction::OpenUri("ms-settings:sound"),
-                                QsHit::DisplayRow => QsAction::OpenUri("ms-settings:display"),
-                                QsHit::BatteryBtn => QsAction::OpenUri("ms-settings:powersleep"),
-                                QsHit::WinSettings => QsAction::OpenUri("ms-settings:"),
-                                QsHit::TinyBarSettings => {
-                                    owner_info = Some((st.owner_hwnd, st.open_settings_msg));
-                                    QsAction::OpenTinyBarSettings
-                                }
-                            };
+                            if pressed == Some(hit) {
+                                action = match hit {
+                                    QsHit::MediaPrev => QsAction::MediaPrev,
+                                    QsHit::MediaPlayPause => QsAction::MediaPlayPause,
+                                    QsHit::MediaNext => QsAction::MediaNext,
+                                    QsHit::MuteBtn => QsAction::ToggleMute,
+                                    QsHit::Tile(i) => TILES
+                                        .get(i)
+                                        .map(|t| QsAction::OpenUri(t.uri))
+                                        .unwrap_or(QsAction::None),
+                                    QsHit::SoundSettings => QsAction::OpenUri("ms-settings:sound"),
+                                    QsHit::DisplayRow => QsAction::OpenUri("ms-settings:display"),
+                                    QsHit::BatteryBtn => QsAction::OpenUri("ms-settings:powersleep"),
+                                    QsHit::WinSettings => QsAction::OpenUri("ms-settings:"),
+                                    QsHit::TinyBarSettings => {
+                                        owner_info = Some((st.owner_hwnd, st.open_settings_msg));
+                                        QsAction::OpenTinyBarSettings
+                                    }
+                                };
+                            }
                         }
                     }
                 }
@@ -1107,7 +1375,7 @@ fn ensure_init(
         };
 
         let dpi = (GetDpiForWindow(hwnd) as f32).max(96.0);
-        backdrop::apply_frosted_window_backdrop(hwnd, dark);
+        backdrop::apply_backdrop(hwnd, material, BarMode::Floating, dark, glass_opacity);
 
         let Ok(d2d): windows::core::Result<ID2D1Factory> =
             D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
@@ -1227,16 +1495,25 @@ fn ensure_init(
                 glass_opacity,
                 dark,
                 vol: VolumeState::default(),
+                brightness: system_info::get_brightness_percent().unwrap_or(100),
+                brightness_supported: system_info::is_brightness_supported() != Some(false),
                 net: NetworkState::Connected,
                 battery: None,
                 hovered: None,
+                pressed: None,
                 dragging_vol: false,
+                dragging_bright: false,
                 tracking_mouse: false,
+                opening: false,
+                programmatic_hide: false,
                 anim_start: Instant::now(),
+                last_deactivated: None,
                 target_x: 0,
                 target_y: 0,
                 slide_px: 12,
-                _d2d: d2d,
+                px_w: (QS_W * (dpi / 96.0)).round() as u32,
+                px_h: (QS_H * (dpi / 96.0)).round() as u32,
+                d2d,
                 _dwrite: dwrite,
                 rt,
                 title_fmt,
@@ -1247,6 +1524,7 @@ fn ensure_init(
                 icon_lg_fmt,
                 zones: Vec::new(),
                 vol_track: None,
+                bright_track: None,
             });
         });
     }
@@ -1281,8 +1559,16 @@ pub fn toggle(
             if let Some(st) = b.as_mut() {
                 unsafe {
                     if IsWindowVisible(st.hwnd).as_bool() {
+                        st.last_deactivated = None;
                         let _ = KillTimer(st.hwnd, TIMER_QS_ANIM);
                         hide_hwnd = Some(st.hwnd);
+                        return;
+                    }
+                    if st
+                        .last_deactivated
+                        .take()
+                        .is_some_and(|t| t.elapsed().as_millis() < 300)
+                    {
                         return;
                     }
                     st.owner_hwnd = owner_hwnd;
@@ -1291,24 +1577,45 @@ pub fn toggle(
                     st.accent = accent;
                     st.glass_opacity = glass_opacity;
                     st.dark = dark;
-                    st.vol = sys.volume;
+                    // Read fresh volume & battery immediately on open (avoid up to 2s cached lag)
+                    let live_vol = system_info::get_volume_state();
+                    st.vol = if live_vol.available { live_vol } else { sys.volume };
+                    st.brightness_supported = system_info::is_brightness_supported() != Some(false);
+                    if let Some(b) = system_info::get_brightness_percent() {
+                        st.brightness = b;
+                    }
+                    system_info::refresh_brightness_async_notify(
+                        Some(st.hwnd),
+                        WM_BRIGHTNESS_READY,
+                    );
                     st.net = sys.network;
-                    st.battery = sys.battery;
+                    st.battery = system_info::get_battery_state().or(sys.battery);
                     st.hovered = None;
+                    st.pressed = None;
+                    st.tracking_mouse = false;
                     st.dragging_vol = false;
+                    st.dragging_bright = false;
 
-                    let dpi = (GetDpiForWindow(st.hwnd) as f32).max(96.0);
+                    let dpi = taskbar_native::monitor_dpi_at(anchor_x, bar_top_y);
                     let sc = dpi / 96.0;
                     let px_w = (QS_W * sc).round() as i32;
                     let px_h = (QS_H * sc).round() as i32;
 
                     st.dpi = dpi;
+                    st.px_w = px_w.max(1) as u32;
+                    st.px_h = px_h.max(1) as u32;
                     st.rt.SetDpi(dpi, dpi);
                     let _ = st.rt.Resize(&D2D_SIZE_U {
                         width: px_w.max(1) as u32,
                         height: px_h.max(1) as u32,
                     });
-                    backdrop::apply_frosted_window_backdrop(st.hwnd, dark);
+                    backdrop::apply_backdrop(
+                        st.hwnd,
+                        material,
+                        BarMode::Floating,
+                        dark,
+                        glass_opacity,
+                    );
 
                     let mon = taskbar_native::monitor_rect_at(anchor_x, bar_top_y);
                     let margin = (8.0 * sc).round() as i32;
@@ -1323,6 +1630,7 @@ pub fn toggle(
                     st.target_y = y;
                     st.slide_px = slide_px;
                     st.anim_start = Instant::now();
+                    st.opening = true;
                     show_cmd = Some((st.hwnd, x, y + slide_px, px_w, px_h, slide_px));
                 }
             }
@@ -1331,14 +1639,21 @@ pub fn toggle(
 
     if let Some(h) = hide_hwnd {
         unsafe {
-            let _ = ShowWindow(h, SW_HIDE);
+            hide_qs_window(h, false);
         }
         return;
     }
     if let Some((h, x, start_y, px_w, px_h, _)) = show_cmd {
         unsafe {
             let _ = SetWindowPos(h, HWND_TOPMOST, x, start_y, px_w, px_h, SWP_SHOWWINDOW);
-            let _ = SetForegroundWindow(h);
+            taskbar_native::activate_popup(h);
+            QS_STATE.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(st) = b.as_mut() {
+                        st.opening = false;
+                    }
+                }
+            });
             let _ = InvalidateRect(h, None, false);
             SetTimer(h, TIMER_QS_ANIM, 8, None);
         }
@@ -1347,11 +1662,16 @@ pub fn toggle(
 
 pub fn hide() {
     let mut hide_hwnd: Option<HWND> = None;
+    let mut was_dragging = false;
     QS_STATE.with(|cell| {
         if let Ok(mut b) = cell.try_borrow_mut() {
             if let Some(st) = b.as_mut() {
+                was_dragging = st.dragging_vol || st.dragging_bright;
                 st.dragging_vol = false;
+                st.dragging_bright = false;
                 st.hovered = None;
+                st.pressed = None;
+                st.last_deactivated = None;
                 unsafe {
                     let _ = KillTimer(st.hwnd, TIMER_QS_ANIM);
                     if IsWindowVisible(st.hwnd).as_bool() {
@@ -1361,11 +1681,45 @@ pub fn hide() {
             }
         }
     });
-    if let Some(h) = hide_hwnd {
+    if was_dragging {
         unsafe {
-            let _ = ShowWindow(h, SW_HIDE);
+            let _ = ReleaseCapture();
         }
     }
+    if let Some(h) = hide_hwnd {
+        unsafe {
+            hide_qs_window(h, false);
+        }
+    }
+}
+
+/// Pushes live volume/network/battery updates from the taskbar poll into Quick Settings while open.
+pub fn sync_snapshot(sys: &SystemSnapshot) {
+    QS_STATE.with(|cell| {
+        if let Ok(mut b) = cell.try_borrow_mut() {
+            if let Some(st) = b.as_mut() {
+                if !unsafe { IsWindowVisible(st.hwnd).as_bool() } {
+                    return;
+                }
+                let mut changed = false;
+                if !st.dragging_vol && st.vol != sys.volume {
+                    st.vol = sys.volume;
+                    changed = true;
+                }
+                if st.net != sys.network {
+                    st.net = sys.network;
+                    changed = true;
+                }
+                if st.battery != sys.battery {
+                    st.battery = sys.battery;
+                    changed = true;
+                }
+                if changed {
+                    st.request_paint();
+                }
+            }
+        }
+    });
 }
 
 pub fn is_open() -> bool {
@@ -1387,8 +1741,18 @@ pub fn sync_theme(material: BackdropMaterial, accent: AccentPreset, glass_opacit
                 st.accent = accent;
                 st.glass_opacity = glass_opacity;
                 st.dark = dark;
-                backdrop::apply_frosted_window_backdrop(st.hwnd, dark);
-                st.request_paint();
+                unsafe {
+                    if IsWindowVisible(st.hwnd).as_bool() {
+                        backdrop::apply_backdrop(
+                            st.hwnd,
+                            material,
+                            BarMode::Floating,
+                            dark,
+                            glass_opacity,
+                        );
+                        st.request_paint();
+                    }
+                }
             }
         }
     });

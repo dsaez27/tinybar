@@ -2,7 +2,7 @@ use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 
-use windows::core::{w, PCWSTR};
+use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
@@ -18,7 +18,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, PostMessageW, SC_TASKLIST, SW_SHOW, WM_SYSCOMMAND,
+    PostMessageW, SC_TASKLIST, SW_SHOW, WM_SYSCOMMAND,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -85,11 +85,9 @@ fn send_key_combo(keys: &[VIRTUAL_KEY]) {
 #[allow(dead_code)]
 pub fn open_start_menu() {
     unsafe {
-        if let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), None) {
-            if !tray.is_invalid() {
-                let _ = PostMessageW(tray, WM_SYSCOMMAND, WPARAM(SC_TASKLIST as usize), LPARAM(0));
-                return;
-            }
+        if let Some(tray) = crate::taskbar_native::find_explorer_tray_hwnd() {
+            let _ = PostMessageW(tray, WM_SYSCOMMAND, WPARAM(SC_TASKLIST as usize), LPARAM(0));
+            return;
         }
     }
     send_key_combo(&[VK_LWIN]);
@@ -185,15 +183,52 @@ fn cached_io_status() -> &'static Mutex<(VolumeState, NetworkState)> {
         let m = Mutex::new((init_vol, init_net));
         // Spawn a single lightweight background thread for out-of-proc COM polling
         // so NetworkListManager / Audio RPC never stalls the UI thread or WH_KEYBOARD_LL.
+        // Reuse IMMDeviceEnumerator + INetworkListManager across ticks to avoid repeated CoCreateInstance churn.
         std::thread::spawn(|| unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let mut audio_enum: Option<IMMDeviceEnumerator> =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok();
+            let mut net_mgr: Option<INetworkListManager> =
+                CoCreateInstance(&NetworkListManager, None, CLSCTX_ALL).ok();
             loop {
-                let vol = get_volume_state();
-                let net = get_network_state();
+                let vol = (|| {
+                    if audio_enum.is_none() {
+                        audio_enum = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok();
+                    }
+                    let enumerator = audio_enum.as_ref()?;
+                    let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
+                    let ep = device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).ok()?;
+                    let level = ep.GetMasterVolumeLevelScalar().ok()?;
+                    let muted = ep.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+                    Some(VolumeState {
+                        percent: (level * 100.0).round().clamp(0.0, 100.0) as u8,
+                        muted,
+                        available: true,
+                    })
+                })()
+                .unwrap_or_default();
+
+                let net = {
+                    if net_mgr.is_none() {
+                        net_mgr = CoCreateInstance(&NetworkListManager, None, CLSCTX_ALL).ok();
+                    }
+                    match net_mgr
+                        .as_ref()
+                        .and_then(|mgr| mgr.IsConnectedToInternet().ok())
+                    {
+                        Some(b) if b.as_bool() => NetworkState::Connected,
+                        Some(_) => NetworkState::Disconnected,
+                        None => {
+                            net_mgr = None;
+                            NetworkState::Disconnected
+                        }
+                    }
+                };
+
                 if let Ok(mut g) = cached_io_status().lock() {
                     *g = (vol, net);
                 }
-                std::thread::sleep(Duration::from_millis(1500));
+                std::thread::sleep(Duration::from_millis(2000));
             }
             #[allow(unreachable_code)]
             CoUninitialize();
@@ -207,9 +242,10 @@ pub fn toggle_volume_mute() {
         unsafe {
             if let Ok(muted) = ep.GetMute() {
                 let next_muted = !muted.as_bool();
-                let _ = ep.SetMute(next_muted, std::ptr::null());
-                if let Ok(mut g) = cached_io_status().lock() {
-                    g.0.muted = next_muted;
+                if ep.SetMute(next_muted, std::ptr::null()).is_ok() {
+                    if let Ok(mut g) = cached_io_status().lock() {
+                        g.0.muted = next_muted;
+                    }
                 }
             }
         }
@@ -253,25 +289,6 @@ pub fn adjust_volume(delta_percent: i32) {
                     g.0.available = true;
                 }
             }
-        }
-    }
-}
-
-pub fn get_network_state() -> NetworkState {
-    unsafe {
-        let Ok(mgr): Result<INetworkListManager, _> =
-            CoCreateInstance(&NetworkListManager, None, CLSCTX_ALL)
-        else {
-            return NetworkState::Disconnected;
-        };
-        let connected = mgr
-            .IsConnectedToInternet()
-            .map(|b| b.as_bool())
-            .unwrap_or(false);
-        if connected {
-            NetworkState::Connected
-        } else {
-            NetworkState::Disconnected
         }
     }
 }
@@ -326,5 +343,219 @@ pub fn poll_system_snapshot(use_24h: bool, tray_count: usize) -> SystemSnapshot 
         tray_count,
         time_str,
         date_str,
+    }
+}
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BrightnessState {
+    Unknown,
+    Supported(u8),
+    Unsupported,
+}
+
+fn brightness_cache() -> &'static Mutex<BrightnessState> {
+    static CACHE: OnceLock<Mutex<BrightnessState>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BrightnessState::Unknown))
+}
+
+fn brightness_pending() -> &'static std::sync::atomic::AtomicI16 {
+    static PENDING: std::sync::atomic::AtomicI16 = std::sync::atomic::AtomicI16::new(-1);
+    &PENDING
+}
+
+fn brightness_writer_running() -> &'static std::sync::atomic::AtomicBool {
+    static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    &RUNNING
+}
+
+fn brightness_gen() -> &'static std::sync::atomic::AtomicU64 {
+    static GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    &GEN
+}
+
+pub fn brightness_generation() -> u64 {
+    brightness_gen().load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Sentinel `WPARAM` posted via `notify_msg` when WMI brightness is unsupported (e.g. external desktop monitor).
+pub const BRIGHTNESS_UNSUPPORTED_WPARAM: usize = 0xFF;
+
+fn brightness_notify_hwnd() -> &'static std::sync::atomic::AtomicIsize {
+    static HWND_RAW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+    &HWND_RAW
+}
+
+fn brightness_notify_msg() -> &'static std::sync::atomic::AtomicU32 {
+    static MSG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    &MSG
+}
+
+/// Returns `Some(true)` if WMI brightness is supported, `Some(false)` if known unsupported, or `None` while probing.
+pub fn is_brightness_supported() -> Option<bool> {
+    match brightness_cache().lock().ok().map(|g| *g) {
+        Some(BrightnessState::Supported(_)) => Some(true),
+        Some(BrightnessState::Unsupported) => Some(false),
+        _ => None,
+    }
+}
+
+/// Returns the last known display brightness (0..=100), kicking off a non-blocking WMI read once.
+pub fn get_brightness_percent() -> Option<u8> {
+    let state = brightness_cache()
+        .lock()
+        .ok()
+        .map(|g| *g)
+        .unwrap_or(BrightnessState::Unknown);
+    static INIT_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !INIT_STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        refresh_brightness_async_notify(None, 0);
+    }
+    match state {
+        BrightnessState::Supported(v) => Some(v),
+        _ => None,
+    }
+}
+
+/// Refreshes cached display brightness on a background thread (single-flight, never blocks UI thread).
+/// If `notify_hwnd` is provided and no newer user write superseded this read, posts `(notify_msg, pct, gen)`.
+/// Skips querying if a brightness write is currently in flight or WMI brightness is known unsupported.
+pub fn refresh_brightness_async_notify(notify_hwnd: Option<HWND>, notify_msg: u32) {
+    use std::os::windows::process::CommandExt;
+    use std::sync::atomic::Ordering;
+    if is_brightness_supported() == Some(false) {
+        if let Some(h) = notify_hwnd {
+            if !h.is_invalid() && notify_msg != 0 {
+                let g = brightness_gen().load(Ordering::SeqCst) as isize;
+                unsafe {
+                    let _ = PostMessageW(
+                        h,
+                        notify_msg,
+                        WPARAM(BRIGHTNESS_UNSUPPORTED_WPARAM),
+                        LPARAM(g),
+                    );
+                }
+            }
+        }
+        return;
+    }
+    // Never race a WMI read against an active or queued WmiSetBrightness write
+    if brightness_writer_running().load(Ordering::SeqCst)
+        || brightness_pending().load(Ordering::SeqCst) >= 0
+    {
+        return;
+    }
+    if let Some(h) = notify_hwnd {
+        if !h.is_invalid() && notify_msg != 0 {
+            brightness_notify_msg().store(notify_msg, Ordering::SeqCst);
+            brightness_notify_hwnd().store(h.0 as isize, Ordering::SeqCst);
+        }
+    }
+    static IN_FLIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if IN_FLIGHT.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let gen_before = brightness_gen().load(Ordering::SeqCst);
+    std::thread::spawn(move || {
+        let out = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                "(Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness -ErrorAction SilentlyContinue | Select-Object -First 1).CurrentBrightness",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        if let Ok(o) = out {
+            let s = String::from_utf8_lossy(&o.stdout);
+            let parsed = s.trim().parse::<u8>().ok().map(|p| p.min(100));
+            // Discard result if a user write started or completed while WMI was querying
+            if brightness_gen().load(Ordering::SeqCst) == gen_before
+                && !brightness_writer_running().load(Ordering::SeqCst)
+                && brightness_pending().load(Ordering::SeqCst) < 0
+            {
+                let wp = match parsed {
+                    Some(clamped) => {
+                        if let Ok(mut g) = brightness_cache().lock() {
+                            *g = BrightnessState::Supported(clamped);
+                        }
+                        Some(clamped as usize)
+                    }
+                    None if o.status.success() => {
+                        if let Ok(mut g) = brightness_cache().lock() {
+                            if *g == BrightnessState::Unknown {
+                                *g = BrightnessState::Unsupported;
+                            }
+                        }
+                        Some(BRIGHTNESS_UNSUPPORTED_WPARAM)
+                    }
+                    None => None,
+                };
+                if let Some(wval) = wp {
+                    let hwnd_raw = brightness_notify_hwnd().swap(0, Ordering::SeqCst);
+                    let msg = brightness_notify_msg().load(Ordering::SeqCst);
+                    if hwnd_raw != 0 && msg != 0 {
+                        unsafe {
+                            let _ = PostMessageW(
+                                HWND(hwnd_raw as *mut std::ffi::c_void),
+                                msg,
+                                WPARAM(wval),
+                                LPARAM(gen_before as isize),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        IN_FLIGHT.store(false, Ordering::SeqCst);
+    });
+}
+
+/// Sets display brightness (0..=100) via WMI on a coalesced background thread so dragging stays smooth.
+pub fn set_brightness_percent(percent: u8) {
+    use std::os::windows::process::CommandExt;
+    use std::sync::atomic::Ordering;
+    if is_brightness_supported() == Some(false) {
+        return;
+    }
+    let clamped = percent.min(100);
+    brightness_gen().fetch_add(1, Ordering::SeqCst);
+    if let Ok(mut g) = brightness_cache().lock() {
+        *g = BrightnessState::Supported(clamped);
+    }
+    brightness_pending().store(clamped as i16, Ordering::SeqCst);
+    if !brightness_writer_running().swap(true, Ordering::SeqCst) {
+        std::thread::spawn(|| {
+            loop {
+                let target = brightness_pending().swap(-1, Ordering::SeqCst);
+                if target < 0 {
+                    brightness_writer_running().store(false, Ordering::SeqCst);
+                    // Re-check in case a value arrived just before clearing running flag
+                    if brightness_pending().load(Ordering::SeqCst) >= 0
+                        && !brightness_writer_running().swap(true, Ordering::SeqCst)
+                    {
+                        continue;
+                    }
+                    break;
+                }
+                let cmd = format!(
+                    "(Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods -ErrorAction SilentlyContinue) | Invoke-CimMethod -MethodName WmiSetBrightness -Arguments @{{Timeout=1;Brightness={target}}} | Out-Null"
+                );
+                let _ = std::process::Command::new("powershell.exe")
+                    .args([
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-WindowStyle",
+                        "Hidden",
+                        "-Command",
+                        &cmd,
+                    ])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output();
+            }
+        });
     }
 }

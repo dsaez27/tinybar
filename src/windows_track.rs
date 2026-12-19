@@ -128,6 +128,10 @@ pub fn get_window_exe_path(hwnd: HWND) -> String {
     }
     let resolved = unsafe {
         let Ok(proc_handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            // Negative-cache elevated/protected PIDs so EnumWindows polls don't retry forever
+            PID_EXE_CACHE.with(|c| {
+                c.borrow_mut().insert(pid, String::new());
+            });
             return String::new();
         };
         let mut buf = [0u16; 1024];
@@ -247,8 +251,38 @@ pub fn collect_app_items(own_hwnd: HWND, pinned: &[PinnedApp]) -> Vec<AppItem> {
     // 1. Pinned apps first (always in pinned config order)
     for pin in pinned {
         let pin_lower = pin.exe_path.to_lowercase();
-        if let Some((_, list)) = groups.iter().find(|(k, _)| k == &pin_lower) {
-            consumed_keys.push(pin_lower.clone());
+        let is_uwp_pin = pin_lower.starts_with("shell:appsfolder\\");
+        let pin_name_lower = pin.name.trim().to_lowercase();
+        let matched = groups
+            .iter()
+            .find(|(k, _)| !consumed_keys.contains(k) && k == &pin_lower)
+            .or_else(|| {
+            if !is_uwp_pin || pin_name_lower.is_empty() {
+                return None;
+            }
+            // Match pinned UWP/Store apps (e.g. Terminal -> WindowsTerminal.exe, Calculator -> ApplicationFrameHost)
+            // against running windows so they merge into a single taskbar icon instead of duplicating.
+            groups.iter().find(|(k, list)| {
+                if consumed_keys.contains(k) {
+                    return false;
+                }
+                list.iter().any(|w| {
+                    let stem = Path::new(&w.2)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .to_lowercase();
+                    let title_l = w.1.to_lowercase();
+                    (pin_name_lower == "terminal" && (stem == "windowsterminal" || stem == "wt"))
+                        || (!stem.is_empty() && stem == pin_name_lower)
+                        || (w.2.to_lowercase().ends_with("\\applicationframehost.exe")
+                            && (title_l == pin_name_lower
+                                || title_l.contains(&pin_name_lower)))
+                })
+            })
+        });
+        if let Some((matched_key, list)) = matched {
+            consumed_keys.push(matched_key.clone());
             let active_win = list.iter().find(|w| w.3).unwrap_or(&list[0]);
             let mut all_hwnds: Vec<HWND> = list.iter().map(|w| w.0).collect();
             // Stable order by HWND value so cycling through 3+ windows never ping-pongs in Z-order
@@ -257,7 +291,11 @@ pub fn collect_app_items(own_hwnd: HWND, pinned: &[PinnedApp]) -> Vec<AppItem> {
                 hwnd: Some(active_win.0),
                 all_hwnds,
                 title: active_win.1.clone(),
-                exe_path: active_win.2.clone(),
+                exe_path: if is_uwp_pin {
+                    pin.exe_path.clone()
+                } else {
+                    active_win.2.clone()
+                },
                 is_active: list.iter().any(|w| w.3),
                 is_pinned: true,
                 icon_key: format!("path:{}", pin_lower),
@@ -355,27 +393,34 @@ pub fn activate_app_item(item: &AppItem) {
                 }
                 let _ = AllowSetForegroundWindow(ASFW_ANY);
                 let _ = SetForegroundWindow(next_hwnd);
+                return;
             }
+        }
+        if item.is_pinned && !item.exe_path.is_empty() {
+            launch_exe(&item.exe_path);
         }
         return;
     }
 
     if let Some(hwnd) = item.hwnd {
         unsafe {
-            if !IsWindow(hwnd).as_bool() {
+            if IsWindow(hwnd).as_bool() {
+                if IsIconic(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                    let _ = AllowSetForegroundWindow(ASFW_ANY);
+                    let _ = SetForegroundWindow(hwnd);
+                } else if GetForegroundWindow() == hwnd {
+                    let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                } else {
+                    let _ = ShowWindow(hwnd, SW_SHOW);
+                    let _ = AllowSetForegroundWindow(ASFW_ANY);
+                    let _ = SetForegroundWindow(hwnd);
+                }
                 return;
             }
-            if IsIconic(hwnd).as_bool() {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
-                let _ = AllowSetForegroundWindow(ASFW_ANY);
-                let _ = SetForegroundWindow(hwnd);
-            } else if GetForegroundWindow() == hwnd {
-                let _ = ShowWindow(hwnd, SW_MINIMIZE);
-            } else {
-                let _ = ShowWindow(hwnd, SW_SHOW);
-                let _ = AllowSetForegroundWindow(ASFW_ANY);
-                let _ = SetForegroundWindow(hwnd);
-            }
+        }
+        if item.is_pinned && !item.exe_path.is_empty() {
+            launch_exe(&item.exe_path);
         }
     } else if !item.exe_path.is_empty() {
         launch_exe(&item.exe_path);
@@ -389,6 +434,21 @@ pub fn close_window(hwnd: HWND) {
 }
 
 pub fn launch_exe(path: &str) {
+    if path.to_lowercase().starts_with("shell:appsfolder\\") {
+        let exe: Vec<u16> = "explorer.exe\0".encode_utf16().collect();
+        let arg: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            ShellExecuteW(
+                HWND::default(),
+                PCWSTR::null(),
+                PCWSTR(exe.as_ptr()),
+                PCWSTR(arg.as_ptr()),
+                PCWSTR::null(),
+                SW_SHOW,
+            );
+        }
+        return;
+    }
     let wide_path: Vec<u16> = Path::new(path)
         .as_os_str()
         .encode_wide()

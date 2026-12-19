@@ -31,11 +31,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, IsWindowVisible, KillTimer, LoadCursorW,
-    RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, CS_HREDRAW,
+    RegisterClassExW, SetTimer, SetWindowPos, ShowWindow, CS_HREDRAW,
     CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, SWP_NOACTIVATE,
     SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_ERASEBKGND,
-    WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_PAINT, WM_TIMER,
-    WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE,
+    WM_PAINT, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::backdrop;
@@ -47,6 +47,7 @@ use crate::theme::palette;
 const CAL_W: f32 = 328.0;
 const CAL_H: f32 = 382.0;
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_DPICHANGED: u32 = 0x02E0;
 const TIMER_CAL_ANIM: usize = 12;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -74,9 +75,11 @@ struct CalendarState {
     accent: AccentPreset,
     glass_opacity: u8,
     dark: bool,
-    _d2d: ID2D1Factory,
+    d2d: ID2D1Factory,
     _dwrite: IDWriteFactory,
     rt: ID2D1HwndRenderTarget,
+    px_w: u32,
+    px_h: u32,
     weekday_big_fmt: IDWriteTextFormat,
     date_big_fmt: IDWriteTextFormat,
     month_fmt: IDWriteTextFormat,
@@ -93,11 +96,16 @@ struct CalendarState {
     selected: Option<(i32, u32, u32)>,
     cells: Vec<DayCell>,
     hovered: Option<CalHit>,
+    pressed: Option<CalHit>,
     tracking_mouse: bool,
+    wheel_accum: i32,
+    opening: bool,
+    programmatic_hide: bool,
     target_x: i32,
     target_y: i32,
     slide_px: i32,
     anim_start: Instant,
+    last_deactivated: Option<Instant>,
 }
 
 thread_local! {
@@ -262,7 +270,10 @@ impl CalendarState {
     }
 
     fn step_month(&mut self, delta: i32) {
-        let total = self.view_year * 12 + (self.view_month as i32 - 1) + delta;
+        let min_total = 1900 * 12;
+        let max_total = 2999 * 12 + 11;
+        let total = (self.view_year * 12 + (self.view_month as i32 - 1) + delta)
+            .clamp(min_total, max_total);
         let y = total.div_euclid(12);
         let m = (total.rem_euclid(12) + 1) as u32;
         self.set_month(y, m);
@@ -349,19 +360,49 @@ impl CalendarState {
         }
     }
 
+    fn recreate_target(&mut self) {
+        unsafe {
+            let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: self.dpi * self.ui_scale,
+                dpiY: self.dpi * self.ui_scale,
+                ..Default::default()
+            };
+            let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+                hwnd: self.hwnd,
+                pixelSize: D2D_SIZE_U {
+                    width: self.px_w.max(1),
+                    height: self.px_h.max(1),
+                },
+                presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+            };
+            if let Ok(rt) = self.d2d.CreateHwndRenderTarget(&rt_props, &hwnd_props) {
+                rt.SetDpi(self.dpi * self.ui_scale, self.dpi * self.ui_scale);
+                rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                self.rt = rt;
+                self.request_paint();
+            }
+        }
+    }
+
     fn paint(&mut self) {
         let dark = self.dark;
         let w = CAL_W;
         let h = CAL_H;
 
-        let (eff_mat, eff_op) = backdrop::popup_backdrop_params(self.material, self.glass_opacity);
-        let pal = palette(self.accent, dark, eff_op);
+        let pal = palette(self.accent, dark, self.glass_opacity);
         unsafe {
             self.rt.BeginDraw();
 
-            if eff_mat == BackdropMaterial::Solid {
+            // Match taskbar backdrop & opacity 1:1 (Glass, Acrylic, Mica, Mica Alt, Solid)
+            if self.material == BackdropMaterial::Solid {
                 self.rt.Clear(Some(&pal.solid_bg));
-            } else if backdrop::should_clear_transparent(eff_mat) {
+            } else if backdrop::should_clear_transparent(self.material) {
                 self.rt.Clear(Some(&crate::theme::rgba(0.0, 0.0, 0.0, 0.0)));
             } else {
                 self.rt.Clear(Some(&pal.glass_tint));
@@ -423,6 +464,9 @@ impl CalendarState {
             self.rt.DrawRoundedRectangle(&outer_rr, &border_b, 1.0, None);
 
             // 1. GNOME-style Hero Date Header
+            let show_today_btn =
+                self.view_year != self.today_year || self.view_month != self.today_month;
+            let hero_right = if show_today_btn { w - 72.0 } else { w - 20.0 };
             let weekday_lbl = weekday_name_es(self.today_dow);
             draw_text(
                 &self.rt,
@@ -431,7 +475,7 @@ impl CalendarState {
                 D2D_RECT_F {
                     left: 20.0,
                     top: 16.0,
-                    right: w - 76.0,
+                    right: hero_right,
                     bottom: 34.0,
                 },
                 &muted_b,
@@ -449,14 +493,14 @@ impl CalendarState {
                 D2D_RECT_F {
                     left: 20.0,
                     top: 34.0,
-                    right: w - 76.0,
+                    right: hero_right,
                     bottom: 62.0,
                 },
                 &fg_b,
             );
 
             // "Hoy" pill button when browsing another month
-            if self.view_year != self.today_year || self.view_month != self.today_month {
+            if show_today_btn {
                 let tr = self.today_btn_rect();
                 let rr = D2D1_ROUNDED_RECT {
                     rect: tr,
@@ -616,12 +660,12 @@ impl CalendarState {
                 None,
             );
 
-            let (wk_y, wk_m, wk_d) = if let Some(sel) = self.selected {
-                sel
-            } else if self.view_year == self.today_year && self.view_month == self.today_month {
-                (self.today_year, self.today_month, self.today_day)
-            } else {
-                (self.view_year, self.view_month, 1)
+            let (wk_y, wk_m, wk_d) = match self.selected {
+                Some(sel) if sel.0 == self.view_year && sel.1 == self.view_month => sel,
+                _ if self.view_year == self.today_year && self.view_month == self.today_month => {
+                    (self.today_year, self.today_month, self.today_day)
+                }
+                _ => (self.view_year, self.view_month, 1),
             };
             let wk = iso_week_number(wk_y, wk_m, wk_d);
             let wk_lbl = format!("Semana {}", wk);
@@ -678,7 +722,10 @@ impl CalendarState {
                 &fg_b,
             );
 
-            let _ = self.rt.EndDraw(None, None);
+            let res = self.rt.EndDraw(None, None);
+            if crate::theme::is_recreate_target(&res) {
+                self.recreate_target();
+            }
         }
     }
 }
@@ -709,6 +756,38 @@ fn hiword(val: usize) -> i16 {
     ((val >> 16) & 0xFFFF) as i16
 }
 
+unsafe fn hide_calendar_window(hwnd: HWND, record_deactivate: bool) {
+    let _ = KillTimer(hwnd, TIMER_CAL_ANIM);
+    CAL_STATE.with(|cell| {
+        if let Ok(mut b) = cell.try_borrow_mut() {
+            if let Some(st) = b.as_mut() {
+                st.programmatic_hide = true;
+            }
+        }
+    });
+    let _ = ShowWindow(hwnd, SW_HIDE);
+    CAL_STATE.with(|cell| {
+        if let Ok(mut b) = cell.try_borrow_mut() {
+            if let Some(st) = b.as_mut() {
+                st.programmatic_hide = false;
+                st.hovered = None;
+                st.pressed = None;
+                st.tracking_mouse = false;
+                st.wheel_accum = 0;
+                st.last_deactivated = if record_deactivate {
+                    Some(Instant::now())
+                } else {
+                    None
+                };
+                let _ = st.rt.Resize(&D2D_SIZE_U {
+                    width: 1,
+                    height: 1,
+                });
+            }
+        }
+    });
+}
+
 unsafe extern "system" fn cal_wndproc(
     hwnd: HWND,
     msg: u32,
@@ -731,14 +810,59 @@ unsafe extern "system" fn cal_wndproc(
         }
         WM_ACTIVATE => {
             if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
-                let _ = KillTimer(hwnd, TIMER_CAL_ANIM);
-                let _ = ShowWindow(hwnd, SW_HIDE);
+                let should_hide = CAL_STATE.with(|cell| {
+                    if let Ok(b) = cell.try_borrow() {
+                        if let Some(st) = b.as_ref() {
+                            return !st.opening && !st.programmatic_hide;
+                        }
+                    }
+                    false
+                });
+                if should_hide {
+                    hide_calendar_window(hwnd, true);
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_DPICHANGED => {
+            let new_dpi = ((wparam.0 & 0xFFFF) as f32).max(96.0);
+            let suggested = if lparam.0 != 0 {
+                Some(*(lparam.0 as *const windows::Win32::Foundation::RECT))
+            } else {
+                None
+            };
+            let mut pos_cmd: Option<(i32, i32, i32, i32)> = None;
+            CAL_STATE.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(st) = b.as_mut() {
+                        st.dpi = new_dpi;
+                        let sc = st.scale();
+                        let px_w = (CAL_W * sc).round().max(1.0) as i32;
+                        let px_h = (CAL_H * sc).round().max(1.0) as i32;
+                        st.px_w = px_w as u32;
+                        st.px_h = px_h as u32;
+                        st.rt.SetDpi(new_dpi * st.ui_scale, new_dpi * st.ui_scale);
+                        let _ = st.rt.Resize(&D2D_SIZE_U {
+                            width: st.px_w,
+                            height: st.px_h,
+                        });
+                        if let Some(rc) = suggested {
+                            st.target_x = rc.left;
+                            st.target_y = rc.top;
+                        }
+                        pos_cmd = Some((st.target_x, st.target_y, px_w, px_h));
+                    }
+                }
+            });
+            if let Some((x, y, w, h)) = pos_cmd {
+                let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+                let _ = InvalidateRect(hwnd, None, false);
             }
             return LRESULT(0);
         }
         WM_TIMER => {
             if wparam.0 == TIMER_CAL_ANIM {
-                CAL_STATE.with(|cell| {
+                let move_cmd = CAL_STATE.with(|cell| {
                     if let Ok(b) = cell.try_borrow() {
                         if let Some(st) = b.as_ref() {
                             let t =
@@ -746,29 +870,33 @@ unsafe extern "system" fn cal_wndproc(
                             let eased = 1.0 - (1.0 - t).powi(3);
                             let cur_y =
                                 st.target_y + ((1.0 - eased) * st.slide_px as f32).round() as i32;
-                            let _ = SetWindowPos(
-                                hwnd,
-                                HWND_TOPMOST,
-                                st.target_x,
-                                cur_y,
-                                0,
-                                0,
-                                SWP_NOSIZE | SWP_NOACTIVATE,
-                            );
-                            if t >= 1.0 {
-                                let _ = KillTimer(hwnd, TIMER_CAL_ANIM);
-                            }
+                            return Some((st.target_x, cur_y, t >= 1.0));
                         }
                     }
+                    None
                 });
+                if let Some((x, cur_y, done)) = move_cmd {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        HWND_TOPMOST,
+                        x,
+                        cur_y,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                    if done {
+                        let _ = KillTimer(hwnd, TIMER_CAL_ANIM);
+                    }
+                }
             }
             return LRESULT(0);
         }
         WM_KEYDOWN => {
             let vk = wparam.0 as u16;
             if vk == VK_ESCAPE.0 {
-                let _ = KillTimer(hwnd, TIMER_CAL_ANIM);
-                let _ = ShowWindow(hwnd, SW_HIDE);
+                hide_calendar_window(hwnd, false);
+                return LRESULT(0);
             } else if vk == VK_LEFT.0 || vk == VK_RIGHT.0 {
                 let delta = if vk == VK_LEFT.0 { -1 } else { 1 };
                 CAL_STATE.with(|cell| {
@@ -779,32 +907,41 @@ unsafe extern "system" fn cal_wndproc(
                         }
                     }
                 });
+                return LRESULT(0);
             } else if vk == 0x24 || vk == 0x54 {
-                // Home or 'T' jumps back to Today (and rebuilds calendar cells!)
+                // Home or 'T' jumps back to Today (matching "Hoy" button)
                 CAL_STATE.with(|cell| {
                     if let Ok(mut b) = cell.try_borrow_mut() {
                         if let Some(st) = b.as_mut() {
-                            let (ty, tm, td) = (st.today_year, st.today_month, st.today_day);
+                            st.refresh_today();
+                            let (ty, tm) = (st.today_year, st.today_month);
                             st.set_month(ty, tm);
-                            st.selected = Some((ty, tm, td));
+                            st.selected = None;
                             st.request_paint();
                         }
                     }
                 });
+                return LRESULT(0);
             }
-            return LRESULT(0);
         }
         WM_MOUSEWHEEL => {
-            let delta = hiword(wparam.0);
-            let step = if delta > 0 { -1 } else { 1 };
-            CAL_STATE.with(|cell| {
-                if let Ok(mut b) = cell.try_borrow_mut() {
-                    if let Some(st) = b.as_mut() {
-                        st.step_month(step);
-                        st.request_paint();
+            let delta = hiword(wparam.0) as i32;
+            if delta != 0 {
+                CAL_STATE.with(|cell| {
+                    if let Ok(mut b) = cell.try_borrow_mut() {
+                        if let Some(st) = b.as_mut() {
+                            // Accumulate Precision Touchpad / smooth wheel deltas to WHEEL_DELTA (120)
+                            st.wheel_accum = st.wheel_accum.saturating_add(delta);
+                            let steps = -(st.wheel_accum / 120);
+                            if steps != 0 {
+                                st.wheel_accum %= 120;
+                                st.step_month(steps);
+                                st.request_paint();
+                            }
+                        }
                     }
-                }
-            });
+                });
+            }
             return LRESULT(0);
         }
         WM_MOUSEMOVE => {
@@ -848,6 +985,19 @@ unsafe extern "system" fn cal_wndproc(
             });
             return LRESULT(0);
         }
+        WM_LBUTTONDOWN => {
+            let px = loword(lparam.0 as usize) as f32;
+            let py = hiword(lparam.0 as usize) as f32;
+            CAL_STATE.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(st) = b.as_mut() {
+                        let sc = st.scale();
+                        st.pressed = st.hit_test(px / sc, py / sc);
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
         WM_LBUTTONUP => {
             let px = loword(lparam.0 as usize) as f32;
             let py = hiword(lparam.0 as usize) as f32;
@@ -856,7 +1006,12 @@ unsafe extern "system" fn cal_wndproc(
                 if let Ok(mut b) = cell.try_borrow_mut() {
                     if let Some(st) = b.as_mut() {
                         let sc = st.scale();
-                        match st.hit_test(px / sc, py / sc) {
+                        let pressed = st.pressed.take();
+                        let released = st.hit_test(px / sc, py / sc);
+                        if pressed != released {
+                            return;
+                        }
+                        match released {
                             Some(CalHit::PrevMonth) => {
                                 st.step_month(-1);
                                 st.request_paint();
@@ -866,6 +1021,7 @@ unsafe extern "system" fn cal_wndproc(
                                 st.request_paint();
                             }
                             Some(CalHit::TodayBtn) => {
+                                st.refresh_today();
                                 let (y, m) = (st.today_year, st.today_month);
                                 st.set_month(y, m);
                                 st.selected = None;
@@ -889,7 +1045,7 @@ unsafe extern "system" fn cal_wndproc(
                 }
             });
             if open_notifs {
-                let _ = ShowWindow(hwnd, SW_HIDE);
+                hide_calendar_window(hwnd, false);
                 open_calendar_center();
             }
             return LRESULT(0);
@@ -944,7 +1100,7 @@ fn ensure_init(
         let px_w = (CAL_W * scale).round() as u32;
         let px_h = (CAL_H * scale).round() as u32;
 
-        backdrop::apply_popup_backdrop(hwnd, material, BarMode::Floating, dark, glass_opacity);
+        backdrop::apply_backdrop(hwnd, material, BarMode::Floating, dark, glass_opacity);
 
         let Ok(d2d): windows::core::Result<ID2D1Factory> =
             D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
@@ -1000,6 +1156,7 @@ fn ensure_init(
             let _ = f.SetTextAlignment(align);
             let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            crate::theme::apply_ellipsis_trimming(&dwrite, &f);
             Some(f)
         };
 
@@ -1021,7 +1178,7 @@ fn ensure_init(
             make_fmt(
                 w!("Segoe UI Variable Display"),
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                20.0,
+                18.5,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
             ),
             make_fmt(
@@ -1056,6 +1213,7 @@ fn ensure_init(
             ),
         )
         else {
+            let _ = DestroyWindow(hwnd);
             return;
         };
 
@@ -1073,9 +1231,11 @@ fn ensure_init(
                 accent,
                 glass_opacity,
                 dark,
-                _d2d: d2d,
+                d2d,
                 _dwrite: dwrite,
                 rt,
+                px_w,
+                px_h,
                 weekday_big_fmt,
                 date_big_fmt,
                 month_fmt,
@@ -1092,14 +1252,59 @@ fn ensure_init(
                 selected: None,
                 cells,
                 hovered: None,
+                pressed: None,
                 tracking_mouse: false,
+                wheel_accum: 0,
+                opening: false,
+                programmatic_hide: false,
                 target_x: 0,
                 target_y: 0,
                 slide_px: 12,
                 anim_start: Instant::now(),
+                last_deactivated: None,
             });
         });
     }
+}
+
+pub fn hide() {
+    let mut hide_hwnd: Option<HWND> = None;
+    CAL_STATE.with(|cell| {
+        if let Ok(mut b) = cell.try_borrow_mut() {
+            if let Some(st) = b.as_mut() {
+                st.last_deactivated = None;
+                unsafe {
+                    let _ = KillTimer(st.hwnd, TIMER_CAL_ANIM);
+                    if IsWindowVisible(st.hwnd).as_bool() {
+                        hide_hwnd = Some(st.hwnd);
+                    }
+                }
+            }
+        }
+    });
+    if let Some(h) = hide_hwnd {
+        unsafe {
+            hide_calendar_window(h, false);
+        }
+    }
+}
+
+/// Refreshes the highlighted "today" date when midnight passes while Calendar is open.
+pub fn sync_date_if_open() {
+    CAL_STATE.with(|cell| {
+        if let Ok(mut b) = cell.try_borrow_mut() {
+            if let Some(st) = b.as_mut() {
+                if !unsafe { IsWindowVisible(st.hwnd).as_bool() } {
+                    return;
+                }
+                let prev = (st.today_year, st.today_month, st.today_day);
+                st.refresh_today();
+                if (st.today_year, st.today_month, st.today_day) != prev {
+                    st.request_paint();
+                }
+            }
+        }
+    });
 }
 
 pub fn is_open() -> bool {
@@ -1126,8 +1331,18 @@ pub fn sync_theme(
                 st.accent = accent;
                 st.glass_opacity = glass_opacity;
                 st.dark = dark;
-                backdrop::apply_popup_backdrop(st.hwnd, material, BarMode::Floating, dark, glass_opacity);
-                st.request_paint();
+                unsafe {
+                    if IsWindowVisible(st.hwnd).as_bool() {
+                        backdrop::apply_backdrop(
+                            st.hwnd,
+                            material,
+                            BarMode::Floating,
+                            dark,
+                            glass_opacity,
+                        );
+                        st.request_paint();
+                    }
+                }
             }
         }
     });
@@ -1144,6 +1359,7 @@ pub fn toggle(
 ) {
     ensure_init(material, accent, glass_opacity, dark);
 
+    let mut hide_hwnd: Option<HWND> = None;
     let show_params: Option<(HWND, i32, i32, i32, i32)> = CAL_STATE.with(|cell| {
         let Ok(mut b) = cell.try_borrow_mut() else {
             return None;
@@ -1151,8 +1367,16 @@ pub fn toggle(
         let st = b.as_mut()?;
         unsafe {
             if IsWindowVisible(st.hwnd).as_bool() {
+                st.last_deactivated = None;
                 let _ = KillTimer(st.hwnd, TIMER_CAL_ANIM);
-                let _ = ShowWindow(st.hwnd, SW_HIDE);
+                hide_hwnd = Some(st.hwnd);
+                return None;
+            }
+            if st
+                .last_deactivated
+                .take()
+                .is_some_and(|t| t.elapsed().as_millis() < 300)
+            {
                 return None;
             }
 
@@ -1161,24 +1385,29 @@ pub fn toggle(
             st.set_month(ty, tm);
             st.selected = None;
             st.hovered = None;
+            st.pressed = None;
+            st.tracking_mouse = false;
+            st.wheel_accum = 0;
             st.material = material;
             st.accent = accent;
             st.glass_opacity = glass_opacity;
             st.dark = dark;
 
-            let dpi = (GetDpiForWindow(st.hwnd) as f32).max(96.0);
+            let dpi = taskbar_native::monitor_dpi_at(anchor_x, bar_top_y);
             let ui_scale = (bar_height_dip as f32 / 40.0).clamp(0.80, 1.12);
             let scale = (dpi / 96.0) * ui_scale;
             let px_w = (CAL_W * scale).round() as i32;
             let px_h = (CAL_H * scale).round() as i32;
             st.dpi = dpi;
             st.ui_scale = ui_scale;
+            st.px_w = px_w.max(1) as u32;
+            st.px_h = px_h.max(1) as u32;
             st.rt.SetDpi(dpi * ui_scale, dpi * ui_scale);
             let _ = st.rt.Resize(&D2D_SIZE_U {
                 width: px_w as u32,
                 height: px_h as u32,
             });
-            backdrop::apply_popup_backdrop(st.hwnd, material, BarMode::Floating, dark, glass_opacity);
+            backdrop::apply_backdrop(st.hwnd, material, BarMode::Floating, dark, glass_opacity);
 
             let mon = taskbar_native::monitor_rect_at(anchor_x, bar_top_y);
             let gap = (10.0 * scale).round() as i32;
@@ -1192,16 +1421,31 @@ pub fn toggle(
             st.target_y = y;
             st.slide_px = slide_px;
             st.anim_start = Instant::now();
+            st.opening = true;
 
             Some((st.hwnd, x, y + slide_px, px_w, px_h))
         }
     });
 
+    if let Some(h) = hide_hwnd {
+        unsafe {
+            hide_calendar_window(h, false);
+        }
+        return;
+    }
+
     if let Some((hwnd, x, y, px_w, px_h)) = show_params {
         unsafe {
             let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, px_w, px_h, SWP_SHOWWINDOW);
             let _ = ShowWindow(hwnd, SW_SHOW);
-            let _ = SetForegroundWindow(hwnd);
+            taskbar_native::activate_popup(hwnd);
+            CAL_STATE.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(st) = b.as_mut() {
+                        st.opening = false;
+                    }
+                }
+            });
             SetTimer(hwnd, TIMER_CAL_ANIM, 8, None);
             let _ = InvalidateRect(hwnd, None, false);
         }
