@@ -189,6 +189,8 @@ pub struct Config {
     pub replace_native_taskbar: bool,
     /// Show 24h clock format
     pub clock_24h: bool,
+    /// Preview the desktop on hover over the Show Desktop strip (Aero Peek / Vistazo)
+    pub desktop_peek: bool,
     /// Intercept Alt+Space to open TinyStart (in addition to solo Win tap)
     pub hijack_alt_space: bool,
     pub modules: ModulesConfig,
@@ -216,6 +218,7 @@ impl Default for Config {
             auto_hide: false,
             replace_native_taskbar: true,
             clock_24h: true,
+            desktop_peek: true,
             hijack_alt_space: true,
             modules: ModulesConfig::default(),
             pinned: Vec::new(),
@@ -351,6 +354,7 @@ mod tests {
             height: 36,
             compact_width: true,
             auto_hide: true,
+            desktop_peek: false,
             tray_order: vec![
                 "c:\\apps\\first.exe".to_string(),
                 "c:\\apps\\second.exe".to_string(),
@@ -368,6 +372,7 @@ mod tests {
         assert_eq!(parsed.height, 36);
         assert!(parsed.compact_width);
         assert!(parsed.auto_hide);
+        assert!(!parsed.desktop_peek);
         assert_eq!(parsed.tray_order, cfg.tray_order);
     }
 
@@ -378,6 +383,7 @@ mod tests {
         assert_eq!(parsed.material, BackdropMaterial::Acrylic);
         assert_eq!(parsed.accent, AccentPreset::Windows);
         assert_eq!(parsed.palette_position, PalettePosition::Centered);
+        assert!(parsed.desktop_peek);
         assert!(parsed.modules.show_desktop);
     }
 }

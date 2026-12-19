@@ -84,14 +84,25 @@ impl Tab {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum DropdownId {
+    PalettePosition,
+    Material,
+    Blur,
+    Height,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
     CloseWin,
     SelectTab(Tab),
     ToggleStartup,
     ToggleReplaceTaskbar,
     ToggleClock24h,
+    ToggleDesktopPeek,
     OpenConfigFile,
     ResetDefaults,
+    QuitApp,
+    ToggleDropdown(DropdownId),
     SetMaterial(BackdropMaterial),
     SetBlur(BlurLevel),
     SetAccent(AccentPreset),
@@ -101,6 +112,12 @@ enum Action {
     ToggleAutoHide,
     SetHeight(i32),
     ToggleMod(&'static str),
+}
+
+struct OpenDropdownMenu {
+    rect: D2D_RECT_F,
+    items: Vec<(&'static str, Action, bool)>,
+    enabled: bool,
 }
 
 struct HitZone {
@@ -130,6 +147,9 @@ struct SettingsState {
     settings_slider_rect: Option<D2D_RECT_F>,
     dragging_settings_opacity: bool,
     confirm_reset: bool,
+    confirm_quit: bool,
+    open_dropdown: Option<DropdownId>,
+    open_dropdown_rect: Option<D2D_RECT_F>,
     zones: Vec<HitZone>,
     d2d: ID2D1Factory,
     _dwrite: IDWriteFactory,
@@ -147,6 +167,7 @@ struct SettingsState {
 enum DeferredSettingsOp {
     Hide(HWND),
     OpenUri(String),
+    Quit(HWND),
 }
 
 thread_local! {
@@ -252,7 +273,22 @@ impl SettingsState {
     /// Applies a settings action. Returns an optional deferred Win32 operation
     /// so `ShowWindow` / `ShellExecuteW` never run while `SETTINGS_STATE` is borrowed (Invariant 1).
     fn apply_action(&mut self, action: Action) -> Option<DeferredSettingsOp> {
+        if !matches!(action, Action::QuitApp) {
+            self.confirm_quit = false;
+        }
+        if !matches!(action, Action::ToggleDropdown(_)) {
+            self.open_dropdown = None;
+        }
         match action {
+            Action::ToggleDropdown(id) => {
+                self.open_dropdown = if self.open_dropdown == Some(id) {
+                    None
+                } else {
+                    Some(id)
+                };
+                self.request_paint();
+                return None;
+            }
             Action::CloseWin => {
                 self.stop_scroll_anim();
                 unsafe {
@@ -284,6 +320,9 @@ impl SettingsState {
             Action::ToggleClock24h => {
                 self.cfg.clock_24h = !self.cfg.clock_24h;
             }
+            Action::ToggleDesktopPeek => {
+                self.cfg.desktop_peek = !self.cfg.desktop_peek;
+            }
             Action::OpenConfigFile => {
                 self.sync_external_lists_from_disk();
                 let _ = self.cfg.save();
@@ -305,6 +344,17 @@ impl SettingsState {
                 self.notify_owner_raw();
                 self.request_paint();
                 return None;
+            }
+            Action::QuitApp => {
+                if !self.confirm_quit {
+                    self.confirm_quit = true;
+                    self.request_paint();
+                    return None;
+                }
+                self.confirm_quit = false;
+                self.sync_external_lists_from_disk();
+                let _ = self.cfg.save();
+                return Some(DeferredSettingsOp::Quit(self.owner_hwnd));
             }
             Action::SetMaterial(m) => {
                 self.cfg.material = m;
@@ -353,7 +403,17 @@ impl SettingsState {
     fn hit_test(&self, dip_x: f32, dip_y: f32) -> Option<Action> {
         let outside_content_clip = dip_x > SIDEBAR_W && (dip_y < TITLE_H + 46.0 || dip_y > WIN_H - 10.0);
         for z in self.zones.iter().rev() {
-            if outside_content_clip && z.rect.left >= SIDEBAR_W && z.action != Action::CloseWin {
+            let in_dd_popup = self.open_dropdown_rect.is_some_and(|dr| {
+                z.rect.left >= dr.left - 1.0
+                    && z.rect.right <= dr.right + 1.0
+                    && z.rect.top >= dr.top - 1.0
+                    && z.rect.bottom <= dr.bottom + 1.0
+            });
+            if outside_content_clip
+                && !in_dd_popup
+                && z.rect.left >= SIDEBAR_W
+                && z.action != Action::CloseWin
+            {
                 continue;
             }
             if dip_x >= z.rect.left
@@ -371,6 +431,8 @@ impl SettingsState {
         self.zones.clear();
         self.opacity_slider_rect = None;
         self.settings_slider_rect = None;
+        self.open_dropdown_rect = None;
+        let mut pending_dropdown: Option<OpenDropdownMenu> = None;
         let dark = self.dark;
         let w = WIN_W;
         let h = WIN_H;
@@ -672,6 +734,13 @@ impl SettingsState {
                             self.cfg.clock_24h,
                             Action::ToggleClock24h,
                         ),
+                        (
+                            "\u{E890}", // View (eye)
+                            "Vistazo al escritorio (Aero Peek)",
+                            "Previsualiza el escritorio al pasar el cursor por Mostrar escritorio",
+                            self.cfg.desktop_peek,
+                            Action::ToggleDesktopPeek,
+                        ),
                     ];
                     let row_h = 54.0_f32;
                     let card_h = row_h * card_rows.len() as f32;
@@ -788,6 +857,16 @@ impl SettingsState {
                     } else {
                         "Vuelve a Acrylic, modo flotante y módulos por defecto"
                     };
+                    let quit_lbl = if self.confirm_quit {
+                        "¿Confirmar?"
+                    } else {
+                        "Salir"
+                    };
+                    let quit_sub = if self.confirm_quit {
+                        "Haz clic de nuevo para salir y restaurar la barra de Windows"
+                    } else {
+                        "Cierra TinyBar y vuelve a mostrar la barra nativa de Windows"
+                    };
                     let btn_rows = [
                         (
                             "\u{E8E5}",
@@ -795,6 +874,7 @@ impl SettingsState {
                             "Abre o respalda tu configuración manualmente",
                             "Abrir…",
                             Action::OpenConfigFile,
+                            false,
                         ),
                         (
                             "\u{E72C}", // Refresh (reset defaults)
@@ -802,11 +882,22 @@ impl SettingsState {
                             reset_sub,
                             reset_lbl,
                             Action::ResetDefaults,
+                            false,
+                        ),
+                        (
+                            "\u{E7E8}", // Power / Exit
+                            "Salir (restaurar barra de Windows)",
+                            quit_sub,
+                            quit_lbl,
+                            Action::QuitApp,
+                            true,
                         ),
                     ];
                     let bh = 54.0 * btn_rows.len() as f32;
                     draw_card(&self.rt, cx, y, cw, bh, &card_b, &border_b);
-                    for (idx, (glyph, title, sub, btn_lbl, act)) in btn_rows.iter().enumerate() {
+                    for (idx, (glyph, title, sub, btn_lbl, act, danger)) in
+                        btn_rows.iter().enumerate()
+                    {
                         let ry = y + idx as f32 * 54.0;
                         if idx > 0 {
                             self.rt.DrawLine(
@@ -874,7 +965,11 @@ impl SettingsState {
                         self.rt.FillRoundedRectangle(
                             &rr,
                             if self.hovered == Some(*act) {
-                                &hover_b
+                                if *danger {
+                                    &danger_b
+                                } else {
+                                    &hover_b
+                                }
                             } else {
                                 &card_b
                             },
@@ -898,56 +993,51 @@ impl SettingsState {
                         &muted_b,
                     );
                     y += 26.0;
-                    draw_card(&self.rt, cx, y, cw, 62.0, &card_b, &border_b);
-                    let pos_w = (cw - 28.0 - 16.0) / 3.0;
-                    for (i, pos) in PalettePosition::all().iter().enumerate() {
-                        let px = cx + 14.0 + i as f32 * (pos_w + 8.0);
-                        let pr = D2D_RECT_F {
-                            left: px,
-                            top: y + 14.0,
-                            right: px + pos_w,
-                            bottom: y + 48.0,
-                        };
-                        let act = Action::SetPalettePosition(*pos);
-                        self.zones.push(HitZone {
-                            rect: pr,
-                            action: act,
-                        });
-                        let active = self.cfg.palette_position == *pos;
-                        let rr = D2D1_ROUNDED_RECT {
-                            rect: pr,
-                            radiusX: 8.0,
-                            radiusY: 8.0,
-                        };
-                        self.rt.FillRoundedRectangle(
-                            &rr,
-                            if active || self.hovered == Some(act) {
-                                &hover_b
-                            } else {
-                                &card_b
-                            },
-                        );
-                        self.rt.DrawRoundedRectangle(
-                            &rr,
-                            if active { &green_b } else { &border_b },
-                            if active { 1.5 } else { 1.0 },
-                            None,
-                        );
-                        draw_text(&self.rt, &self.pill_fmt, pos.label(), pr, &fg_b);
-                    }
+                    let pos_items: Vec<(&'static str, Action, bool)> = PalettePosition::all()
+                        .iter()
+                        .map(|pos| {
+                            (
+                                pos.label(),
+                                Action::SetPalettePosition(*pos),
+                                self.cfg.palette_position == *pos,
+                            )
+                        })
+                        .collect();
+                    let pos_h = draw_dropdown_field(
+                        &self.rt,
+                        cx,
+                        y,
+                        cw,
+                        DropdownId::PalettePosition,
+                        self.cfg.palette_position.label(),
+                        &pos_items,
+                        self.open_dropdown,
+                        self.hovered,
+                        true,
+                        &mut self.zones,
+                        &mut pending_dropdown,
+                        &self.row_title_fmt,
+                        &self.icon_fmt,
+                        &card_b,
+                        &hover_b,
+                        &border_b,
+                        &green_b,
+                        &fg_b,
+                        &muted_b,
+                    );
                     draw_text(
                         &self.rt,
                         &self.row_sub_fmt,
-                        "También puedes arrastrar la paleta y quedará donde la sueltes",
+                        "También puedes arrastrar la paleta desde la barra superior o inferior y quedará donde la sueltes",
                         D2D_RECT_F {
                             left: cx + 2.0,
-                            top: y + 66.0,
+                            top: y + pos_h + 6.0,
                             right: cx + cw,
-                            bottom: y + 82.0,
+                            bottom: y + pos_h + 22.0,
                         },
                         &muted_b,
                     );
-                    y += 90.0;
+                    y += pos_h + 30.0;
                 }
                 Tab::Appearance => {
                     // Material selector card
@@ -964,7 +1054,6 @@ impl SettingsState {
                         &muted_b,
                     );
                     y += 26.0;
-                    draw_card(&self.rt, cx, y, cw, 62.0, &card_b, &border_b);
                     let mats = [
                         BackdropMaterial::Glass,
                         BackdropMaterial::Acrylic,
@@ -972,43 +1061,33 @@ impl SettingsState {
                         BackdropMaterial::MicaAlt,
                         BackdropMaterial::Solid,
                     ];
-                    let pill_w = (cw - 28.0 - 24.0) / 5.0;
-                    for (i, mat) in mats.iter().enumerate() {
-                        let px = cx + 14.0 + i as f32 * (pill_w + 6.0);
-                        let pr = D2D_RECT_F {
-                            left: px,
-                            top: y + 14.0,
-                            right: px + pill_w,
-                            bottom: y + 48.0,
-                        };
-                        let act = Action::SetMaterial(*mat);
-                        self.zones.push(HitZone {
-                            rect: pr,
-                            action: act,
-                        });
-                        let active = self.cfg.material == *mat;
-                        let rr = D2D1_ROUNDED_RECT {
-                            rect: pr,
-                            radiusX: 8.0,
-                            radiusY: 8.0,
-                        };
-                        self.rt.FillRoundedRectangle(
-                            &rr,
-                            if active || self.hovered == Some(act) {
-                                &hover_b
-                            } else {
-                                &card_b
-                            },
-                        );
-                        self.rt.DrawRoundedRectangle(
-                            &rr,
-                            if active { &green_b } else { &border_b },
-                            if active { 1.5 } else { 1.0 },
-                            None,
-                        );
-                        draw_text(&self.rt, &self.pill_fmt, mat.label(), pr, &fg_b);
-                    }
-                    y += 74.0;
+                    let mat_items: Vec<(&'static str, Action, bool)> = mats
+                        .iter()
+                        .map(|mat| (mat.label(), Action::SetMaterial(*mat), self.cfg.material == *mat))
+                        .collect();
+                    let mat_h = draw_dropdown_field(
+                        &self.rt,
+                        cx,
+                        y,
+                        cw,
+                        DropdownId::Material,
+                        self.cfg.material.label(),
+                        &mat_items,
+                        self.open_dropdown,
+                        self.hovered,
+                        true,
+                        &mut self.zones,
+                        &mut pending_dropdown,
+                        &self.row_title_fmt,
+                        &self.icon_fmt,
+                        &card_b,
+                        &hover_b,
+                        &border_b,
+                        &green_b,
+                        &fg_b,
+                        &muted_b,
+                    );
+                    y += mat_h + 16.0;
 
                     // Continuous Glass Transparency / Opacity slider for the taskbar (0% -> 100%)
                     let op_title = format!(
@@ -1236,52 +1315,40 @@ impl SettingsState {
                         &muted_b,
                     );
                     y += 22.0;
-                    draw_card(&self.rt, cx, y, cw, 56.0, &card_b, &border_b);
+                    let is_glass = self.cfg.material == BackdropMaterial::Glass;
                     let blurs = [BlurLevel::None, BlurLevel::Soft, BlurLevel::Strong];
-                    let blur_w = (cw - 28.0 - 16.0) / 3.0;
-                    for (i, bl) in blurs.iter().enumerate() {
-                        let px = cx + 14.0 + i as f32 * (blur_w + 8.0);
-                        let pr = D2D_RECT_F {
-                            left: px,
-                            top: y + 11.0,
-                            right: px + blur_w,
-                            bottom: y + 45.0,
-                        };
-                        let act = Action::SetBlur(*bl);
-                        self.zones.push(HitZone {
-                            rect: pr,
-                            action: act,
-                        });
-                        let is_glass = self.cfg.material == BackdropMaterial::Glass;
-                        let active = is_glass && self.cfg.blur_level == *bl;
-                        let rr = D2D1_ROUNDED_RECT {
-                            rect: pr,
-                            radiusX: 8.0,
-                            radiusY: 8.0,
-                        };
-                        self.rt.FillRoundedRectangle(
-                            &rr,
-                            if active || self.hovered == Some(act) {
-                                &hover_b
-                            } else {
-                                &card_b
-                            },
-                        );
-                        self.rt.DrawRoundedRectangle(
-                            &rr,
-                            if active { &green_b } else { &border_b },
-                            if active { 1.5 } else { 1.0 },
-                            None,
-                        );
-                        draw_text(
-                            &self.rt,
-                            &self.pill_fmt,
-                            bl.label(),
-                            pr,
-                            if is_glass { &fg_b } else { &muted_b },
-                        );
-                    }
-                    y += 70.0;
+                    let blur_items: Vec<(&'static str, Action, bool)> = blurs
+                        .iter()
+                        .map(|bl| (bl.label(), Action::SetBlur(*bl), is_glass && self.cfg.blur_level == *bl))
+                        .collect();
+                    let blur_label = if is_glass {
+                        self.cfg.blur_level.label()
+                    } else {
+                        "Solo disponible en Glass"
+                    };
+                    let blur_h = draw_dropdown_field(
+                        &self.rt,
+                        cx,
+                        y,
+                        cw,
+                        DropdownId::Blur,
+                        blur_label,
+                        &blur_items,
+                        self.open_dropdown,
+                        self.hovered,
+                        is_glass,
+                        &mut self.zones,
+                        &mut pending_dropdown,
+                        &self.row_title_fmt,
+                        &self.icon_fmt,
+                        &card_b,
+                        &hover_b,
+                        &border_b,
+                        &green_b,
+                        &fg_b,
+                        &muted_b,
+                    );
+                    y += blur_h + 16.0;
 
                     // Accent color selector (Arke-style: compact row of pure color circles, ring on selected)
                     let preview_accent = match self.hovered {
@@ -1570,49 +1637,43 @@ impl SettingsState {
                         &muted_b,
                     );
                     y += 26.0;
-                    draw_card(&self.rt, cx, y, cw, 62.0, &card_b, &border_b);
                     let heights = [
                         (36, "Compacta (36 px)"),
                         (40, "Equilibrada (40 px)"),
                         (44, "Cómoda (44 px)"),
                     ];
-                    let hw = (cw - 28.0 - 16.0) / 3.0;
-                    for (i, (hv, label)) in heights.iter().enumerate() {
-                        let px = cx + 14.0 + i as f32 * (hw + 8.0);
-                        let pr = D2D_RECT_F {
-                            left: px,
-                            top: y + 14.0,
-                            right: px + hw,
-                            bottom: y + 48.0,
-                        };
-                        let act = Action::SetHeight(*hv);
-                        self.zones.push(HitZone {
-                            rect: pr,
-                            action: act,
-                        });
-                        let active = self.cfg.height == *hv;
-                        let rr = D2D1_ROUNDED_RECT {
-                            rect: pr,
-                            radiusX: 8.0,
-                            radiusY: 8.0,
-                        };
-                        self.rt.FillRoundedRectangle(
-                            &rr,
-                            if active || self.hovered == Some(act) {
-                                &hover_b
-                            } else {
-                                &card_b
-                            },
-                        );
-                        self.rt.DrawRoundedRectangle(
-                            &rr,
-                            if active { &green_b } else { &border_b },
-                            if active { 1.5 } else { 1.0 },
-                            None,
-                        );
-                        draw_text(&self.rt, &self.pill_fmt, label, pr, &fg_b);
-                    }
-                    y += 66.0;
+                    let height_items: Vec<(&'static str, Action, bool)> = heights
+                        .iter()
+                        .map(|(hv, label)| (*label, Action::SetHeight(*hv), self.cfg.height == *hv))
+                        .collect();
+                    let height_label = heights
+                        .iter()
+                        .find(|(hv, _)| *hv == self.cfg.height)
+                        .map(|(_, l)| *l)
+                        .unwrap_or("Personalizada");
+                    let height_h = draw_dropdown_field(
+                        &self.rt,
+                        cx,
+                        y,
+                        cw,
+                        DropdownId::Height,
+                        height_label,
+                        &height_items,
+                        self.open_dropdown,
+                        self.hovered,
+                        true,
+                        &mut self.zones,
+                        &mut pending_dropdown,
+                        &self.row_title_fmt,
+                        &self.icon_fmt,
+                        &card_b,
+                        &hover_b,
+                        &border_b,
+                        &green_b,
+                        &fg_b,
+                        &muted_b,
+                    );
+                    y += height_h + 12.0;
                 }
                 Tab::Modules => {
                     let mods = [
@@ -1840,12 +1901,175 @@ impl SettingsState {
                 }
             }
 
+            if let Some(menu) = pending_dropdown {
+                let menu_col = if self.dark {
+                    rgba(0.145, 0.15, 0.168, 0.98)
+                } else {
+                    rgba(0.985, 0.985, 0.992, 0.98)
+                };
+                if let Ok(menu_b) = self.rt.CreateSolidColorBrush(&menu_col, None) {
+                    let row_h = 36.0_f32;
+                    let pad = 4.0_f32;
+                    let total_h = menu.items.len() as f32 * row_h + pad * 2.0;
+                    let mut top = menu.rect.bottom + 4.0;
+                    if top + total_h > WIN_H - 12.0 {
+                        top = (menu.rect.top - 4.0 - total_h).max(TITLE_H + 8.0);
+                    }
+                    let popup_rect = D2D_RECT_F {
+                        left: menu.rect.left,
+                        top,
+                        right: menu.rect.right,
+                        bottom: top + total_h,
+                    };
+                    self.open_dropdown_rect = Some(popup_rect);
+                    let popup_rr = D2D1_ROUNDED_RECT {
+                        rect: popup_rect,
+                        radiusX: 10.0,
+                        radiusY: 10.0,
+                    };
+                    self.rt.FillRoundedRectangle(&popup_rr, &menu_b);
+                    self.rt.DrawRoundedRectangle(&popup_rr, &border_b, 1.0, None);
+                    for (idx, (label, act, active)) in menu.items.iter().enumerate() {
+                        let ry = popup_rect.top + pad + idx as f32 * row_h;
+                        let item_r = D2D_RECT_F {
+                            left: popup_rect.left + 4.0,
+                            top: ry,
+                            right: popup_rect.right - 4.0,
+                            bottom: ry + row_h,
+                        };
+                        self.zones.push(HitZone {
+                            rect: item_r,
+                            action: *act,
+                        });
+                        if self.hovered == Some(*act) || *active {
+                            let ir = D2D1_ROUNDED_RECT {
+                                rect: item_r,
+                                radiusX: 6.0,
+                                radiusY: 6.0,
+                            };
+                            self.rt.FillRoundedRectangle(&ir, &hover_b);
+                        }
+                        if *active {
+                            let bar = D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F {
+                                    left: item_r.left + 2.0,
+                                    top: item_r.top + 8.0,
+                                    right: item_r.left + 5.0,
+                                    bottom: item_r.bottom - 8.0,
+                                },
+                                radiusX: 1.5,
+                                radiusY: 1.5,
+                            };
+                            self.rt.FillRoundedRectangle(&bar, &green_b);
+                        }
+                        draw_text(
+                            &self.rt,
+                            &self.row_title_fmt,
+                            label,
+                            D2D_RECT_F {
+                                left: item_r.left + 14.0,
+                                top: item_r.top,
+                                right: item_r.right - 12.0,
+                                bottom: item_r.bottom,
+                            },
+                            if menu.enabled { &fg_b } else { &muted_b },
+                        );
+                    }
+                }
+            }
+
             let res = self.rt.EndDraw(None, None);
             if crate::theme::is_recreate_target(&res) {
                 self.recreate_target();
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_dropdown_field(
+    rt: &ID2D1HwndRenderTarget,
+    x: f32,
+    y: f32,
+    w: f32,
+    id: DropdownId,
+    selected_label: &str,
+    items: &[(&'static str, Action, bool)],
+    open_dropdown: Option<DropdownId>,
+    hovered: Option<Action>,
+    enabled: bool,
+    zones: &mut Vec<HitZone>,
+    pending_dropdown: &mut Option<OpenDropdownMenu>,
+    title_fmt: &IDWriteTextFormat,
+    icon_fmt: &IDWriteTextFormat,
+    card_b: &ID2D1SolidColorBrush,
+    hover_b: &ID2D1SolidColorBrush,
+    border_b: &ID2D1SolidColorBrush,
+    accent_b: &ID2D1SolidColorBrush,
+    fg_b: &ID2D1SolidColorBrush,
+    muted_b: &ID2D1SolidColorBrush,
+) -> f32 {
+    let field_h = 42.0_f32;
+    let rect = D2D_RECT_F {
+        left: x,
+        top: y,
+        right: x + w,
+        bottom: y + field_h,
+    };
+    let act = Action::ToggleDropdown(id);
+    let is_open = open_dropdown == Some(id);
+    zones.push(HitZone { rect, action: act });
+    let rr = D2D1_ROUNDED_RECT {
+        rect,
+        radiusX: 8.0,
+        radiusY: 8.0,
+    };
+    rt.FillRoundedRectangle(
+        &rr,
+        if is_open || hovered == Some(act) {
+            hover_b
+        } else {
+            card_b
+        },
+    );
+    rt.DrawRoundedRectangle(
+        &rr,
+        if is_open { accent_b } else { border_b },
+        if is_open { 1.5 } else { 1.0 },
+        None,
+    );
+    draw_text(
+        rt,
+        title_fmt,
+        selected_label,
+        D2D_RECT_F {
+            left: x + 14.0,
+            top: y,
+            right: x + w - 38.0,
+            bottom: y + field_h,
+        },
+        if enabled { fg_b } else { muted_b },
+    );
+    draw_text(
+        rt,
+        icon_fmt,
+        if is_open { "\u{E70E}" } else { "\u{E70D}" },
+        D2D_RECT_F {
+            left: x + w - 34.0,
+            top: y,
+            right: x + w - 10.0,
+            bottom: y + field_h,
+        },
+        if enabled { muted_b } else { border_b },
+    );
+    if is_open {
+        *pending_dropdown = Some(OpenDropdownMenu {
+            rect,
+            items: items.to_vec(),
+            enabled,
+        });
+    }
+    field_h
 }
 
 unsafe fn draw_card(
@@ -2122,6 +2346,10 @@ unsafe extern "system" fn settings_wndproc(
             SETTINGS_STATE.with(|cell| {
                 if let Ok(mut b) = cell.try_borrow_mut() {
                     if let Some(st) = b.as_mut() {
+                        if st.open_dropdown.take().is_some() {
+                            st.request_paint();
+                            return;
+                        }
                         if st.max_scroll > 0.0 {
                             let step = -(delta as f32 / 120.0) * 56.0;
                             let next = (st.target_scroll_y + step).clamp(0.0, st.max_scroll);
@@ -2190,7 +2418,19 @@ unsafe extern "system" fn settings_wndproc(
                             }
                         }
                         if !captured {
-                            st.pressed = st.hit_test(dx, dy);
+                            let hit = st.hit_test(dx, dy);
+                            if st.open_dropdown.is_some()
+                                && !matches!(hit, Some(Action::ToggleDropdown(_)))
+                                && !st.open_dropdown_rect.is_some_and(|dr| {
+                                    dx >= dr.left && dx <= dr.right && dy >= dr.top && dy <= dr.bottom
+                                })
+                            {
+                                st.open_dropdown = None;
+                                st.pressed = None;
+                                st.request_paint();
+                            } else {
+                                st.pressed = hit;
+                            }
                         } else {
                             st.pressed = None;
                         }
@@ -2320,6 +2560,11 @@ unsafe extern "system" fn settings_wndproc(
                     }
                     DeferredSettingsOp::OpenUri(uri) => {
                         open_uri(&uri);
+                    }
+                    DeferredSettingsOp::Quit(owner) => {
+                        if !owner.is_invalid() {
+                            let _ = PostMessageW(owner, WM_CLOSE, WPARAM(0), LPARAM(0));
+                        }
                     }
                 }
             }
@@ -2537,6 +2782,9 @@ fn ensure_init(owner_hwnd: HWND, notify_msg: u32, cfg: &Config, dark: bool) {
                 settings_slider_rect: None,
                 dragging_settings_opacity: false,
                 confirm_reset: false,
+                confirm_quit: false,
+                open_dropdown: None,
+                open_dropdown_rect: None,
                 zones: Vec::new(),
                 d2d,
                 _dwrite: dwrite,
@@ -2564,6 +2812,9 @@ pub fn open(owner_hwnd: HWND, notify_msg: u32, cfg: &Config, dark: bool) {
         st.cfg = cfg.clone();
         st.dark = dark;
         st.confirm_reset = false;
+        st.confirm_quit = false;
+        st.open_dropdown = None;
+        st.open_dropdown_rect = None;
         st.hovered = None;
         st.pressed = None;
         st.dragging_opacity = false;

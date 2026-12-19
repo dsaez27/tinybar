@@ -7,6 +7,7 @@ mod config;
 mod icons;
 mod layout;
 mod menu;
+mod peek;
 mod preview;
 mod quick_settings;
 mod renderer;
@@ -41,7 +42,7 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, ReleaseCapture, SendInput, SetCapture, TrackMouseEvent, INPUT, INPUT_0,
     INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, TME_LEAVE, TRACKMOUSEEVENT, VIRTUAL_KEY,
-    VK_CONTROL, VK_LWIN, VK_RWIN, VK_SHIFT, VK_SPACE,
+    VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_RWIN, VK_SHIFT, VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
@@ -70,7 +71,8 @@ use taskbar_native::{
 };
 use tray::{toggle_system_tray, TrayEntry};
 use windows_track::{
-    activate_app_item, close_window, collect_app_items, get_window_title, launch_exe, AppItem,
+    activate_app_item, close_window, collect_app_items, get_window_title, launch_exe,
+    launch_exe_admin, open_file_location, AppItem,
 };
 
 type StartToggleInfo = (
@@ -112,6 +114,7 @@ const TIMER_ANIM_ID: usize = 2;
 const TIMER_AUTOHIDE_ID: usize = 3;
 const TIMER_REFRESH_ID: usize = 4;
 const TIMER_PREVIEW_ID: usize = 5;
+const TIMER_PEEK_ID: usize = 6;
 const APP_DRAG_THRESHOLD_DIP: f32 = 6.0;
 const AUTOHIDE_HIDE_DELAY_MS: u128 = 1100;
 const VK_MASK_KEY: u16 = 0xE8; // Unassigned virtual key to suppress native Start on solo Win tap
@@ -136,6 +139,7 @@ impl DeferredBarWin32 {
         if self.hide_overlays {
             tooltip::hide();
             preview::hide();
+            peek::cancel_immediate();
         }
         if let Some((hwnd, cmd)) = self.show_cmd {
             unsafe {
@@ -143,7 +147,85 @@ impl DeferredBarWin32 {
             }
         }
         if let Some(pos) = self.pos {
+            let bar_hwnd = pos.hwnd;
             pos.apply();
+            // Keep Aero Peek behind TinyBar and any open context menu above the bar.
+            peek::keep_below(bar_hwnd);
+            menu::raise_if_open();
+        }
+    }
+}
+
+struct HoverTooltipShow {
+    text: String,
+    anchor_x: i32,
+    bar_top_y: i32,
+    material: config::BackdropMaterial,
+    glass_opacity: u8,
+    dark: bool,
+    arm_desktop_peek: bool,
+}
+
+enum HoverUiCmd {
+    /// Pointer left the hovered item: grace-hide the tooltip and clear the preview timer.
+    Leave,
+    /// Running app hovered: hide the tooltip and arm the 260 ms window preview.
+    ShowPreview,
+    ShowTooltip(HoverTooltipShow),
+    HideTooltip,
+}
+
+/// Applies a hover UI command outside any `STATE` borrow (Invariant 1: these Win32 calls can
+/// dispatch synchronous messages).
+fn apply_hover_ui_cmd(hwnd: HWND, cmd: HoverUiCmd) {
+    match cmd {
+        HoverUiCmd::Leave => {
+            tooltip::hide_soon();
+            unsafe {
+                let _ = KillTimer(hwnd, TIMER_PREVIEW_ID);
+                let _ = KillTimer(hwnd, TIMER_PEEK_ID);
+            }
+            if !preview::is_cursor_inside() {
+                preview::hide();
+            }
+            peek::end();
+        }
+        HoverUiCmd::ShowPreview => {
+            tooltip::hide();
+            unsafe {
+                let _ = KillTimer(hwnd, TIMER_PEEK_ID);
+                SetTimer(hwnd, TIMER_PREVIEW_ID, 260, None);
+            }
+            peek::end();
+        }
+        HoverUiCmd::ShowTooltip(t) => {
+            unsafe {
+                let _ = KillTimer(hwnd, TIMER_PREVIEW_ID);
+                if t.arm_desktop_peek {
+                    SetTimer(hwnd, TIMER_PEEK_ID, 450, None);
+                } else {
+                    let _ = KillTimer(hwnd, TIMER_PEEK_ID);
+                }
+            }
+            if !t.arm_desktop_peek {
+                peek::end();
+            }
+            preview::hide();
+            tooltip::show(
+                &t.text,
+                t.anchor_x,
+                t.bar_top_y,
+                t.material,
+                t.glass_opacity,
+                t.dark,
+            );
+        }
+        HoverUiCmd::HideTooltip => {
+            unsafe {
+                let _ = KillTimer(hwnd, TIMER_PEEK_ID);
+            }
+            peek::end();
+            tooltip::hide();
         }
     }
 }
@@ -151,8 +233,11 @@ impl DeferredBarWin32 {
 enum DeferredMenuOp {
     OpenSettings(Config, bool),
     OpenUri(String),
+    LaunchExe(String),
+    RunAsAdmin(String),
+    OpenFileLocation(String),
+    ShowDesktop,
     CloseWindows(Vec<HWND>),
-    Quit(HWND),
 }
 
 struct AppState {
@@ -188,6 +273,7 @@ struct AppState {
     fullscreen_hidden: bool,
     hide_progress: f32,
     mouse_away_since: Option<Instant>,
+    suppress_peek_until_leave: bool,
     menu_open: bool,
     cleaned_up: bool,
     pending_win32: DeferredBarWin32,
@@ -275,7 +361,7 @@ impl AppState {
         }
     }
 
-    fn refresh_status_only(&mut self) {
+    fn refresh_status_only(&mut self) -> bool {
         if self.cfg.replace_native_taskbar {
             taskbar_native::ensure_native_taskbar_hidden();
         } else {
@@ -311,7 +397,8 @@ impl AppState {
         if pinned_content_changed {
             self.renderer.clear_stale_icons(&self.apps, &self.pinned_tray);
         }
-        if next != self.sys || pinned_content_changed {
+        let changed = next != self.sys || pinned_content_changed;
+        if changed {
             let date_changed = next.date_str != self.sys.date_str;
             let layout_changed = pinned_len_changed
                 || (next.battery.is_some() != self.sys.battery.is_some())
@@ -326,40 +413,46 @@ impl AppState {
             }
             self.request_paint();
         }
+        changed
     }
 
-    fn update_hover_tooltip(&self) {
+    /// After a live status update, revalidate the hovered item and refresh the tooltip when its
+    /// text may have changed (clock minute rollover, volume, network, battery, pinned tray icon)
+    /// or when the hovered element disappeared from the layout.
+    fn live_hover_refresh_cmd(&mut self) -> Option<HoverUiCmd> {
+        let kind = self.hovered?;
+        if !self.layout.items.iter().any(|i| i.kind == kind) {
+            self.hovered = None;
+            self.start_anim();
+            self.request_paint();
+            return Some(HoverUiCmd::HideTooltip);
+        }
+        match kind {
+            ElementKind::Volume
+            | ElementKind::Network
+            | ElementKind::Battery
+            | ElementKind::Clock
+            | ElementKind::PinnedTray(_) => Some(self.hover_ui_cmd()),
+            _ => None,
+        }
+    }
+
+    fn hover_ui_cmd(&self) -> HoverUiCmd {
         let Some(kind) = self.hovered else {
-            tooltip::hide();
-            unsafe {
-                let _ = KillTimer(self.hwnd, TIMER_PREVIEW_ID);
-            }
-            if !preview::is_cursor_inside() {
-                preview::hide();
-            }
-            return;
+            return HoverUiCmd::Leave;
         };
         let Some(item) = self.layout.items.iter().find(|i| i.kind == kind) else {
-            tooltip::hide();
-            return;
+            return HoverUiCmd::HideTooltip;
         };
 
         // If hovering a running app, schedule a live DWM window thumbnail preview (260ms)
         if let ElementKind::App(idx) = kind {
             if let Some(app) = self.apps.get(idx) {
                 if app.hwnd.is_some() {
-                    tooltip::hide();
-                    unsafe {
-                        SetTimer(self.hwnd, TIMER_PREVIEW_ID, 260, None);
-                    }
-                    return;
+                    return HoverUiCmd::ShowPreview;
                 }
             }
         }
-        unsafe {
-            let _ = KillTimer(self.hwnd, TIMER_PREVIEW_ID);
-        }
-        preview::hide();
         let label = match kind {
             ElementKind::Start => "Inicio".to_string(),
             ElementKind::App(idx) => {
@@ -403,24 +496,34 @@ impl AppState {
                 }
             }
             ElementKind::Clock => format!("{}  ·  {}", self.sys.time_str, self.sys.date_str),
-            ElementKind::ShowDesktop => "Mostrar escritorio".to_string(),
+            ElementKind::ShowDesktop => {
+                if system_info::is_desktop_shown() {
+                    "Mostrar ventanas abiertas".to_string()
+                } else {
+                    "Mostrar escritorio".to_string()
+                }
+            }
             ElementKind::Separator => String::new(),
         };
 
         if label.is_empty() {
-            tooltip::hide();
-            return;
+            return HoverUiCmd::HideTooltip;
         }
+        let arm_desktop_peek = matches!(kind, ElementKind::ShowDesktop)
+            && self.cfg.desktop_peek
+            && !self.suppress_peek_until_leave
+            && label == "Mostrar escritorio";
         let sc = self.scale();
         let center_x_px = self.win_x + ((item.x + item.width * 0.5) * sc).round() as i32;
-        tooltip::show(
-            &label,
-            center_x_px,
-            self.win_y,
-            self.cfg.material,
-            self.cfg.glass_opacity,
-            self.dark,
-        );
+        HoverUiCmd::ShowTooltip(HoverTooltipShow {
+            text: label,
+            anchor_x: center_x_px,
+            bar_top_y: self.win_y,
+            material: self.cfg.material,
+            glass_opacity: self.cfg.glass_opacity,
+            dark: self.dark,
+            arm_desktop_peek,
+        })
     }
 
     fn scale(&self) -> f32 {
@@ -750,22 +853,29 @@ impl AppState {
                     self.refresh_windows_only();
                 }
             }
+            MenuAction::LaunchNewWindow(path) => {
+                return Some(DeferredMenuOp::LaunchExe(path));
+            }
+            MenuAction::RunAsAdmin(path) => {
+                return Some(DeferredMenuOp::RunAsAdmin(path));
+            }
+            MenuAction::OpenFileLocation(path) => {
+                return Some(DeferredMenuOp::OpenFileLocation(path));
+            }
             MenuAction::CloseApp(hwnds) => {
                 return Some(DeferredMenuOp::CloseWindows(hwnds));
             }
+            MenuAction::OpenTaskManager => {
+                return Some(DeferredMenuOp::OpenUri("taskmgr.exe".to_string()));
+            }
+            MenuAction::ShowDesktop => {
+                return Some(DeferredMenuOp::ShowDesktop);
+            }
+            MenuAction::OpenWindowsTaskbarSettings => {
+                return Some(DeferredMenuOp::OpenUri("ms-settings:taskbar".to_string()));
+            }
             MenuAction::OpenSettings => {
                 return Some(DeferredMenuOp::OpenSettings(self.cfg.clone(), self.dark));
-            }
-            MenuAction::OpenConfig => {
-                let _ = self.cfg.save();
-                let path = Config::config_path();
-                if let Some(s) = path.to_str() {
-                    return Some(DeferredMenuOp::OpenUri(s.to_string()));
-                }
-                return None;
-            }
-            MenuAction::Quit => {
-                return Some(DeferredMenuOp::Quit(self.hwnd));
             }
         }
         let _ = self.cfg.save();
@@ -784,8 +894,11 @@ impl AppState {
             let _ = KillTimer(self.hwnd, TIMER_AUTOHIDE_ID);
             let _ = KillTimer(self.hwnd, TIMER_REFRESH_ID);
             let _ = KillTimer(self.hwnd, TIMER_PREVIEW_ID);
+            let _ = KillTimer(self.hwnd, TIMER_PEEK_ID);
+            peek::cancel_immediate();
             preview::hide();
             tooltip::hide();
+            menu::close_if_open();
             for hook in self.hooks.drain(..) {
                 let _ = UnhookWinEvent(hook);
             }
@@ -854,6 +967,10 @@ unsafe extern "system" fn keyboard_hook_proc(
             let msg = wparam.0 as u32;
 
             if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
+                if vk == VK_ESCAPE.0 && menu::is_open() {
+                    menu::close_if_open();
+                    return LRESULT(1);
+                }
                 // Guard against stuck WIN_DOWN after Win+L lock screen or UAC prompt
                 if WIN_DOWN.load(Ordering::SeqCst)
                     && GetAsyncKeyState(VK_LWIN.0 as i32) >= 0
@@ -1117,6 +1234,9 @@ unsafe extern "system" fn wndproc(
             return LRESULT(0);
         }
         WM_TOGGLE_START => {
+            menu::close_if_open();
+            let _ = KillTimer(hwnd, TIMER_PEEK_ID);
+            peek::cancel_immediate();
             tooltip::hide();
             preview::hide();
             tray::hide();
@@ -1243,13 +1363,19 @@ unsafe extern "system" fn wndproc(
         }
         WM_TIMER => {
             if wparam.0 == TIMER_STATUS_ID {
+                let mut hover_cmd: Option<HoverUiCmd> = None;
                 STATE.with(|cell| {
                     if let Ok(mut b) = cell.try_borrow_mut() {
                         if let Some(st) = b.as_mut() {
-                            st.refresh_status_only();
+                            if st.refresh_status_only() {
+                                hover_cmd = st.live_hover_refresh_cmd();
+                            }
                         }
                     }
                 });
+                if let Some(cmd) = hover_cmd {
+                    apply_hover_ui_cmd(hwnd, cmd);
+                }
                 flush_bar_win32();
             } else if wparam.0 == TIMER_ANIM_ID {
                 let move_cmd = STATE.with(|cell| {
@@ -1262,6 +1388,7 @@ unsafe extern "system" fn wndproc(
                 });
                 if let Some((h, x, y, flags)) = move_cmd {
                     let _ = SetWindowPos(h, HWND_TOPMOST, x, y, 0, 0, flags);
+                    menu::raise_if_open();
                 }
             } else if wparam.0 == TIMER_AUTOHIDE_ID {
                 STATE.with(|cell| {
@@ -1343,13 +1470,51 @@ unsafe extern "system" fn wndproc(
                 if let Some((targets, cx, top_y, mat, op, dark)) = preview_req {
                     preview::show_windows(&targets, cx, top_y, mat, op, dark);
                 }
+            } else if wparam.0 == TIMER_PEEK_ID {
+                let _ = KillTimer(hwnd, TIMER_PEEK_ID);
+                let peek_trigger: Option<RECT> = STATE.with(|cell| {
+                    let Ok(b) = cell.try_borrow() else {
+                        return None;
+                    };
+                    let st = b.as_ref()?;
+                    if !st.cfg.desktop_peek
+                        || st.suppress_peek_until_leave
+                        || st.menu_open
+                        || st.bar_hidden
+                        || st.fullscreen_hidden
+                        || st.dragging_app.is_some()
+                        || st.hovered != Some(ElementKind::ShowDesktop)
+                    {
+                        return None;
+                    }
+                    let sc = st.scale();
+                    st.layout
+                        .items
+                        .iter()
+                        .find(|i| i.kind == ElementKind::ShowDesktop)
+                        .map(|it| RECT {
+                            left: st.win_x + (it.x * sc).round() as i32,
+                            top: st.win_y,
+                            right: st.win_x + st.win_w_px,
+                            bottom: st.win_y + st.win_h_px,
+                        })
+                });
+                if let Some(trigger_rc) = peek_trigger {
+                    if !system_info::is_desktop_shown() {
+                        tooltip::hide();
+                        preview::hide();
+                        peek::begin(hwnd, trigger_rc);
+                    }
+                }
             }
             return LRESULT(0);
         }
         WM_LBUTTONDOWN => {
             tooltip::hide();
             preview::hide();
+            peek::cancel_immediate();
             let _ = KillTimer(hwnd, TIMER_PREVIEW_ID);
+            let _ = KillTimer(hwnd, TIMER_PEEK_ID);
             let px = loword(lparam.0 as usize) as f32;
             let py = hiword(lparam.0 as usize) as f32;
             let mut captured = false;
@@ -1390,6 +1555,8 @@ unsafe extern "system" fn wndproc(
         WM_MOUSEMOVE => {
             let px = loword(lparam.0 as usize) as f32;
             let py = hiword(lparam.0 as usize) as f32;
+            let mut hover_cmd: Option<HoverUiCmd> = None;
+            let mut hide_overlays_on_drag = false;
             STATE.with(|cell| {
                 if let Ok(mut b) = cell.try_borrow_mut() {
                     if let Some(st) = b.as_mut() {
@@ -1412,8 +1579,7 @@ unsafe extern "system" fn wndproc(
                                 && (dx - st.press_x_dip).abs() >= APP_DRAG_THRESHOLD_DIP
                             {
                                 st.dragging_app = Some(pressed);
-                                tooltip::hide();
-                                preview::hide();
+                                hide_overlays_on_drag = true;
                             }
                             if let Some(cur_idx) = st.dragging_app {
                                 // Find closest App slot horizontally
@@ -1465,20 +1631,34 @@ unsafe extern "system" fn wndproc(
 
                         let next = hit_test(&st.layout, dx, dy);
                         if next != st.hovered {
+                            if next != Some(ElementKind::ShowDesktop) {
+                                st.suppress_peek_until_leave = false;
+                            }
                             st.hovered = next;
-                            st.update_hover_tooltip();
+                            hover_cmd = Some(st.hover_ui_cmd());
                             st.start_anim();
                             st.request_paint();
                         }
                     }
                 }
             });
+            if hide_overlays_on_drag {
+                let _ = KillTimer(hwnd, TIMER_PEEK_ID);
+                peek::cancel_immediate();
+                tooltip::hide();
+                preview::hide();
+            }
+            if let Some(cmd) = hover_cmd {
+                apply_hover_ui_cmd(hwnd, cmd);
+            }
             flush_bar_win32();
             return LRESULT(0);
         }
         WM_MOUSELEAVE => {
-            tooltip::hide();
+            tooltip::hide_soon();
             let _ = KillTimer(hwnd, TIMER_PREVIEW_ID);
+            let _ = KillTimer(hwnd, TIMER_PEEK_ID);
+            peek::end();
             if !preview::is_cursor_inside() {
                 preview::hide();
             }
@@ -1486,6 +1666,7 @@ unsafe extern "system" fn wndproc(
                 if let Ok(mut b) = cell.try_borrow_mut() {
                     if let Some(st) = b.as_mut() {
                         st.tracking_mouse = false;
+                        st.suppress_peek_until_leave = false;
                         if st.dragging_app.is_none() && st.hovered.is_some() {
                             st.hovered = None;
                             st.start_anim();
@@ -1499,7 +1680,9 @@ unsafe extern "system" fn wndproc(
         WM_LBUTTONUP => {
             tooltip::hide();
             preview::hide();
+            peek::cancel_immediate();
             let _ = KillTimer(hwnd, TIMER_PREVIEW_ID);
+            let _ = KillTimer(hwnd, TIMER_PEEK_ID);
             let px = loword(lparam.0 as usize) as f32;
             let py = hiword(lparam.0 as usize) as f32;
 
@@ -1526,6 +1709,10 @@ unsafe extern "system" fn wndproc(
                 if had_capture {
                     let _ = ReleaseCapture();
                 }
+                start_menu::hide();
+                tray::hide();
+                quick_settings::hide();
+                calendar::hide();
                 return LRESULT(0);
             }
             type TrayInfo = (
@@ -1623,6 +1810,10 @@ unsafe extern "system" fn wndproc(
                     }
                 }
                 Some(ElementKind::App(_)) => {
+                    start_menu::hide();
+                    tray::hide();
+                    quick_settings::hide();
+                    calendar::hide();
                     if let Some(app) = app_to_activate {
                         activate_app_item(&app);
                     }
@@ -1636,6 +1827,10 @@ unsafe extern "system" fn wndproc(
                     }
                 }
                 Some(ElementKind::PinnedTray(_)) => {
+                    start_menu::hide();
+                    tray::hide();
+                    quick_settings::hide();
+                    calendar::hide();
                     if let Some((entry, icon_rc)) = pinned_tray_to_activate {
                         tray::activate_tray_entry_pub(hwnd, &entry, icon_rc);
                     }
@@ -1694,13 +1889,35 @@ unsafe extern "system" fn wndproc(
                     }
                 }
                 Some(ElementKind::ShowDesktop) => {
+                    start_menu::hide();
+                    tray::hide();
+                    quick_settings::hide();
+                    calendar::hide();
+                    STATE.with(|cell| {
+                        if let Ok(mut b) = cell.try_borrow_mut() {
+                            if let Some(st) = b.as_mut() {
+                                st.suppress_peek_until_leave = true;
+                            }
+                        }
+                    });
                     show_desktop();
                 }
-                _ => {}
+                _ => {
+                    start_menu::hide();
+                    tray::hide();
+                    quick_settings::hide();
+                    calendar::hide();
+                }
             }
             return LRESULT(0);
         }
         WM_MBUTTONUP => {
+            let _ = KillTimer(hwnd, TIMER_PEEK_ID);
+            peek::cancel_immediate();
+            start_menu::hide();
+            tray::hide();
+            quick_settings::hide();
+            calendar::hide();
             let px = loword(lparam.0 as usize) as f32;
             let py = hiword(lparam.0 as usize) as f32;
             let mut exe_to_launch: Option<String> = None;
@@ -1734,14 +1951,18 @@ unsafe extern "system" fn wndproc(
             });
             if over_vol {
                 adjust_volume(step);
+                let mut hover_cmd: Option<HoverUiCmd> = None;
                 STATE.with(|cell| {
                     if let Ok(mut b) = cell.try_borrow_mut() {
                         if let Some(st) = b.as_mut() {
-                            st.refresh_status_only();
-                            st.update_hover_tooltip();
+                            let _ = st.refresh_status_only();
+                            hover_cmd = Some(st.hover_ui_cmd());
                         }
                     }
                 });
+                if let Some(cmd) = hover_cmd {
+                    apply_hover_ui_cmd(hwnd, cmd);
+                }
                 flush_bar_win32();
             }
             return LRESULT(0);
@@ -1749,7 +1970,13 @@ unsafe extern "system" fn wndproc(
         WM_RBUTTONUP => {
             tooltip::hide();
             preview::hide();
+            peek::cancel_immediate();
+            start_menu::hide();
+            tray::hide();
+            calendar::hide();
+            quick_settings::hide();
             let _ = KillTimer(hwnd, TIMER_PREVIEW_ID);
+            let _ = KillTimer(hwnd, TIMER_PEEK_ID);
             let px = loword(lparam.0 as usize) as f32;
             let py = hiword(lparam.0 as usize) as f32;
 
@@ -1801,7 +2028,9 @@ unsafe extern "system" fn wndproc(
             }
 
             if let Some((cfg_copy, app_target)) = menu_ctx {
-                let action = show_context_menu(hwnd, &cfg_copy, app_target.as_ref());
+                let desktop_shown = system_info::is_desktop_shown();
+                let action =
+                    show_context_menu(hwnd, &cfg_copy, app_target.as_ref(), desktop_shown);
                 let deferred_op = STATE.with(|cell| {
                     if let Ok(mut b) = cell.try_borrow_mut() {
                         if let Some(st) = b.as_mut() {
@@ -1820,13 +2049,22 @@ unsafe extern "system" fn wndproc(
                         DeferredMenuOp::OpenUri(uri) => {
                             open_uri(&uri);
                         }
+                        DeferredMenuOp::LaunchExe(path) => {
+                            launch_exe(&path);
+                        }
+                        DeferredMenuOp::RunAsAdmin(path) => {
+                            launch_exe_admin(&path);
+                        }
+                        DeferredMenuOp::OpenFileLocation(path) => {
+                            open_file_location(&path);
+                        }
+                        DeferredMenuOp::ShowDesktop => {
+                            show_desktop();
+                        }
                         DeferredMenuOp::CloseWindows(hwnds) => {
                             for h in hwnds {
                                 close_window(h);
                             }
-                        }
-                        DeferredMenuOp::Quit(h) => {
-                            let _ = PostMessageW(h, WM_CLOSE, WPARAM(0), LPARAM(0));
                         }
                     }
                 }
@@ -2054,6 +2292,7 @@ fn main() {
             fullscreen_hidden: false,
             hide_progress: 0.0,
             mouse_away_since: None,
+            suppress_peek_until_leave: false,
             menu_open: false,
             cleaned_up: false,
             pending_win32: DeferredBarWin32::default(),

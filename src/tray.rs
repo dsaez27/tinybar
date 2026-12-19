@@ -2477,6 +2477,7 @@ unsafe extern "system" fn tray_wndproc(
             let px = loword(lparam.0 as usize) as f32;
             let py = hiword(lparam.0 as usize) as f32;
             let mut tip_update: Option<Option<TooltipCmd>> = None;
+            let mut tip_leave = false;
             TRAY_STATE.with(|cell| {
                 if let Ok(mut b) = cell.try_borrow_mut() {
                     if let Some(st) = b.as_mut() {
@@ -2519,7 +2520,11 @@ unsafe extern "system" fn tray_wndproc(
                         let next = st.hit_test(dx, dy);
                         if next != st.hovered {
                             st.hovered = next;
-                            tip_update = Some(st.hover_tooltip_cmd());
+                            if next.is_some() {
+                                tip_update = Some(st.hover_tooltip_cmd());
+                            } else {
+                                tip_leave = true;
+                            }
                             st.request_paint();
                         }
                     }
@@ -2529,10 +2534,13 @@ unsafe extern "system" fn tray_wndproc(
             if let Some(cmd) = tip_update {
                 apply_tooltip_cmd(cmd);
             }
+            if tip_leave {
+                tooltip::hide_soon();
+            }
             return LRESULT(0);
         }
         WM_MOUSELEAVE => {
-            tooltip::hide();
+            tooltip::hide_soon();
             TRAY_STATE.with(|cell| {
                 if let Ok(mut b) = cell.try_borrow_mut() {
                     if let Some(st) = b.as_mut() {

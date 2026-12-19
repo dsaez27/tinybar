@@ -1,9 +1,10 @@
 use std::cell::RefCell;
 use std::mem::size_of;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::time::Instant;
 
 use windows::core::w;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
 };
@@ -30,12 +31,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE, VK_LEFT, VK_RIGHT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, IsWindowVisible, KillTimer, LoadCursorW,
-    RegisterClassExW, SetTimer, SetWindowPos, ShowWindow, CS_HREDRAW,
-    CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, SWP_NOACTIVATE,
-    SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_ERASEBKGND,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE,
-    WM_PAINT, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClassNameW, GetWindowRect,
+    IsWindowVisible, KillTimer, LoadCursorW, PostMessageW, RegisterClassExW, SetTimer,
+    SetWindowPos, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, WindowFromPoint, CS_HREDRAW,
+    CS_VREDRAW, HHOOK, HWND_TOPMOST, IDC_ARROW, MSLLHOOKSTRUCT, SWP_NOACTIVATE, SWP_NOSIZE,
+    SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WH_MOUSE_LL, WM_APP, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE,
+    WM_PAINT, WM_RBUTTONDOWN, WM_TIMER, WM_XBUTTONDOWN, WNDCLASSEXW, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::backdrop;
@@ -48,7 +51,15 @@ const CAL_W: f32 = 328.0;
 const CAL_H: f32 = 382.0;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_DPICHANGED: u32 = 0x02E0;
+const WM_CAL_DISMISS: u32 = WM_APP + 0x40;
 const TIMER_CAL_ANIM: usize = 12;
+const BAR_WINDOW_CLASS: &str = "TinyBarWindowClass";
+const CAL_WINDOW_CLASS: &str = "TinyCalendarClass";
+
+/// Raw HWND of the visible calendar for the low-level mouse hook (0 when hidden).
+/// Atomics keep the hook callback free of `RefCell` borrows.
+static CAL_HOOK_HWND: AtomicIsize = AtomicIsize::new(0);
+static CAL_MOUSE_HOOK: AtomicIsize = AtomicIsize::new(0);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CalHit {
@@ -99,13 +110,10 @@ struct CalendarState {
     pressed: Option<CalHit>,
     tracking_mouse: bool,
     wheel_accum: i32,
-    opening: bool,
-    programmatic_hide: bool,
     target_x: i32,
     target_y: i32,
     slide_px: i32,
     anim_start: Instant,
-    last_deactivated: Option<Instant>,
 }
 
 thread_local! {
@@ -756,29 +764,93 @@ fn hiword(val: usize) -> i16 {
     ((val >> 16) & 0xFFFF) as i16
 }
 
-unsafe fn hide_calendar_window(hwnd: HWND, record_deactivate: bool) {
-    let _ = KillTimer(hwnd, TIMER_CAL_ANIM);
-    CAL_STATE.with(|cell| {
-        if let Ok(mut b) = cell.try_borrow_mut() {
-            if let Some(st) = b.as_mut() {
-                st.programmatic_hide = true;
+fn point_in_rect(rc: RECT, pt: POINT) -> bool {
+    pt.x >= rc.left && pt.x < rc.right && pt.y >= rc.top && pt.y < rc.bottom
+}
+
+fn is_dismiss_mouse_message(msg: u32) -> bool {
+    matches!(
+        msg,
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
+    )
+}
+
+unsafe fn window_class_is(hwnd: HWND, expected: &str) -> bool {
+    if hwnd.is_invalid() {
+        return false;
+    }
+    let mut buf = [0u16; 64];
+    let len = GetClassNameW(hwnd, &mut buf);
+    if len <= 0 {
+        return false;
+    }
+    let actual = &buf[..len as usize];
+    let mut expected_iter = expected.encode_utf16();
+    let mut i = 0;
+    for ch in expected_iter.by_ref() {
+        if actual.get(i) != Some(&ch) {
+            return false;
+        }
+        i += 1;
+    }
+    i == actual.len()
+}
+
+unsafe fn ensure_mouse_hook(hwnd: HWND) {
+    CAL_HOOK_HWND.store(hwnd.0 as isize, Ordering::Release);
+    if CAL_MOUSE_HOOK.load(Ordering::Acquire) == 0 {
+        if let Ok(hook) = SetWindowsHookExW(WH_MOUSE_LL, Some(cal_mouse_hook_proc), None, 0) {
+            CAL_MOUSE_HOOK.store(hook.0 as isize, Ordering::Release);
+        }
+    }
+}
+
+unsafe fn release_mouse_hook() {
+    CAL_HOOK_HWND.store(0, Ordering::Release);
+    let raw = CAL_MOUSE_HOOK.swap(0, Ordering::AcqRel);
+    if raw != 0 {
+        let _ = UnhookWindowsHookEx(HHOOK(raw as *mut core::ffi::c_void));
+    }
+}
+
+unsafe extern "system" fn cal_mouse_hook_proc(
+    code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if code >= 0 && lparam.0 != 0 && is_dismiss_mouse_message(wparam.0 as u32) {
+        let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+        let cal_raw = CAL_HOOK_HWND.load(Ordering::Acquire);
+        if cal_raw != 0 {
+            let cal_hwnd = HWND(cal_raw as *mut core::ffi::c_void);
+            let mut rc = RECT::default();
+            if GetWindowRect(cal_hwnd, &mut rc).is_ok() && !point_in_rect(rc, info.pt) {
+                let hit = WindowFromPoint(info.pt);
+                // Clicks on the calendar itself or on the TinyBar bar are handled by
+                // those windows' own message handlers (e.g. clock toggle, other icons).
+                let handled_elsewhere = hit == cal_hwnd
+                    || window_class_is(hit, BAR_WINDOW_CLASS)
+                    || window_class_is(hit, CAL_WINDOW_CLASS);
+                if !handled_elsewhere {
+                    let _ = PostMessageW(cal_hwnd, WM_CAL_DISMISS, WPARAM(0), LPARAM(0));
+                }
             }
         }
-    });
+    }
+    CallNextHookEx(None, code, wparam, lparam)
+}
+
+unsafe fn hide_calendar_window(hwnd: HWND) {
+    let _ = KillTimer(hwnd, TIMER_CAL_ANIM);
+    release_mouse_hook();
     let _ = ShowWindow(hwnd, SW_HIDE);
     CAL_STATE.with(|cell| {
         if let Ok(mut b) = cell.try_borrow_mut() {
             if let Some(st) = b.as_mut() {
-                st.programmatic_hide = false;
                 st.hovered = None;
                 st.pressed = None;
                 st.tracking_mouse = false;
                 st.wheel_accum = 0;
-                st.last_deactivated = if record_deactivate {
-                    Some(Instant::now())
-                } else {
-                    None
-                };
                 let _ = st.rt.Resize(&D2D_SIZE_U {
                     width: 1,
                     height: 1,
@@ -808,20 +880,8 @@ unsafe extern "system" fn cal_wndproc(
             let _ = ValidateRect(hwnd, None);
             return LRESULT(0);
         }
-        WM_ACTIVATE => {
-            if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
-                let should_hide = CAL_STATE.with(|cell| {
-                    if let Ok(b) = cell.try_borrow() {
-                        if let Some(st) = b.as_ref() {
-                            return !st.opening && !st.programmatic_hide;
-                        }
-                    }
-                    false
-                });
-                if should_hide {
-                    hide_calendar_window(hwnd, true);
-                }
-            }
+        WM_CAL_DISMISS => {
+            hide_calendar_window(hwnd);
             return LRESULT(0);
         }
         WM_DPICHANGED => {
@@ -895,7 +955,7 @@ unsafe extern "system" fn cal_wndproc(
         WM_KEYDOWN => {
             let vk = wparam.0 as u16;
             if vk == VK_ESCAPE.0 {
-                hide_calendar_window(hwnd, false);
+                hide_calendar_window(hwnd);
                 return LRESULT(0);
             } else if vk == VK_LEFT.0 || vk == VK_RIGHT.0 {
                 let delta = if vk == VK_LEFT.0 { -1 } else { 1 };
@@ -1045,7 +1105,7 @@ unsafe extern "system" fn cal_wndproc(
                 }
             });
             if open_notifs {
-                hide_calendar_window(hwnd, false);
+                hide_calendar_window(hwnd);
                 open_calendar_center();
             }
             return LRESULT(0);
@@ -1255,13 +1315,10 @@ fn ensure_init(
                 pressed: None,
                 tracking_mouse: false,
                 wheel_accum: 0,
-                opening: false,
-                programmatic_hide: false,
                 target_x: 0,
                 target_y: 0,
                 slide_px: 12,
                 anim_start: Instant::now(),
-                last_deactivated: None,
             });
         });
     }
@@ -1272,7 +1329,6 @@ pub fn hide() {
     CAL_STATE.with(|cell| {
         if let Ok(mut b) = cell.try_borrow_mut() {
             if let Some(st) = b.as_mut() {
-                st.last_deactivated = None;
                 unsafe {
                     let _ = KillTimer(st.hwnd, TIMER_CAL_ANIM);
                     if IsWindowVisible(st.hwnd).as_bool() {
@@ -1284,7 +1340,7 @@ pub fn hide() {
     });
     if let Some(h) = hide_hwnd {
         unsafe {
-            hide_calendar_window(h, false);
+            hide_calendar_window(h);
         }
     }
 }
@@ -1367,16 +1423,8 @@ pub fn toggle(
         let st = b.as_mut()?;
         unsafe {
             if IsWindowVisible(st.hwnd).as_bool() {
-                st.last_deactivated = None;
                 let _ = KillTimer(st.hwnd, TIMER_CAL_ANIM);
                 hide_hwnd = Some(st.hwnd);
-                return None;
-            }
-            if st
-                .last_deactivated
-                .take()
-                .is_some_and(|t| t.elapsed().as_millis() < 300)
-            {
                 return None;
             }
 
@@ -1421,7 +1469,6 @@ pub fn toggle(
             st.target_y = y;
             st.slide_px = slide_px;
             st.anim_start = Instant::now();
-            st.opening = true;
 
             Some((st.hwnd, x, y + slide_px, px_w, px_h))
         }
@@ -1429,7 +1476,7 @@ pub fn toggle(
 
     if let Some(h) = hide_hwnd {
         unsafe {
-            hide_calendar_window(h, false);
+            hide_calendar_window(h);
         }
         return;
     }
@@ -1439,13 +1486,7 @@ pub fn toggle(
             let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, px_w, px_h, SWP_SHOWWINDOW);
             let _ = ShowWindow(hwnd, SW_SHOW);
             taskbar_native::activate_popup(hwnd);
-            CAL_STATE.with(|cell| {
-                if let Ok(mut b) = cell.try_borrow_mut() {
-                    if let Some(st) = b.as_mut() {
-                        st.opening = false;
-                    }
-                }
-            });
+            ensure_mouse_hook(hwnd);
             SetTimer(hwnd, TIMER_CAL_ANIM, 8, None);
             let _ = InvalidateRect(hwnd, None, false);
         }
@@ -1477,5 +1518,28 @@ mod tests {
         assert_eq!(days_in_month(2026, 2), 28);
         // 2026-12-17 is Thursday (Mon=0 -> 3)
         assert_eq!(weekday_mon0(2026, 12, 17), 3);
+    }
+
+    #[test]
+    fn test_calendar_click_outside_classification() {
+        let rc = RECT {
+            left: 1500,
+            top: 529,
+            right: 1910,
+            bottom: 1006,
+        };
+        // Inside (including top-left edge, excluding bottom-right edge)
+        assert!(point_in_rect(rc, POINT { x: 1500, y: 529 }));
+        assert!(point_in_rect(rc, POINT { x: 1909, y: 1005 }));
+        assert!(!point_in_rect(rc, POINT { x: 1910, y: 1005 }));
+        assert!(!point_in_rect(rc, POINT { x: 1909, y: 1006 }));
+        // Outside on bar / desktop
+        assert!(!point_in_rect(rc, POINT { x: 1850, y: 1045 }));
+        assert!(!point_in_rect(rc, POINT { x: 100, y: 100 }));
+
+        assert!(is_dismiss_mouse_message(WM_LBUTTONDOWN));
+        assert!(is_dismiss_mouse_message(WM_RBUTTONDOWN));
+        assert!(!is_dismiss_mouse_message(WM_LBUTTONUP));
+        assert!(!is_dismiss_mouse_message(WM_MOUSEMOVE));
     }
 }

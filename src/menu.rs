@@ -1,8 +1,10 @@
 use std::cell::RefCell;
+use std::ffi::c_void;
 use std::mem::size_of;
+use std::sync::atomic::{AtomicIsize, Ordering};
 
 use windows::core::w;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
 };
@@ -20,19 +22,22 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::Win32::Graphics::Gdi::{InvalidateRect, ValidateRect};
+use windows::Win32::Graphics::Gdi::{InvalidateRect, UpdateWindow, ValidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
+    TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_RETURN,
+    VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    IsWindow, LoadCursorW, RegisterClassExW, SetWindowPos, ShowWindow, TranslateMessage,
-    CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, MSG, SWP_SHOWWINDOW, SW_SHOW, WA_INACTIVE,
-    WM_ACTIVATE, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_NCACTIVATE, WM_PAINT, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    GetCursorPos, GetMessageW, GetWindowRect, IsWindow, IsWindowVisible, LoadCursorW, PostMessageW,
+    RegisterClassExW, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
+    UnhookWindowsHookEx, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, MSG, MSLLHOOKSTRUCT,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOW, WA_INACTIVE,
+    WH_MOUSE_LL, WM_ACTIVATE, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_NCACTIVATE, WM_NCLBUTTONDOWN, WM_NCRBUTTONDOWN,
+    WM_NULL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 
 use crate::backdrop;
@@ -42,19 +47,40 @@ use crate::theme::{apply_ellipsis_trimming, palette, rgba};
 use crate::windows_track::AppItem;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
-const MENU_W: f32 = 276.0;
-const PAD: f32 = 10.0;
+const WM_XBUTTONDOWN: u32 = 0x020B;
+const MENU_W: f32 = 286.0;
+const PAD: f32 = 8.0;
+const ROW_H: f32 = 30.0;
+const ROW_GAP: f32 = 2.0;
+const SEP_H: f32 = 9.0;
 
-#[derive(Clone, PartialEq, Eq)]
+static ACTIVE_MENU_HWND: AtomicIsize = AtomicIsize::new(0);
+
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub enum MenuAction {
     None,
     #[allow(dead_code)]
     ToggleCompactWidth,
+    LaunchNewWindow(String),
+    RunAsAdmin(String),
+    OpenFileLocation(String),
     PinOrUnpinApp(String),
     CloseApp(Vec<HWND>),
+    OpenTaskManager,
+    ShowDesktop,
+    OpenWindowsTaskbarSettings,
     OpenSettings,
-    OpenConfig,
-    Quit,
+}
+
+#[derive(Clone)]
+enum MenuEntry {
+    Item {
+        glyph: &'static str,
+        label: String,
+        action: MenuAction,
+        danger: bool,
+    },
+    Separator,
 }
 
 #[derive(Clone)]
@@ -68,13 +94,14 @@ struct GlassMenuState {
     dpi: f32,
     cfg: Config,
     dark: bool,
-    app_pin_info: Option<(String, &'static str, Vec<HWND>)>, // (icon_key, pin_label, all_hwnds)
+    entries: Vec<MenuEntry>,
     dip_w: f32,
     dip_h: f32,
     zones: Vec<MenuZone>,
-    hovered: Option<MenuAction>,
-    pressed: Option<MenuAction>,
+    hovered: Option<usize>, // index into zones
+    pressed: Option<usize>, // index into zones
     tracking_mouse: bool,
+    opening: bool,
     chosen: MenuAction,
     done: bool,
     d2d: ID2D1Factory,
@@ -96,6 +123,173 @@ fn loword(val: usize) -> i16 {
 
 fn hiword(val: usize) -> i16 {
     ((val >> 16) & 0xFFFF) as i16
+}
+
+fn build_menu_entries(app_target: Option<&AppItem>, desktop_shown: bool) -> Vec<MenuEntry> {
+    let mut entries = Vec::with_capacity(10);
+
+    if let Some(app) = app_target {
+        let lower_exe = app.exe_path.to_lowercase();
+        let is_uwp = lower_exe.starts_with("shell:appsfolder\\");
+        let is_uwp_host = lower_exe.ends_with("\\applicationframehost.exe");
+        let can_launch = !app.exe_path.is_empty() && !is_uwp_host;
+        let is_desktop_exe = can_launch && !is_uwp;
+
+        if can_launch {
+            let launch_lbl = if app.all_hwnds.is_empty() {
+                "Abrir".to_string()
+            } else {
+                "Abrir nueva ventana".to_string()
+            };
+            entries.push(MenuEntry::Item {
+                glyph: "\u{E8A7}", // OpenInNewWindow
+                label: launch_lbl,
+                action: MenuAction::LaunchNewWindow(app.exe_path.clone()),
+                danger: false,
+            });
+        }
+
+        if is_desktop_exe {
+            entries.push(MenuEntry::Item {
+                glyph: "\u{E7EF}", // Admin shield
+                label: "Ejecutar como administrador".to_string(),
+                action: MenuAction::RunAsAdmin(app.exe_path.clone()),
+                danger: false,
+            });
+            entries.push(MenuEntry::Item {
+                glyph: "\u{E8B7}", // Folder
+                label: "Abrir ubicación del archivo".to_string(),
+                action: MenuAction::OpenFileLocation(app.exe_path.clone()),
+                danger: false,
+            });
+        }
+
+        if app.is_pinned || can_launch {
+            entries.push(MenuEntry::Item {
+                glyph: if app.is_pinned { "\u{E77A}" } else { "\u{E718}" },
+                label: if app.is_pinned {
+                    "Desfijar de la barra de tareas".to_string()
+                } else {
+                    "Fijar en la barra de tareas".to_string()
+                },
+                action: MenuAction::PinOrUnpinApp(app.icon_key.clone()),
+                danger: false,
+            });
+        }
+
+        if !app.all_hwnds.is_empty() {
+            let close_lbl = if app.all_hwnds.len() > 1 {
+                format!("Cerrar todas las ventanas ({})", app.all_hwnds.len())
+            } else {
+                "Cerrar ventana".to_string()
+            };
+            entries.push(MenuEntry::Item {
+                glyph: "\u{E8BB}", // ChromeClose
+                label: close_lbl,
+                action: MenuAction::CloseApp(app.all_hwnds.clone()),
+                danger: true,
+            });
+        }
+
+        if !entries.is_empty() {
+            entries.push(MenuEntry::Separator);
+        }
+
+        // Standard Windows 11 taskbar entries
+        entries.push(MenuEntry::Item {
+            glyph: "\u{E9D9}", // Task Manager
+            label: "Administrador de tareas".to_string(),
+            action: MenuAction::OpenTaskManager,
+            danger: false,
+        });
+        entries.push(MenuEntry::Item {
+            glyph: "\u{E713}", // Settings
+            label: "Configuración de la barra de tareas".to_string(),
+            action: MenuAction::OpenSettings,
+            danger: false,
+        });
+    } else {
+        // Empty taskbar right-click: Windows 11 native options + TinyBar essentials
+        entries.push(MenuEntry::Item {
+            glyph: "\u{E9D9}", // Task Manager
+            label: "Administrador de tareas".to_string(),
+            action: MenuAction::OpenTaskManager,
+            danger: false,
+        });
+        entries.push(MenuEntry::Item {
+            glyph: "\u{E7F4}", // Desktop / TVMonitor
+            label: if desktop_shown {
+                "Mostrar ventanas abiertas".to_string()
+            } else {
+                "Mostrar el escritorio".to_string()
+            },
+            action: MenuAction::ShowDesktop,
+            danger: false,
+        });
+        entries.push(MenuEntry::Item {
+            glyph: "\u{E713}", // Settings
+            label: "Configuración de la barra de tareas".to_string(),
+            action: MenuAction::OpenSettings,
+            danger: false,
+        });
+        entries.push(MenuEntry::Item {
+            glyph: "\u{E770}", // System / Windows Settings
+            label: "Configuración de barra (Windows)…".to_string(),
+            action: MenuAction::OpenWindowsTaskbarSettings,
+            danger: false,
+        });
+    }
+
+    entries
+}
+
+fn compute_menu_height(entries: &[MenuEntry]) -> f32 {
+    let mut y = PAD;
+    let mut prev_was_item = false;
+    for entry in entries {
+        match entry {
+            MenuEntry::Item { .. } => {
+                if prev_was_item {
+                    y += ROW_GAP;
+                }
+                y += ROW_H;
+                prev_was_item = true;
+            }
+            MenuEntry::Separator => {
+                y += SEP_H;
+                prev_was_item = false;
+            }
+        }
+    }
+    y + PAD
+}
+
+/// Computes the menu's top-left origin in physical pixels.
+///
+/// The menu is placed directly above `anchor_top` (the bar's top edge when the click lands on the
+/// bar) so it never overlaps the taskbar. Near the top of the monitor it flips below the cursor,
+/// clamped to the monitor's work margins.
+fn compute_menu_origin(
+    cursor: POINT,
+    anchor_top: i32,
+    px_w: i32,
+    px_h: i32,
+    sc: f32,
+    mon: RECT,
+) -> (i32, i32) {
+    let margin = (10.0 * sc).round() as i32;
+    let gap = (6.0 * sc).round() as i32;
+    let min_x = mon.left + margin;
+    let max_x = (mon.right - px_w - margin).max(min_x);
+    let x = cursor.x.clamp(min_x, max_x);
+    let min_y = mon.top + margin;
+    let max_y = (mon.bottom - px_h - margin).max(min_y);
+    let y = if anchor_top - px_h - gap >= min_y {
+        anchor_top - px_h - gap
+    } else {
+        (cursor.y + gap).clamp(min_y, max_y)
+    };
+    (x, y)
 }
 
 unsafe fn draw_text(
@@ -121,10 +315,10 @@ impl GlassMenuState {
         (self.dpi / 96.0).max(1.0)
     }
 
-    fn hit_test(&self, dx: f32, dy: f32) -> Option<MenuAction> {
-        for z in &self.zones {
+    fn hit_test(&self, dx: f32, dy: f32) -> Option<usize> {
+        for (i, z) in self.zones.iter().enumerate() {
             if dx >= z.rect.left && dx <= z.rect.right && dy >= z.rect.top && dy <= z.rect.bottom {
-                return Some(z.action.clone());
+                return Some(i);
             }
         }
         None
@@ -170,43 +364,31 @@ impl GlassMenuState {
         self.zones.clear();
         let w = self.dip_w;
         let h = self.dip_h;
-        let (eff_mat, eff_op) =
-            backdrop::popup_backdrop_params(self.cfg.material, self.cfg.glass_opacity);
-        let pal = palette(self.cfg.accent, self.dark, eff_op);
+        let pal = palette(self.cfg.accent, self.dark, self.cfg.glass_opacity);
 
         unsafe {
             self.rt.BeginDraw();
 
-            if eff_mat == BackdropMaterial::Solid {
+            // Match taskbar backdrop & opacity 1:1
+            if self.cfg.material == BackdropMaterial::Solid {
                 self.rt.Clear(Some(&pal.solid_bg));
-            } else if backdrop::should_clear_transparent(eff_mat) {
+            } else if backdrop::should_clear_transparent(self.cfg.material) {
                 self.rt.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
             } else {
                 self.rt.Clear(Some(&pal.glass_tint));
             }
 
-            let Ok(fg_b) = self.rt.CreateSolidColorBrush(&pal.fg, None) else {
-                let _ = self.rt.EndDraw(None, None);
-                return;
-            };
-            let Ok(muted_b) = self.rt.CreateSolidColorBrush(&pal.muted, None) else {
-                let _ = self.rt.EndDraw(None, None);
-                return;
-            };
-            let Ok(hover_b) = self.rt.CreateSolidColorBrush(&pal.hover_bg, None) else {
-                let _ = self.rt.EndDraw(None, None);
-                return;
-            };
-            let Ok(border_b) = self.rt.CreateSolidColorBrush(&pal.border, None) else {
-                let _ = self.rt.EndDraw(None, None);
-                return;
-            };
-            let Ok(danger_b) = self.rt.CreateSolidColorBrush(&pal.danger_hover, None) else {
+            let (Ok(fg_b), Ok(muted_b), Ok(hover_b), Ok(border_b), Ok(danger_b)) = (
+                self.rt.CreateSolidColorBrush(&pal.fg, None),
+                self.rt.CreateSolidColorBrush(&pal.muted, None),
+                self.rt.CreateSolidColorBrush(&pal.hover_bg, None),
+                self.rt.CreateSolidColorBrush(&pal.border, None),
+                self.rt.CreateSolidColorBrush(&pal.danger_hover, None),
+            ) else {
                 let _ = self.rt.EndDraw(None, None);
                 return;
             };
 
-            // Outer glass rim
             let outer_rr = D2D1_ROUNDED_RECT {
                 rect: D2D_RECT_F {
                     left: 0.5,
@@ -220,145 +402,87 @@ impl GlassMenuState {
             self.rt.DrawRoundedRectangle(&outer_rr, &border_b, 1.0, None);
 
             let mut y = PAD;
+            let mut prev_was_item = false;
 
-            // Optional app-specific section
-            if let Some((ref icon_key, pin_lbl, ref hwnds)) = self.app_pin_info {
-                let r1 = D2D_RECT_F {
-                    left: PAD,
-                    top: y,
-                    right: w - PAD,
-                    bottom: y + 28.0,
-                };
-                let act1 = MenuAction::PinOrUnpinApp(icon_key.clone());
-                self.zones.push(MenuZone {
-                    rect: r1,
-                    action: act1.clone(),
-                });
-                if self.hovered.as_ref() == Some(&act1) {
-                    let rr = D2D1_ROUNDED_RECT {
-                        rect: r1,
-                        radiusX: 6.0,
-                        radiusY: 6.0,
-                    };
-                    self.rt.FillRoundedRectangle(&rr, &hover_b);
-                }
-                draw_text(
-                    &self.rt,
-                    &self.row_fmt,
-                    pin_lbl,
-                    D2D_RECT_F {
-                        left: r1.left + 8.0,
-                        ..r1
-                    },
-                    &fg_b,
-                );
-                y += 30.0;
-
-                if !hwnds.is_empty() {
-                    let r2 = D2D_RECT_F {
-                        left: PAD,
-                        top: y,
-                        right: w - PAD,
-                        bottom: y + 28.0,
-                    };
-                    let act2 = MenuAction::CloseApp(hwnds.clone());
-                    self.zones.push(MenuZone {
-                        rect: r2,
-                        action: act2.clone(),
-                    });
-                    if self.hovered.as_ref() == Some(&act2) {
-                        let rr = D2D1_ROUNDED_RECT {
-                            rect: r2,
-                            radiusX: 6.0,
-                            radiusY: 6.0,
-                        };
-                        self.rt.FillRoundedRectangle(&rr, &danger_b);
-                    }
-                    let close_lbl = if hwnds.len() > 1 {
-                        format!("Cerrar ventanas ({})", hwnds.len())
-                    } else {
-                        "Cerrar ventana".to_string()
-                    };
-                    draw_text(
-                        &self.rt,
-                        &self.row_fmt,
-                        &close_lbl,
-                        D2D_RECT_F {
-                            left: r2.left + 8.0,
-                            ..r2
-                        },
-                        &fg_b,
-                    );
-                    y += 30.0;
-                }
-
-                // Divider
-                y += 3.0;
-                self.rt.DrawLine(
-                    D2D_POINT_2F { x: PAD + 2.0, y },
-                    D2D_POINT_2F {
-                        x: w - PAD - 2.0,
-                        y,
-                    },
-                    &border_b,
-                    1.0,
-                    None,
-                );
-                y += 7.0;
-            }
-
-            // Action rows (with crisp cached Segoe Fluent Icons)
-            let rows = [
-                (MenuAction::OpenSettings, "\u{E713}", "Configuración de TinyBar…", false),
-                (MenuAction::OpenConfig, "\u{E8E5}", "Abrir config.toml", false),
-                (MenuAction::Quit, "\u{E7E8}", "Salir (restaurar barra de Windows)", true),
-            ];
-            for (act, glyph, lbl, is_danger) in rows {
-                let rr_box = D2D_RECT_F {
-                    left: PAD,
-                    top: y,
-                    right: w - PAD,
-                    bottom: y + 28.0,
-                };
-                self.zones.push(MenuZone {
-                    rect: rr_box,
-                    action: act.clone(),
-                });
-                if self.hovered.as_ref() == Some(&act) {
-                    let rr = D2D1_ROUNDED_RECT {
-                        rect: rr_box,
-                        radiusX: 6.0,
-                        radiusY: 6.0,
-                    };
-                    self.rt.FillRoundedRectangle(
-                        &rr,
-                        if is_danger { &danger_b } else { &hover_b },
-                    );
-                }
-                if let Some(ref ifmt) = self.icon_fmt {
-                    draw_text(
-                        &self.rt,
-                        ifmt,
+            for entry in &self.entries {
+                match entry {
+                    MenuEntry::Item {
                         glyph,
-                        D2D_RECT_F {
-                            left: rr_box.left + 6.0,
-                            right: rr_box.left + 26.0,
-                            ..rr_box
-                        },
-                        &muted_b,
-                    );
+                        label,
+                        action,
+                        danger,
+                    } => {
+                        if prev_was_item {
+                            y += ROW_GAP;
+                        }
+                        let rr_box = D2D_RECT_F {
+                            left: PAD,
+                            top: y,
+                            right: w - PAD,
+                            bottom: y + ROW_H,
+                        };
+                        let zone_idx = self.zones.len();
+                        self.zones.push(MenuZone {
+                            rect: rr_box,
+                            action: action.clone(),
+                        });
+                        if self.hovered == Some(zone_idx) {
+                            let rr = D2D1_ROUNDED_RECT {
+                                rect: rr_box,
+                                radiusX: 6.0,
+                                radiusY: 6.0,
+                            };
+                            self.rt.FillRoundedRectangle(
+                                &rr,
+                                if *danger { &danger_b } else { &hover_b },
+                            );
+                        }
+                        if let Some(ref ifmt) = self.icon_fmt {
+                            draw_text(
+                                &self.rt,
+                                ifmt,
+                                glyph,
+                                D2D_RECT_F {
+                                    left: rr_box.left + 6.0,
+                                    right: rr_box.left + 26.0,
+                                    ..rr_box
+                                },
+                                &muted_b,
+                            );
+                        }
+                        draw_text(
+                            &self.rt,
+                            &self.row_fmt,
+                            label,
+                            D2D_RECT_F {
+                                left: rr_box.left + 30.0,
+                                right: rr_box.right - 8.0,
+                                ..rr_box
+                            },
+                            &fg_b,
+                        );
+                        y += ROW_H;
+                        prev_was_item = true;
+                    }
+                    MenuEntry::Separator => {
+                        let sep_y = y + SEP_H * 0.5;
+                        self.rt.DrawLine(
+                            D2D_POINT_2F {
+                                x: PAD + 4.0,
+                                y: sep_y,
+                            },
+                            D2D_POINT_2F {
+                                x: w - PAD - 4.0,
+                                y: sep_y,
+                            },
+                            &border_b,
+                            1.0,
+                            None,
+                        );
+                        y += SEP_H;
+                        prev_was_item = false;
+                    }
                 }
-                draw_text(
-                    &self.rt,
-                    &self.row_fmt,
-                    lbl,
-                    D2D_RECT_F {
-                        left: rr_box.left + 28.0,
-                        ..rr_box
-                    },
-                    &fg_b,
-                );
-                y += 30.0;
             }
 
             let res = self.rt.EndDraw(None, None);
@@ -367,6 +491,93 @@ impl GlassMenuState {
             }
         }
     }
+}
+
+/// Returns true while the taskbar context menu is currently open.
+pub fn is_open() -> bool {
+    ACTIVE_MENU_HWND.load(Ordering::Relaxed) != 0
+}
+
+/// Re-asserts the open context menu at the top of the topmost band.
+///
+/// TinyBar re-applies `HWND_TOPMOST` whenever it repositions, animates or refreshes; those calls
+/// can be dispatched through this menu's modal pump (timers, WinEvent-driven refreshes), which
+/// would otherwise lift the bar above the menu. Callers invoke this right after raising the bar.
+pub fn raise_if_open() {
+    let raw = ACTIVE_MENU_HWND.load(Ordering::Relaxed);
+    if raw != 0 {
+        unsafe {
+            let hwnd = HWND(raw as *mut c_void);
+            if IsWindow(hwnd).as_bool() {
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+}
+
+/// Immediately dismisses the taskbar context menu if it is currently open.
+pub fn close_if_open() {
+    let raw = ACTIVE_MENU_HWND.load(Ordering::Relaxed);
+    if raw != 0 {
+        unsafe {
+            let hwnd = HWND(raw as *mut c_void);
+            if IsWindow(hwnd).as_bool() {
+                let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
+/// Temporary low-level mouse hook active ONLY while TinyMenu is visible.
+/// Ensures clicking ANYWHERE outside the menu — including on `WS_EX_NOACTIVATE` TinyBar,
+/// desktop, or elevated/Admin windows where `SetForegroundWindow` cannot take focus —
+/// dismisses the menu immediately without blocking the click itself.
+unsafe extern "system" fn menu_mouse_hook_proc(
+    code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if code >= 0 {
+        let msg = wparam.0 as u32;
+        if matches!(
+            msg,
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
+        ) {
+            let raw = ACTIVE_MENU_HWND.load(Ordering::Relaxed);
+            if raw != 0 && lparam.0 != 0 {
+                let menu_hwnd = HWND(raw as *mut c_void);
+                let ms = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+                let mut rc = RECT::default();
+                if GetWindowRect(menu_hwnd, &mut rc).is_ok() {
+                    let pt = ms.pt;
+                    if pt.x < rc.left || pt.x >= rc.right || pt.y < rc.top || pt.y >= rc.bottom {
+                        let _ = PostMessageW(menu_hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
+                }
+            }
+        }
+    }
+    CallNextHookEx(None, code, wparam, lparam)
+}
+
+unsafe fn finish_menu(hwnd: HWND) {
+    MENU_STATE.with(|cell| {
+        if let Ok(mut b) = cell.try_borrow_mut() {
+            if let Some(st) = b.as_mut() {
+                st.done = true;
+            }
+        }
+    });
+    // Wake GetMessageW immediately when called from non-queued messages (e.g. WM_ACTIVATE)
+    let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
 }
 
 unsafe extern "system" fn menu_wndproc(
@@ -391,27 +602,70 @@ unsafe extern "system" fn menu_wndproc(
         }
         WM_ACTIVATE => {
             if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
-                MENU_STATE.with(|cell| {
-                    if let Ok(mut b) = cell.try_borrow_mut() {
-                        if let Some(st) = b.as_mut() {
-                            st.done = true;
-                        }
-                    }
+                let should_close = MENU_STATE.with(|cell| {
+                    cell.try_borrow()
+                        .ok()
+                        .and_then(|b| b.as_ref().map(|s| !s.opening))
+                        .unwrap_or(true)
                 });
+                if should_close {
+                    finish_menu(hwnd);
+                }
             }
             return LRESULT(0);
         }
         WM_KEYDOWN => {
-            if wparam.0 as u16 == VK_ESCAPE.0 {
+            let vk = wparam.0 as u16;
+            if vk == VK_ESCAPE.0 {
+                finish_menu(hwnd);
+                return LRESULT(0);
+            } else if vk == VK_DOWN.0 || vk == VK_UP.0 || vk == VK_HOME.0 || vk == VK_END.0 {
                 MENU_STATE.with(|cell| {
                     if let Ok(mut b) = cell.try_borrow_mut() {
                         if let Some(st) = b.as_mut() {
-                            st.done = true;
+                            if st.zones.is_empty() {
+                                return;
+                            }
+                            let len = st.zones.len();
+                            let next = match vk {
+                                x if x == VK_HOME.0 => 0,
+                                x if x == VK_END.0 => len - 1,
+                                x if x == VK_DOWN.0 => {
+                                    st.hovered.map(|i| (i + 1) % len).unwrap_or(0)
+                                }
+                                _ => st
+                                    .hovered
+                                    .map(|i| if i == 0 { len - 1 } else { i - 1 })
+                                    .unwrap_or(len - 1),
+                            };
+                            if st.hovered != Some(next) {
+                                st.hovered = Some(next);
+                                st.request_paint();
+                            }
                         }
                     }
                 });
+                return LRESULT(0);
+            } else if vk == VK_RETURN.0 {
+                let mut accepted = false;
+                MENU_STATE.with(|cell| {
+                    if let Ok(mut b) = cell.try_borrow_mut() {
+                        if let Some(st) = b.as_mut() {
+                            if let Some(idx) = st.hovered {
+                                if let Some(z) = st.zones.get(idx) {
+                                    st.chosen = z.action.clone();
+                                    st.done = true;
+                                    accepted = true;
+                                }
+                            }
+                        }
+                    }
+                });
+                if accepted {
+                    let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+                }
+                return LRESULT(0);
             }
-            return LRESULT(0);
         }
         WM_MOUSEMOVE => {
             let px = loword(lparam.0 as usize) as f32;
@@ -470,41 +724,36 @@ unsafe extern "system" fn menu_wndproc(
         WM_LBUTTONUP => {
             let px = loword(lparam.0 as usize) as f32;
             let py = hiword(lparam.0 as usize) as f32;
+            let mut closed = false;
             MENU_STATE.with(|cell| {
                 if let Ok(mut b) = cell.try_borrow_mut() {
                     if let Some(st) = b.as_mut() {
                         let sc = st.scale();
                         let released = st.hit_test(px / sc, py / sc);
                         let pressed = st.pressed.take();
-                        if let Some(act) = released {
-                            if pressed.as_ref() == Some(&act) {
-                                st.chosen = act;
-                                st.done = true;
+                        if let Some(idx) = released {
+                            if pressed == Some(idx) {
+                                if let Some(z) = st.zones.get(idx) {
+                                    st.chosen = z.action.clone();
+                                    st.done = true;
+                                    closed = true;
+                                }
                             }
                         }
                     }
                 }
             });
+            if closed {
+                let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+            }
             return LRESULT(0);
         }
         WM_RBUTTONUP => {
-            MENU_STATE.with(|cell| {
-                if let Ok(mut b) = cell.try_borrow_mut() {
-                    if let Some(st) = b.as_mut() {
-                        st.done = true;
-                    }
-                }
-            });
+            finish_menu(hwnd);
             return LRESULT(0);
         }
         WM_CLOSE | WM_DESTROY => {
-            MENU_STATE.with(|cell| {
-                if let Ok(mut b) = cell.try_borrow_mut() {
-                    if let Some(st) = b.as_mut() {
-                        st.done = true;
-                    }
-                }
-            });
+            finish_menu(hwnd);
             return LRESULT(0);
         }
         _ => {}
@@ -513,32 +762,29 @@ unsafe extern "system" fn menu_wndproc(
 }
 
 pub fn show_context_menu(
-    _owner_hwnd: HWND,
+    owner_hwnd: HWND,
     cfg: &Config,
     app_target: Option<&AppItem>,
+    desktop_shown: bool,
 ) -> MenuAction {
     // Prevent modal re-entrancy while another context menu pump is active
     if MENU_STATE.with(|cell| cell.try_borrow().map(|b| b.is_some()).unwrap_or(true)) {
         return MenuAction::None;
     }
-    let app_pin_info = app_target.map(|app| {
-        let lbl = if app.is_pinned {
-            "Desfijar de TinyBar"
-        } else {
-            "Fijar en TinyBar"
-        };
-        (app.icon_key.clone(), lbl, app.all_hwnds.clone())
-    });
 
-    let app_extra_h = match &app_pin_info {
-        Some((_, _, hwnds)) if !hwnds.is_empty() => 70.0_f32,
-        Some(_) => 40.0_f32,
-        None => 0.0_f32,
-    };
+    let entries = build_menu_entries(app_target, desktop_shown);
     let dip_w = MENU_W;
-    let dip_h = PAD * 2.0 + app_extra_h + 88.0;
+    let dip_h = compute_menu_height(&entries);
 
     unsafe {
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let mon = taskbar_native::monitor_rect_at(pt.x, pt.y);
+        let dpi = taskbar_native::monitor_dpi_at(pt.x, pt.y);
+        let sc = dpi / 96.0;
+        let px_w = (dip_w * sc).round() as i32;
+        let px_h = (dip_h * sc).round() as i32;
+
         let hinstance = GetModuleHandleW(None).unwrap_or_default();
         let class_name = w!("TinyGlassMenuClass");
         let wc = WNDCLASSEXW {
@@ -559,8 +805,8 @@ pub fn show_context_menu(
             WS_POPUP,
             0,
             0,
-            280,
-            300,
+            px_w.max(1),
+            px_h.max(1),
             None,
             None,
             hinstance,
@@ -569,13 +815,8 @@ pub fn show_context_menu(
             return MenuAction::None;
         };
 
-        let dpi = (GetDpiForWindow(hwnd) as f32).max(96.0);
-        let sc = dpi / 96.0;
-        let px_w = (dip_w * sc).round() as i32;
-        let px_h = (dip_h * sc).round() as i32;
-
         let dark = backdrop::is_dark_mode();
-        backdrop::apply_popup_backdrop(hwnd, cfg.material, BarMode::Floating, dark, cfg.glass_opacity);
+        backdrop::apply_backdrop(hwnd, cfg.material, BarMode::Floating, dark, cfg.glass_opacity);
 
         let Ok(d2d): windows::core::Result<ID2D1Factory> =
             D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
@@ -654,13 +895,14 @@ pub fn show_context_menu(
                 dpi,
                 cfg: cfg.clone(),
                 dark,
-                app_pin_info,
+                entries,
                 dip_w,
                 dip_h,
                 zones: Vec::new(),
                 hovered: None,
                 pressed: None,
                 tracking_mouse: false,
+                opening: true,
                 chosen: MenuAction::None,
                 done: false,
                 d2d,
@@ -673,29 +915,51 @@ pub fn show_context_menu(
             });
         });
 
-        let mut pt = POINT::default();
-        let _ = GetCursorPos(&mut pt);
-        let mon = taskbar_native::monitor_rect_at(pt.x, pt.y);
-        let margin = (10.0 * sc).round() as i32;
-        let gap = (6.0 * sc).round() as i32;
-        let x = pt
-            .x
-            .clamp(mon.left + margin, (mon.right - px_w - margin).max(mon.left + margin));
-        // Prefer above cursor; flip below cursor if near top of monitor
-        let y = if pt.y - px_h - gap >= mon.top + margin {
-            pt.y - px_h - gap
-        } else {
-            (pt.y + gap).clamp(mon.top + margin, (mon.bottom - px_h - margin).max(mon.top + margin))
-        };
+        // Anchor the menu above the bar's top edge when the click landed on TinyBar, so no part
+        // of the menu ever overlaps the taskbar; otherwise fall back to the cursor position.
+        let mut anchor_top = pt.y;
+        if !owner_hwnd.is_invalid() {
+            let mut bar_rc = RECT::default();
+            if IsWindowVisible(owner_hwnd).as_bool()
+                && GetWindowRect(owner_hwnd, &mut bar_rc).is_ok()
+                && pt.x >= bar_rc.left
+                && pt.x <= bar_rc.right
+                && pt.y >= bar_rc.top
+                && pt.y <= bar_rc.bottom
+            {
+                anchor_top = bar_rc.top;
+            }
+        }
+        let (x, y) = compute_menu_origin(pt, anchor_top, px_w, px_h, sc, mon);
 
         let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, px_w, px_h, SWP_SHOWWINDOW);
         let _ = ShowWindow(hwnd, SW_SHOW);
         taskbar_native::activate_popup(hwnd);
+        MENU_STATE.with(|cell| {
+            if let Ok(mut b) = cell.try_borrow_mut() {
+                if let Some(st) = b.as_mut() {
+                    st.opening = false;
+                }
+            }
+        });
         let _ = InvalidateRect(hwnd, None, false);
+        let _ = UpdateWindow(hwnd);
+
+        ACTIVE_MENU_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
+        let mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(menu_mouse_hook_proc), None, 0).ok();
 
         // Modal message pump until user clicks an option, presses Esc, or clicks outside
         let mut msg = MSG::default();
         loop {
+            let already_done = MENU_STATE.with(|cell| {
+                cell.try_borrow()
+                    .ok()
+                    .and_then(|b| b.as_ref().map(|s| s.done))
+                    .unwrap_or(true)
+            });
+            if already_done || !IsWindow(hwnd).as_bool() {
+                break;
+            }
             let ret = GetMessageW(&mut msg, HWND::default(), 0, 0).0;
             if ret <= 0 {
                 if ret == 0 {
@@ -703,17 +967,34 @@ pub fn show_context_menu(
                 }
                 break;
             }
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-            let finished = MENU_STATE.with(|cell| {
-                cell.try_borrow()
-                    .ok()
-                    .and_then(|b| b.as_ref().map(|s| s.done))
-                    .unwrap_or(true)
-            });
-            if finished {
+            // Extra guard: if a click hits another TinyBar window (WS_EX_NOACTIVATE), dismiss menu immediately
+            if msg.hwnd != hwnd
+                && matches!(
+                    msg.message,
+                    WM_LBUTTONDOWN
+                        | WM_RBUTTONDOWN
+                        | WM_MBUTTONDOWN
+                        | WM_NCLBUTTONDOWN
+                        | WM_NCRBUTTONDOWN
+                )
+            {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
                 break;
             }
+            let for_menu = msg.hwnd == hwnd;
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+            // Messages dispatched to TinyBar (its timers, refresh, anim) may re-raise the bar as
+            // topmost; immediately put the menu back above it so it never ends up behind the bar.
+            if !for_menu {
+                raise_if_open();
+            }
+        }
+
+        ACTIVE_MENU_HWND.store(0, Ordering::SeqCst);
+        if let Some(hook) = mouse_hook {
+            let _ = UnhookWindowsHookEx(hook);
         }
 
         let chosen = MENU_STATE.with(|cell| {
@@ -726,5 +1007,133 @@ pub fn show_context_menu(
             let _ = DestroyWindow(hwnd);
         }
         chosen
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_menu_origin_sits_clear_above_bar() {
+        let mon = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let bar_top = 1028;
+        let cursor = POINT { x: 960, y: 1050 };
+        let (x, y) = compute_menu_origin(cursor, bar_top, 286, 215, 1.0, mon);
+        assert_eq!(x, 960);
+        // Bottom edge of the menu stays above the bar's top edge.
+        assert_eq!(y + 215, bar_top - 6);
+        assert!(y >= 10);
+    }
+
+    #[test]
+    fn test_menu_origin_flips_below_cursor_near_monitor_top() {
+        let mon = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let cursor = POINT { x: 960, y: 60 };
+        let (x, y) = compute_menu_origin(cursor, 40, 286, 215, 1.0, mon);
+        assert_eq!(x, 960);
+        assert_eq!(y, 66); // cursor.y + gap
+    }
+
+    #[test]
+    fn test_menu_origin_clamps_to_monitor_margins() {
+        let mon = RECT {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1080,
+        };
+        // Near the right edge of the left monitor: menu must stay inside it.
+        let cursor = POINT { x: -5, y: 1040 };
+        let (x, y) = compute_menu_origin(cursor, 1028, 286, 215, 1.0, mon);
+        assert_eq!(x, -10 - 286);
+        assert_eq!(y, 1028 - 215 - 6);
+    }
+
+    #[test]
+    fn test_taskbar_context_menu_has_windows_options() {
+        let entries = build_menu_entries(None, false);
+        let actions: Vec<&MenuAction> = entries
+            .iter()
+            .filter_map(|e| match e {
+                MenuEntry::Item { action, .. } => Some(action),
+                MenuEntry::Separator => None,
+            })
+            .collect();
+        assert!(actions.contains(&&MenuAction::OpenTaskManager));
+        assert!(actions.contains(&&MenuAction::ShowDesktop));
+        assert!(actions.contains(&&MenuAction::OpenSettings));
+        assert!(actions.contains(&&MenuAction::OpenWindowsTaskbarSettings));
+        // Config file and Quit live in Settings, not in the bar context menu.
+        assert!(!entries.iter().any(|e| match e {
+            MenuEntry::Item { label, .. } => {
+                label.contains("config.toml") || label.contains("Salir")
+            }
+            MenuEntry::Separator => false,
+        }));
+        assert!(compute_menu_height(&entries) > 120.0);
+
+        // Explorer-style dynamic label: switches to "Mostrar ventanas abiertas" when desktop is shown.
+        let shown_entries = build_menu_entries(None, true);
+        let show_desk_label = shown_entries.iter().find_map(|e| match e {
+            MenuEntry::Item {
+                label,
+                action: MenuAction::ShowDesktop,
+                ..
+            } => Some(label.as_str()),
+            _ => None,
+        });
+        assert_eq!(show_desk_label, Some("Mostrar ventanas abiertas"));
+    }
+
+    #[test]
+    fn test_app_context_menu_has_windows_jump_actions() {
+        let app = AppItem {
+            hwnd: Some(HWND(std::ptr::dangling_mut::<c_void>())),
+            all_hwnds: vec![
+                HWND(std::ptr::dangling_mut::<c_void>()),
+                HWND(std::ptr::without_provenance_mut::<c_void>(2)),
+            ],
+            title: "Brave".into(),
+            exe_path: r"C:\Program Files\Brave\brave.exe".into(),
+            is_active: true,
+            is_pinned: false,
+            icon_key: r"path:c:\program files\brave\brave.exe".into(),
+        };
+        let entries = build_menu_entries(Some(&app), false);
+        let actions: Vec<&MenuAction> = entries
+            .iter()
+            .filter_map(|e| match e {
+                MenuEntry::Item { action, .. } => Some(action),
+                MenuEntry::Separator => None,
+            })
+            .collect();
+        assert!(actions
+            .iter()
+            .any(|a| matches!(a, MenuAction::LaunchNewWindow(_))));
+        assert!(actions.iter().any(|a| matches!(a, MenuAction::RunAsAdmin(_))));
+        assert!(actions
+            .iter()
+            .any(|a| matches!(a, MenuAction::OpenFileLocation(_))));
+        assert!(actions
+            .iter()
+            .any(|a| matches!(a, MenuAction::PinOrUnpinApp(_))));
+        assert!(actions.iter().any(|a| matches!(a, MenuAction::CloseApp(_))));
+        assert!(actions.contains(&&MenuAction::OpenTaskManager));
+        assert!(actions.contains(&&MenuAction::OpenSettings));
+        assert!(!entries.iter().any(|e| match e {
+            MenuEntry::Item { label, .. } => label.contains("Salir"),
+            MenuEntry::Separator => false,
+        }));
     }
 }

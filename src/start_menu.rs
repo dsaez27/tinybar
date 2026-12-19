@@ -1285,7 +1285,49 @@ fn save_palette_pos(pos: (i32, i32)) {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let _ = fs::write(path, format!("{},{}", pos.0, pos.1));
+    let tmp = path.with_extension("txt.tmp");
+    let content = format!("{},{}", pos.0, pos.1);
+    if fs::write(&tmp, &content).is_ok() && fs::rename(&tmp, &path).is_err() {
+        let _ = fs::write(&path, &content);
+        let _ = fs::remove_file(&tmp);
+    }
+}
+
+fn palette_collapsed_path() -> PathBuf {
+    usage_path().with_file_name("palette_collapsed.txt")
+}
+
+fn parse_collapsed_sections(text: &str) -> HashSet<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect()
+}
+
+fn serialize_collapsed_sections(sections: &HashSet<String>) -> String {
+    let mut list: Vec<&str> = sections.iter().map(String::as_str).collect();
+    list.sort_unstable();
+    list.join("\n")
+}
+
+fn load_collapsed_sections() -> HashSet<String> {
+    fs::read_to_string(palette_collapsed_path())
+        .map(|text| parse_collapsed_sections(&text))
+        .unwrap_or_default()
+}
+
+fn save_collapsed_sections(sections: &HashSet<String>) {
+    let path = palette_collapsed_path();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("txt.tmp");
+    let content = serialize_collapsed_sections(sections);
+    if fs::write(&tmp, &content).is_ok() && fs::rename(&tmp, &path).is_err() {
+        let _ = fs::write(&path, &content);
+        let _ = fs::remove_file(&tmp);
+    }
 }
 
 fn clear_palette_pos() {
@@ -1683,6 +1725,7 @@ impl StartMenuState {
         if !self.collapsed_sections.remove(&key) {
             self.collapsed_sections.insert(key);
         }
+        save_collapsed_sections(&self.collapsed_sections);
         let prev_scroll = self.scroll_row;
         let prev_sel = self.selected_idx;
         self.rebuild_items();
@@ -3739,11 +3782,13 @@ unsafe extern "system" fn start_wndproc(
                             return;
                         }
                         st.pressed = st.hit_test(dip_x, dip_y);
-                        // Arm drag only if user presses in the search header and moves >= 5px,
-                        // so a normal click focuses the search bar without showing drag cursors.
-                        if (MARGIN..=st.dip_w - MARGIN).contains(&dip_x)
-                            && (SEARCH_TOP..=SEARCH_TOP + SEARCH_H).contains(&dip_y)
-                        {
+                        // Arm drag if user presses in the top/search header or empty footer space
+                        // and moves >= 5px, so normal clicks still focus search or activate buttons.
+                        let in_header = (MARGIN..=st.dip_w - MARGIN).contains(&dip_x)
+                            && (0.0..=SEARCH_TOP + SEARCH_H).contains(&dip_y);
+                        let in_empty_footer =
+                            st.pressed.is_none() && dip_y >= st.dip_h - FOOTER_H;
+                        if in_header || in_empty_footer {
                             st.pressed = None;
                             st.actions_open = false;
                             st.pending_power = None;
@@ -4390,7 +4435,7 @@ fn ensure_initialized(
                 pinned: pinned.to_vec(),
                 pinned_count,
                 usage,
-                collapsed_sections: HashSet::new(),
+                collapsed_sections: load_collapsed_sections(),
                 items: Vec::new(),
                 rows: Vec::new(),
                 selected_idx: 0,
@@ -4822,6 +4867,18 @@ mod tests {
         assert_eq!(fold_diacritics("Árbol Ñandú"), "arbol nandu");
         assert_eq!(word_initials(&fold_diacritics("Visual Studio Code")), "vsc");
         assert_eq!(word_initials(&fold_diacritics("Windows Terminal")), "wt");
+    }
+
+    #[test]
+    fn test_collapsed_sections_roundtrip() {
+        let mut set = HashSet::new();
+        set.insert("Recientes".to_string());
+        set.insert("Aplicaciones".to_string());
+        set.insert("Inteligencia artificial".to_string());
+        let text = serialize_collapsed_sections(&set);
+        let parsed = parse_collapsed_sections(&text);
+        assert_eq!(parsed, set);
+        assert!(parse_collapsed_sections("  \n\n").is_empty());
     }
 
     #[test]

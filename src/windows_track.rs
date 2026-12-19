@@ -466,6 +466,46 @@ pub fn launch_exe(path: &str) {
     }
 }
 
+pub fn launch_exe_admin(path: &str) {
+    if path.is_empty() {
+        return;
+    }
+    let wide_path: Vec<u16> = Path::new(path)
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let verb: Vec<u16> = "runas\0".encode_utf16().collect();
+    unsafe {
+        ShellExecuteW(
+            HWND::default(),
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(wide_path.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOW,
+        );
+    }
+}
+
+pub fn open_file_location(path: &str) {
+    if path.is_empty() {
+        return;
+    }
+    let exe: Vec<u16> = "explorer.exe\0".encode_utf16().collect();
+    let arg: Vec<u16> = format!("/select,\"{}\"\0", path).encode_utf16().collect();
+    unsafe {
+        ShellExecuteW(
+            HWND::default(),
+            PCWSTR::null(),
+            PCWSTR(exe.as_ptr()),
+            PCWSTR(arg.as_ptr()),
+            PCWSTR::null(),
+            SW_SHOW,
+        );
+    }
+}
+
 /// Extracts high-res premultiplied BGRA pixels from an HWND or exe path and caches them.
 pub fn get_or_extract_icon<'a>(
     cache: &'a mut HashMap<String, Option<IconRgba>>,

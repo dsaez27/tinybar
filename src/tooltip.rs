@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::mem::size_of;
 
 use windows::core::w;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
 };
@@ -27,10 +27,11 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetSystemMetrics, IsWindowVisible,
-    RegisterClassExW, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, SM_CXSCREEN,
-    SM_CYSCREEN, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, WM_ERASEBKGND, WM_PAINT, WNDCLASSEXW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetSystemMetrics, GetWindowRect,
+    IsWindowVisible, KillTimer, RegisterClassExW, SetTimer, SetWindowPos, ShowWindow, CS_HREDRAW,
+    CS_VREDRAW, HWND_TOPMOST, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE,
+    WM_ERASEBKGND, WM_PAINT, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::backdrop;
@@ -38,6 +39,25 @@ use crate::config::{AccentPreset, BackdropMaterial, BarMode, BlurLevel};
 use crate::theme::{apply_ellipsis_trimming, palette, rgba};
 
 const TIP_H_DIP: f32 = 25.0;
+const TIMER_TIP_HIDE: usize = 1;
+/// Short grace period before hiding so crossing item edges/gaps never flickers the pill.
+const TIP_HIDE_GRACE_MS: u32 = 140;
+/// While the pointer rests on the pill itself, re-check instead of hiding.
+const TIP_HIDE_POLL_MS: u32 = 80;
+
+fn cursor_inside_tooltip(hwnd: HWND) -> bool {
+    unsafe {
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_err() {
+            return false;
+        }
+        let mut rc = RECT::default();
+        if GetWindowRect(hwnd, &mut rc).is_err() {
+            return false;
+        }
+        pt.x >= rc.left && pt.x <= rc.right && pt.y >= rc.top && pt.y <= rc.bottom
+    }
+}
 
 struct TooltipState {
     hwnd: HWND,
@@ -169,6 +189,17 @@ unsafe extern "system" fn tip_wndproc(
     match msg {
         WM_ERASEBKGND => return LRESULT(1),
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE),
+        WM_TIMER => {
+            if wparam.0 == TIMER_TIP_HIDE {
+                let _ = KillTimer(hwnd, TIMER_TIP_HIDE);
+                if cursor_inside_tooltip(hwnd) {
+                    let _ = SetTimer(hwnd, TIMER_TIP_HIDE, TIP_HIDE_POLL_MS, None);
+                } else {
+                    hide();
+                }
+                return LRESULT(0);
+            }
+        }
         WM_PAINT => {
             TIP_STATE.with(|cell| {
                 if let Ok(mut b) = cell.try_borrow_mut() {
@@ -411,6 +442,8 @@ pub fn show(
 
     if let Some((hwnd, x, y, px_w, px_h)) = show_params {
         unsafe {
+            // Cancel any pending hide from a previous hover so the pill stays up.
+            let _ = KillTimer(hwnd, TIMER_TIP_HIDE);
             let _ = SetWindowPos(
                 hwnd,
                 HWND_TOPMOST,
@@ -425,22 +458,45 @@ pub fn show(
     }
 }
 
-pub fn hide() {
-    let mut hide_hwnd: Option<HWND> = None;
+/// Schedules hiding after a short grace period. A subsequent `show` cancels it.
+///
+/// Used when the pointer leaves an icon or the bar edge so grazing a gap/padding or moving
+/// toward the tooltip doesn't dismiss it instantly.
+pub fn hide_soon() {
+    let mut timer_hwnd: Option<HWND> = None;
     TIP_STATE.with(|cell| {
         if let Ok(b) = cell.try_borrow() {
             if let Some(st) = b.as_ref() {
                 unsafe {
                     if IsWindowVisible(st.hwnd).as_bool() {
-                        hide_hwnd = Some(st.hwnd);
+                        timer_hwnd = Some(st.hwnd);
                     }
                 }
             }
         }
     });
-    if let Some(h) = hide_hwnd {
+    if let Some(h) = timer_hwnd {
         unsafe {
-            let _ = ShowWindow(h, SW_HIDE);
+            let _ = SetTimer(h, TIMER_TIP_HIDE, TIP_HIDE_GRACE_MS, None);
+        }
+    }
+}
+
+pub fn hide() {
+    let mut tip_hwnd: Option<HWND> = None;
+    TIP_STATE.with(|cell| {
+        if let Ok(b) = cell.try_borrow() {
+            if let Some(st) = b.as_ref() {
+                tip_hwnd = Some(st.hwnd);
+            }
+        }
+    });
+    if let Some(h) = tip_hwnd {
+        unsafe {
+            let _ = KillTimer(h, TIMER_TIP_HIDE);
+            if IsWindowVisible(h).as_bool() {
+                let _ = ShowWindow(h, SW_HIDE);
+            }
         }
     }
 }

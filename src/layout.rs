@@ -400,16 +400,42 @@ fn collect_nodes(
     }
 }
 
+/// Forgiving hit-test tolerance (logical px).
+///
+/// Items are 32 DIP tall inside a 40 DIP bar (4 DIP vertical padding) and separated by 2–4 DIP
+/// gaps. Expanding the hit zone keeps the hover pill/tooltip stable when the pointer grazes an
+/// item border, the bar's vertical padding, or the thin gap between adjacent items.
+const HIT_SLOP_X: f32 = 2.5;
+const HIT_SLOP_Y: f32 = 6.0;
+
 pub fn hit_test(layout: &ComputedLayout, x: f32, y: f32) -> Option<ElementKind> {
+    let mut best: Option<(ElementKind, f32)> = None;
     for item in &layout.items {
         if matches!(item.kind, ElementKind::Separator) {
             continue;
         }
-        if x >= item.x && x <= item.x + item.width && y >= item.y && y <= item.y + item.height {
-            return Some(item.kind);
+        let dx = if x < item.x {
+            item.x - x
+        } else if x > item.x + item.width {
+            x - (item.x + item.width)
+        } else {
+            0.0
+        };
+        let dy = if y < item.y {
+            item.y - y
+        } else if y > item.y + item.height {
+            y - (item.y + item.height)
+        } else {
+            0.0
+        };
+        if dx <= HIT_SLOP_X && dy <= HIT_SLOP_Y {
+            let dist = dx * dx + dy * dy;
+            if best.is_none_or(|(_, bd)| dist < bd) {
+                best = Some((item.kind, dist));
+            }
         }
     }
-    None
+    best.map(|(kind, _)| kind)
 }
 
 #[cfg(test)]
@@ -486,5 +512,49 @@ mod tests {
             .collect();
         assert_eq!(app_widths.len(), 30);
         assert!(app_widths.iter().all(|&w| (24.0..=38.0).contains(&w)));
+    }
+
+    #[test]
+    fn test_hit_test_forgiving_at_padding_and_gaps() {
+        let cfg = Config::default();
+        let apps = sample_apps(2);
+        let lay = compute_layout(&cfg, &apps, 0, &sample_sys(true, 0), 1200.0, 40.0);
+
+        let net = lay
+            .items
+            .iter()
+            .find(|i| i.kind == ElementKind::Network)
+            .expect("network item");
+        let net_cx = net.x + net.width * 0.5;
+        // Bar vertical padding (items span y=4..36): hovering the top/bottom edge still counts.
+        assert_eq!(hit_test(&lay, net_cx, 1.0), Some(ElementKind::Network));
+        assert_eq!(hit_test(&lay, net_cx, 39.0), Some(ElementKind::Network));
+
+        // 2 DIP gap between adjacent status items resolves to one of its neighbours.
+        let vol = lay
+            .items
+            .iter()
+            .find(|i| i.kind == ElementKind::Volume)
+            .expect("volume item");
+        let mid_gap_x = (vol.x + vol.width + net.x) * 0.5;
+        let gap_hit = hit_test(&lay, mid_gap_x, 20.0);
+        assert!(matches!(
+            gap_hit,
+            Some(ElementKind::Volume) | Some(ElementKind::Network)
+        ));
+
+        // The wide separator between Start and the first app stays a dead zone.
+        let start = lay
+            .items
+            .iter()
+            .find(|i| i.kind == ElementKind::Start)
+            .expect("start item");
+        let first_app = lay
+            .items
+            .iter()
+            .find(|i| matches!(i.kind, ElementKind::App(_)))
+            .expect("app item");
+        let sep_mid = (start.x + start.width + first_app.x) * 0.5;
+        assert_eq!(hit_test(&lay, sep_mid, 20.0), None);
     }
 }

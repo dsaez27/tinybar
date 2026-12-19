@@ -1,9 +1,11 @@
+use std::ffi::c_void;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
 use windows::Win32::Networking::NetworkListManager::{
@@ -18,7 +20,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    PostMessageW, SC_TASKLIST, SW_SHOW, WM_SYSCOMMAND,
+    EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetTopWindow, GetWindow,
+    GetWindowLongW, GetWindowRect, IsIconic, IsWindowVisible, PostMessageW, GWL_EXSTYLE,
+    GW_HWNDNEXT, SC_TASKLIST, SW_SHOW, WM_SYSCOMMAND, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -117,7 +122,138 @@ pub fn open_quick_settings() {
     send_key_combo(&[VK_LWIN, VK_A]);
 }
 
-/// Toggles Show Desktop / Restore Windows (Win + D).
+/// Locates the top-level desktop host window (`Progman` or the `WorkerW` that owns
+/// `SHELLDLL_DefView`), matching both standard Windows 11 24H2–26H2 and live-wallpaper hosts.
+pub fn find_desktop_host_hwnd() -> Option<HWND> {
+    unsafe {
+        let progman = FindWindowW(w!("Progman"), None).unwrap_or_default();
+        if !progman.is_invalid()
+            && FindWindowExW(progman, HWND::default(), w!("SHELLDLL_DefView"), None)
+                .map(|h| !h.is_invalid())
+                .unwrap_or(false)
+        {
+            return Some(progman);
+        }
+
+        unsafe extern "system" fn enum_desktop_host(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let out = &mut *(lparam.0 as *mut HWND);
+            if FindWindowExW(hwnd, HWND::default(), w!("SHELLDLL_DefView"), None)
+                .map(|h| !h.is_invalid())
+                .unwrap_or(false)
+            {
+                *out = hwnd;
+                return BOOL(0);
+            }
+            BOOL(1)
+        }
+
+        let mut host = HWND::default();
+        let _ = EnumWindows(Some(enum_desktop_host), LPARAM(&mut host as *mut HWND as isize));
+        if !host.is_invalid() {
+            return Some(host);
+        }
+        if !progman.is_invalid() {
+            Some(progman)
+        } else {
+            None
+        }
+    }
+}
+
+unsafe fn is_normal_app_window_for_desktop_check(hwnd: HWND) -> bool {
+    if !IsWindowVisible(hwnd).as_bool() {
+        return false;
+    }
+    let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+    if (ex & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_TOPMOST.0)) != 0 {
+        return false;
+    }
+    let mut cloaked: u32 = 0;
+    if DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_CLOAKED,
+        &mut cloaked as *mut u32 as *mut c_void,
+        size_of::<u32>() as u32,
+    )
+    .is_ok()
+        && cloaked != 0
+    {
+        return false;
+    }
+    let mut cls_buf = [0u16; 64];
+    let clen = GetClassNameW(hwnd, &mut cls_buf);
+    if clen > 0 {
+        let cls = String::from_utf16_lossy(&cls_buf[..clen as usize]);
+        if matches!(
+            cls.as_str(),
+            "Progman"
+                | "WorkerW"
+                | "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "Windows.UI.Core.CoreWindow"
+                | "TinyBarWindowClass"
+                | "TinyStartMenuClass"
+                | "TinyStartPaletteClass"
+                | "TinySettingsWindowClass"
+                | "TinyQuickSettingsClass"
+                | "TinyCalendarClass"
+                | "TinyTrayFlyoutClass"
+                | "TinyGlassMenuClass"
+                | "TinyPreviewClass"
+                | "TinyPeekWindowClass"
+                | "TinyTooltipClass"
+        ) {
+            return false;
+        }
+    }
+    if !IsIconic(hwnd).as_bool() {
+        let mut rc = RECT::default();
+        if GetWindowRect(hwnd, &mut rc).is_err()
+            || (rc.right - rc.left) < 40
+            || (rc.bottom - rc.top) < 40
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Returns `true` when Windows Explorer is currently in "Show Desktop" mode: the desktop host
+/// sits above every non-minimized normal app window in Z-order and at least one app window exists
+/// that toggling Show Desktop will restore (matches Explorer's "Mostrar ventanas abiertas" state).
+pub fn is_desktop_shown() -> bool {
+    let Some(desktop_host) = find_desktop_host_hwnd() else {
+        return false;
+    };
+    unsafe {
+        let Ok(mut cur) = GetTopWindow(HWND::default()) else {
+            return false;
+        };
+        let mut reached_desktop = false;
+        let mut has_restorable_app = false;
+        let mut guard = 0usize;
+        while !cur.is_invalid() && guard < 1024 {
+            guard += 1;
+            if cur == desktop_host {
+                reached_desktop = true;
+            } else if is_normal_app_window_for_desktop_check(cur) {
+                let iconic = IsIconic(cur).as_bool();
+                if !reached_desktop && !iconic {
+                    // At least one normal app window is visible above the desktop.
+                    return false;
+                }
+                has_restorable_app = true;
+            }
+            match GetWindow(cur, GW_HWNDNEXT) {
+                Ok(next) if !next.is_invalid() => cur = next,
+                _ => break,
+            }
+        }
+        reached_desktop && has_restorable_app
+    }
+}
+
+/// Toggles Show Desktop / Restore Windows (Win + D), matching Windows Explorer's Show Desktop button.
 pub fn show_desktop() {
     send_key_combo(&[VK_LWIN, VK_D]);
 }
