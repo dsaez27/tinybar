@@ -45,8 +45,8 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, ReleaseCapture, SendInput, SetCapture, SetFocus, TrackMouseEvent, INPUT,
     INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK,
-    VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN,
-    VK_TAB, VK_UP,
+    VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LBUTTON, VK_LWIN, VK_MBUTTON, VK_MENU,
+    VK_NEXT, VK_PRIOR, VK_RBUTTON, VK_RETURN, VK_RWIN, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{
     BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, IShellLinkW,
@@ -55,21 +55,26 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos,
-    GetForegroundWindow, GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId,
-    IsWindowVisible,
-    KillTimer, LoadCursorW, RegisterClassExW, SetCursor, SetForegroundWindow, SetTimer,
-    SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST,
-    IDC_ARROW, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, SM_CXSCREEN,
-    SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    SW_SHOW, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW,
-    SW_HIDE, WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    BringWindowToTop, CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId,
+    IsWindowVisible, KillTimer, LoadCursorW, PostMessageW, RegisterClassExW, SetCursor,
+    SetForegroundWindow, SetTimer, SetWindowPos, SetWindowsHookExW, ShowWindow,
+    SystemParametersInfoW, UnhookWindowsHookEx, CS_HREDRAW, CS_VREDRAW, HHOOK, HWND_TOPMOST,
+    IDC_ARROW, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, MSLLHOOKSTRUCT,
+    SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SPI_GETACTIVEWINDOWTRACKING, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, WA_INACTIVE,
+    WH_MOUSE_LL, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER,
+    WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::backdrop;
-use crate::config::{AccentPreset, BackdropMaterial, BarMode, Config, PalettePosition, PinnedApp};
+use crate::config::{
+    AccentPreset, BackdropMaterial, BarMode, Config, PalettePosition, PaletteSectionsConfig,
+    PinnedApp,
+};
 use crate::icons::extract_icon_from_path;
 use crate::system_info::open_uri;
 use crate::theme::palette;
@@ -82,6 +87,7 @@ const MENU_W: f32 = 760.0;
 const MENU_H: f32 = 560.0;
 const MIN_MENU_W: f32 = 540.0;
 const MIN_MENU_H: f32 = 380.0;
+const MIN_AUTO_MENU_H: f32 = 204.0;
 const RESIZE_BORDER_DIP: f32 = 8.0;
 const RESIZE_CORNER_DIP: f32 = 16.0;
 // 2026/27 visual guide tokens (theme.rs): 20px page margin, 4px spacing grid,
@@ -491,20 +497,124 @@ fn execute_deferred_op(op: DeferredStartOp) {
     }
 }
 
-unsafe fn hide_start_window(hwnd: HWND, record_deactivate: bool) {
-    let _ = KillTimer(hwnd, TIMER_START_ANIM);
+static ACTIVE_START_HWND: AtomicIsize = AtomicIsize::new(0);
+static START_MOUSE_HOOK: AtomicIsize = AtomicIsize::new(0);
+const WM_XBUTTONDOWN: u32 = 0x020B;
+
+/// Global low-level mouse hook active ONLY while the Command Palette is visible.
+/// When Windows ActiveWindowTracking (hover-to-focus) is enabled, moving the cursor
+/// outside the palette already deactivates it, so a subsequent click outside does not
+/// fire another `WA_INACTIVE`. This hook posts `WM_CLOSE` on any click outside its rect.
+unsafe extern "system" fn start_mouse_hook_proc(
+    code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if code >= 0 {
+        let msg = wparam.0 as u32;
+        if matches!(
+            msg,
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
+        ) {
+            let raw = ACTIVE_START_HWND.load(Ordering::Relaxed);
+            if raw != 0 && lparam.0 != 0 {
+                let start_hwnd = HWND(raw as *mut std::ffi::c_void);
+                let ms = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+                let mut rc = RECT::default();
+                if GetWindowRect(start_hwnd, &mut rc).is_ok() {
+                    let pt = ms.pt;
+                    if pt.x < rc.left || pt.x >= rc.right || pt.y < rc.top || pt.y >= rc.bottom {
+                        let _ = PostMessageW(start_hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
+                }
+            }
+        }
+    }
+    CallNextHookEx(None, code, wparam, lparam)
+}
+
+unsafe fn install_start_mouse_hook(hwnd: HWND) {
+    ACTIVE_START_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
+    if START_MOUSE_HOOK.load(Ordering::Relaxed) == 0 {
+        if let Ok(hook) = SetWindowsHookExW(WH_MOUSE_LL, Some(start_mouse_hook_proc), None, 0) {
+            START_MOUSE_HOOK.store(hook.0 as isize, Ordering::SeqCst);
+        }
+    }
+}
+
+unsafe fn uninstall_start_mouse_hook() {
+    ACTIVE_START_HWND.store(0, Ordering::SeqCst);
+    let raw = START_MOUSE_HOOK.swap(0, Ordering::SeqCst);
+    if raw != 0 {
+        let _ = UnhookWindowsHookEx(HHOOK(raw as *mut std::ffi::c_void));
+    }
+}
+
+unsafe fn sync_auto_height_if_visible(hwnd: HWND) {
+    let mut resize_op: Option<(i32, i32, i32, i32)> = None;
     START_STATE.with(|cell| {
         if let Ok(mut b) = cell.try_borrow_mut() {
             if let Some(st) = b.as_mut() {
+                if !IsWindowVisible(hwnd).as_bool() || st.resizing.is_some() {
+                    return;
+                }
+                let sc = st.scale();
+                let mon = crate::taskbar_native::monitor_rect_at(
+                    st.target_x + st.px_w as i32 / 2,
+                    st.target_y + st.px_h as i32 / 2,
+                );
+                let mh = (mon.bottom - mon.top).max(240);
+                let max_dip_h = (mh as f32 / sc - 24.0).max(MIN_MENU_H);
+                let target_dip_h = st.compute_auto_dip_h(max_dip_h);
+                let new_px_h = (target_dip_h * sc).round().max(1.0) as u32;
+                if new_px_h != st.px_h {
+                    st.dip_h = target_dip_h;
+                    st.px_h = new_px_h;
+                    let _ = st.rt.Resize(&D2D_SIZE_U {
+                        width: st.px_w,
+                        height: st.px_h,
+                    });
+                    st.clamp_scroll();
+                    st.request_paint();
+                    resize_op = Some((st.target_x, st.target_y, st.px_w as i32, st.px_h as i32));
+                }
+            }
+        }
+    });
+    if let Some((x, y, w, h)) = resize_op {
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            x,
+            y,
+            w,
+            h,
+            SWP_NOACTIVATE | SWP_NOZORDER,
+        );
+    }
+}
+
+unsafe fn hide_start_window(hwnd: HWND, record_deactivate: bool) {
+    uninstall_start_mouse_hook();
+    let _ = KillTimer(hwnd, TIMER_START_ANIM);
+    let mut had_capture = false;
+    START_STATE.with(|cell| {
+        if let Ok(mut b) = cell.try_borrow_mut() {
+            if let Some(st) = b.as_mut() {
+                had_capture = st.dragging || st.resizing.is_some();
                 st.programmatic_hide = true;
                 st.finish_resize_or_drag();
                 st.drag_armed = false;
                 st.dragging = false;
                 st.resizing = None;
+                st.resize_moved = false;
                 st.anim_running = false;
             }
         }
     });
+    if had_capture {
+        let _ = ReleaseCapture();
+    }
     let _ = ShowWindow(hwnd, SW_HIDE);
     START_STATE.with(|cell| {
         if let Ok(mut b) = cell.try_borrow_mut() {
@@ -647,6 +757,7 @@ struct StartMenuState {
     ui_scale: f32,
     dip_w: f32,
     dip_h: f32,
+    preferred_dip_h: f32,
     px_w: u32,
     px_h: u32,
     material: BackdropMaterial,
@@ -667,6 +778,7 @@ struct StartMenuState {
     pinned_count: usize,
     usage: HashMap<String, u32>,
     collapsed_sections: HashSet<String>,
+    sections: PaletteSectionsConfig,
     items: Vec<PaletteItem>,
     rows: Vec<Row>,
     selected_idx: usize,
@@ -697,6 +809,7 @@ struct StartMenuState {
     drag_off_x: i32,
     drag_off_y: i32,
     resizing: Option<ResizeEdge>,
+    resize_moved: bool,
     resize_start_cur: (i32, i32),
     resize_start_rect: (i32, i32, i32, i32),
     opening: bool,
@@ -1524,7 +1637,7 @@ impl StartMenuState {
     }
 
     fn action_panel_width(&self) -> f32 {
-        ACTION_PANEL_W.min((self.dip_w - MARGIN * 2.0 - 220.0).max(200.0))
+        ACTION_PANEL_W.min((self.dip_w * 0.42).max(190.0))
     }
 
     fn actions_width(&self) -> f32 {
@@ -1547,11 +1660,19 @@ impl StartMenuState {
 
     fn actions_rect(&self) -> D2D_RECT_F {
         let right = self.dip_w - MARGIN;
+        let max_bottom = self.dip_h - FOOTER_H - LIST_BOTTOM_INSET;
+        let bottom = if self.actions.is_empty() {
+            max_bottom
+        } else {
+            let needed_h =
+                42.0 + (self.actions.len().saturating_sub(1) as f32) * ACTION_STEP + ACTION_ROW_H + 10.0;
+            (LIST_TOP + needed_h).min(max_bottom)
+        };
         D2D_RECT_F {
             left: right - self.action_panel_width(),
             top: LIST_TOP,
             right,
-            bottom: self.dip_h - FOOTER_H - LIST_BOTTOM_INSET,
+            bottom,
         }
     }
 
@@ -1574,12 +1695,39 @@ impl StartMenuState {
         }
     }
 
+    /// Computes the automatic height (in DIPs) needed to fit the current sections/rows,
+    /// shrinking cleanly when sections are empty, hidden, or collapsed, while never
+    /// exceeding `preferred_dip_h` (or `max_dip_h` for the monitor).
+    fn compute_auto_dip_h(&self, max_dip_h: f32) -> f32 {
+        let list_needed = if self.rows.is_empty() {
+            52.0
+        } else {
+            self.rows.iter().map(Self::row_height).sum::<f32>() + 4.0
+        };
+        let list_needed = if self.actions_open && !self.actions.is_empty() {
+            let actions_h = 42.0
+                + (self.actions.len().saturating_sub(1) as f32) * ACTION_STEP
+                + ACTION_ROW_H
+                + 10.0;
+            list_needed.max(actions_h)
+        } else {
+            list_needed
+        };
+        let cap_h = self.preferred_dip_h.clamp(MIN_MENU_H, max_dip_h.max(MIN_MENU_H));
+        (LIST_TOP + list_needed + LIST_BOTTOM_INSET + FOOTER_H).clamp(MIN_AUTO_MENU_H, cap_h)
+    }
+
     fn finish_resize_or_drag(&mut self) {
         if let Some(edge) = self.resizing.take() {
-            save_palette_size((self.dip_w, self.dip_h));
-            if self.custom_pos.is_some() || edge.moves_left() || edge.moves_top() {
-                self.custom_pos = Some((self.target_x, self.target_y));
-                save_palette_pos((self.target_x, self.target_y));
+            let moved = self.resize_moved;
+            self.resize_moved = false;
+            if moved {
+                self.preferred_dip_h = self.dip_h.max(MIN_MENU_H);
+                save_palette_size((self.dip_w, self.preferred_dip_h));
+                if self.custom_pos.is_some() || edge.moves_left() || edge.moves_top() {
+                    self.custom_pos = Some((self.target_x, self.target_y));
+                    save_palette_pos((self.target_x, self.target_y));
+                }
             }
         } else if self.dragging {
             self.dragging = false;
@@ -1760,64 +1908,74 @@ impl StartMenuState {
 
         if q.is_empty() {
             // Fijadas (siempre primero para feedback inmediato al fijar)
-            if self.pinned_count > 0 {
+            if self.sections.pinned && self.pinned_count > 0 {
                 let pinned: Vec<PaletteItem> =
                     (0..self.pinned_count).map(|i| self.app_item(i)).collect();
                 self.push_section("Fijadas", &pinned, &mut seen);
             }
 
             // Recientes (por uso)
-            let mut recent: Vec<usize> = (0..self.all_apps.len())
-                .filter(|&i| self.usage.get(&self.all_apps[i].path).copied().unwrap_or(0) > 0)
-                .collect();
-            recent.sort_by_key(|&i| {
-                std::cmp::Reverse(self.usage.get(&self.all_apps[i].path).copied().unwrap_or(0))
-            });
-            recent.truncate(5);
-            let recent_items: Vec<PaletteItem> = recent.iter().map(|&i| self.app_item(i)).collect();
-            self.push_section("Recientes", &recent_items, &mut seen);
+            if self.sections.recent {
+                let mut recent: Vec<usize> = (0..self.all_apps.len())
+                    .filter(|&i| self.usage.get(&self.all_apps[i].path).copied().unwrap_or(0) > 0)
+                    .collect();
+                recent.sort_by_key(|&i| {
+                    std::cmp::Reverse(self.usage.get(&self.all_apps[i].path).copied().unwrap_or(0))
+                });
+                recent.truncate(5);
+                let recent_items: Vec<PaletteItem> = recent.iter().map(|&i| self.app_item(i)).collect();
+                self.push_section("Recientes", &recent_items, &mut seen);
+            }
 
             // Aplicaciones (preview: up to 12 non-pinned/non-recent apps so the section
             // never disappears even when 12+ apps are pinned or in Recents)
-            let preview: Vec<PaletteItem> = (0..self.all_apps.len())
-                .filter(|&i| !seen.contains(&self.all_apps[i].path))
-                .take(12)
-                .map(|i| self.app_item(i))
-                .collect();
-            self.push_section("Aplicaciones", &preview, &mut seen);
+            if self.sections.apps {
+                let preview: Vec<PaletteItem> = (0..self.all_apps.len())
+                    .filter(|&i| !seen.contains(&self.all_apps[i].path))
+                    .take(12)
+                    .map(|i| self.app_item(i))
+                    .collect();
+                self.push_section("Aplicaciones", &preview, &mut seen);
+            }
 
             // IA
-            let ai_items: Vec<PaletteItem> = AiProvider::all()
-                .iter()
-                .map(|&p| PaletteItem {
-                    kind: ItemKind::Ai(p),
-                    title: format!("Preguntar a {}", p.name()),
-                    subtitle: format!("Abrir {} en el navegador", p.name()),
-                })
-                .collect();
-            self.push_section("Inteligencia artificial", &ai_items, &mut seen);
+            if self.sections.ai {
+                let ai_items: Vec<PaletteItem> = AiProvider::all()
+                    .iter()
+                    .map(|&p| PaletteItem {
+                        kind: ItemKind::Ai(p),
+                        title: format!("Preguntar a {}", p.name()),
+                        subtitle: format!("Abrir {} en el navegador", p.name()),
+                    })
+                    .collect();
+                self.push_section("Inteligencia artificial", &ai_items, &mut seen);
+            }
 
             // Comandos del sistema
-            let cmds: Vec<PaletteItem> = [
-                FooterBtn::Settings,
-                FooterBtn::Lock,
-                FooterBtn::Sleep,
-                FooterBtn::Restart,
-                FooterBtn::Shutdown,
-            ]
-            .iter()
-            .map(|&b| PaletteItem {
-                kind: ItemKind::Command(b),
-                title: b.label().to_string(),
-                subtitle: b.subtitle().to_string(),
-            })
-            .collect();
-            self.push_section("Comandos del sistema", &cmds, &mut seen);
+            if self.sections.commands {
+                let cmds: Vec<PaletteItem> = [
+                    FooterBtn::Settings,
+                    FooterBtn::Lock,
+                    FooterBtn::Sleep,
+                    FooterBtn::Restart,
+                    FooterBtn::Shutdown,
+                ]
+                .iter()
+                .map(|&b| PaletteItem {
+                    kind: ItemKind::Command(b),
+                    title: b.label().to_string(),
+                    subtitle: b.subtitle().to_string(),
+                })
+                .collect();
+                self.push_section("Comandos del sistema", &cmds, &mut seen);
+            }
 
             // Más aplicaciones (the rest, after the preview above)
-            let all: Vec<PaletteItem> =
-                (0..self.all_apps.len()).map(|i| self.app_item(i)).collect();
-            self.push_section("Más aplicaciones", &all, &mut seen);
+            if self.sections.more_apps {
+                let all: Vec<PaletteItem> =
+                    (0..self.all_apps.len()).map(|i| self.app_item(i)).collect();
+                self.push_section("Más aplicaciones", &all, &mut seen);
+            }
         } else {
             // Calculadora (incluye azúcar `19% de 250`, `250 + 19%`, `250 - 19%`)
             if let Some(calc) = eval_math_expr(&self.query) {
@@ -2247,7 +2405,8 @@ impl StartMenuState {
                     let max_dip_w = (mw as f32 / sc - 24.0).max(MIN_MENU_W);
                     let max_dip_h = (mh as f32 / sc - 24.0).max(MIN_MENU_H);
                     self.dip_w = MENU_W.clamp(MIN_MENU_W, max_dip_w);
-                    self.dip_h = MENU_H.clamp(MIN_MENU_H, max_dip_h);
+                    self.preferred_dip_h = MENU_H.clamp(MIN_MENU_H, max_dip_h);
+                    self.dip_h = self.compute_auto_dip_h(max_dip_h);
                     let px_w = (self.dip_w * sc).round() as i32;
                     let px_h = (self.dip_h * sc).round() as i32;
                     let lift = (24.0 * sc).round() as i32;
@@ -2538,6 +2697,23 @@ impl StartMenuState {
                     None,
                 );
             }
+            // Subtle bottom-right resize grip indicator so users know the menu is resizable
+            for i in 0..3 {
+                let d = 5.0 + i as f32 * 4.0;
+                self.rt.DrawLine(
+                    D2D_POINT_2F {
+                        x: w - d - 3.0,
+                        y: h - 4.0,
+                    },
+                    D2D_POINT_2F {
+                        x: w - 4.0,
+                        y: h - d - 3.0,
+                    },
+                    &border_brush,
+                    1.2,
+                    None,
+                );
+            }
 
             // 1. Search bar pill (2026/27: page margin, 48px tall, RADIUS_LG)
             let search_rect = D2D_RECT_F {
@@ -2642,10 +2818,15 @@ impl StartMenuState {
             // 2. Palette list
             let lr = self.list_rect();
             if self.rows.is_empty() {
+                let empty_msg = if self.query.trim().is_empty() {
+                    "No hay secciones visibles. Actívalas en Configuración → Módulos."
+                } else {
+                    "Sin resultados para esta búsqueda"
+                };
                 draw_text(
                     &self.rt,
                     &self.search_fmt,
-                    "Sin resultados para esta búsqueda",
+                    empty_msg,
                     D2D_RECT_F {
                         left: lr.left + crate::theme::SPACE_LG,
                         top: lr.top + crate::theme::SPACE_MD,
@@ -3201,7 +3382,7 @@ impl StartMenuState {
             } else if self.pending_power.is_some() {
                 "Enter de nuevo para confirmar".to_string()
             } else {
-                "↑↓ navegar · Enter abrir · Ctrl+clic admin · Tab acciones · Esc cerrar".to_string()
+                "↑↓ · Enter · Alt+Enter admin · Tab acciones · Esc".to_string()
             };
             let center_brush = if self.status.is_some() || self.pending_power.is_some() {
                 &accent_brush
@@ -3370,6 +3551,31 @@ unsafe extern "system" fn start_wndproc(
         WM_ACTIVATE => {
             let active = (wparam.0 & 0xFFFF) as u32;
             if active == WA_INACTIVE {
+                // If Windows "Activate a window by hovering over it" (ActiveWindowTracking) is ON,
+                // moving the mouse off the Command Palette fires WA_INACTIVE with no click and no
+                // task-switch shortcut. Ignore that hover-only deactivation so it stays open until
+                // the user clicks outside, presses Esc/Win/Alt+Tab, or launches an item.
+                let mut tracking_on: i32 = 0;
+                let hover_tracking = SystemParametersInfoW(
+                    SPI_GETACTIVEWINDOWTRACKING,
+                    0,
+                    Some(&mut tracking_on as *mut i32 as *mut std::ffi::c_void),
+                    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+                )
+                .is_ok()
+                    && tracking_on != 0;
+                if hover_tracking {
+                    let btn_down = (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0
+                        || (GetAsyncKeyState(VK_RBUTTON.0 as i32) as u16 & 0x8000) != 0
+                        || (GetAsyncKeyState(VK_MBUTTON.0 as i32) as u16 & 0x8000) != 0;
+                    let switcher_down = (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0
+                        || (GetAsyncKeyState(VK_LWIN.0 as i32) as u16 & 0x8000) != 0
+                        || (GetAsyncKeyState(VK_RWIN.0 as i32) as u16 & 0x8000) != 0;
+                    let fg_is_other_click = btn_down || switcher_down;
+                    if !fg_is_other_click {
+                        return LRESULT(0);
+                    }
+                }
                 let mut had_capture = false;
                 let should_hide = START_STATE.with(|cell| {
                     if let Ok(mut b) = cell.try_borrow_mut() {
@@ -3481,6 +3687,27 @@ unsafe extern "system" fn start_wndproc(
             }
             return LRESULT(0);
         }
+        WM_SIZE => {
+            let nw = (lparam.0 & 0xFFFF) as u32;
+            let nh = ((lparam.0 >> 16) & 0xFFFF) as u32;
+            if nw > 0 && nh > 0 {
+                START_STATE.with(|cell| {
+                    if let Ok(mut b) = cell.try_borrow_mut() {
+                        if let Some(st) = b.as_mut() {
+                            if st.px_w != nw || st.px_h != nh {
+                                st.px_w = nw;
+                                st.px_h = nh;
+                                let _ = st.rt.Resize(&D2D_SIZE_U {
+                                    width: nw,
+                                    height: nh,
+                                });
+                            }
+                        }
+                    }
+                });
+            }
+            return LRESULT(0);
+        }
         WM_DPICHANGED => {
             let new_dpi = (wparam.0 & 0xFFFF) as u32;
             let suggested = if lparam.0 != 0 {
@@ -3505,13 +3732,13 @@ unsafe extern "system" fn start_wndproc(
                             let px_h = (st.dip_h * sc).round().max(1.0) as u32;
                             st.px_w = px_w;
                             st.px_h = px_h;
-                            st.rt.SetDpi(new_dpi as f32, new_dpi as f32);
+                            st.rt.SetDpi(new_dpi as f32 * st.ui_scale, new_dpi as f32 * st.ui_scale);
                             let _ = st.rt.Resize(&D2D_SIZE_U {
                                 width: px_w,
                                 height: px_h,
                             });
                             if let Some(rc) = suggested {
-                                if !st.anim_running {
+                                if !st.anim_running && st.resizing.is_none() {
                                     st.target_x = rc.left;
                                     st.target_y = rc.top;
                                 }
@@ -3525,13 +3752,22 @@ unsafe extern "system" fn start_wndproc(
                                     st.resize_start_cur = (cur.x, cur.y);
                                 }
                             }
+                            st.clamp_scroll();
                             resize_dims = Some((st.target_x, st.target_y, px_w as i32, px_h as i32));
                         }
                     }
                 }
             });
             if let Some((tx, ty, pw, ph)) = resize_dims {
-                let _ = SetWindowPos(hwnd, HWND_TOPMOST, tx, ty, pw, ph, SWP_NOACTIVATE);
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    tx,
+                    ty,
+                    pw,
+                    ph,
+                    SWP_NOACTIVATE | SWP_NOZORDER,
+                );
                 let _ = InvalidateRect(hwnd, None, false);
             }
             return LRESULT(0);
@@ -3555,6 +3791,16 @@ unsafe extern "system" fn start_wndproc(
                             };
                             let _ = TrackMouseEvent(&mut tme);
                             st.tracking_mouse = true;
+                        }
+                        let lbtn_down = (wparam.0 & 0x0001) != 0;
+                        if !lbtn_down && (st.resizing.is_some() || st.dragging || st.drag_armed) {
+                            let release = st.resizing.is_some() || st.dragging;
+                            st.drag_armed = false;
+                            if release {
+                                st.finish_resize_or_drag();
+                                // Drop borrow before ReleaseCapture below
+                                began_drag = false;
+                            }
                         }
                         if let Some(edge) = st.resizing {
                             let mut cur = POINT::default();
@@ -3587,27 +3833,18 @@ unsafe extern "system" fn start_wndproc(
                                 || nw as u32 != st.px_w
                                 || nh as u32 != st.px_h
                             {
+                                st.resize_moved = true;
                                 st.target_x = nx;
                                 st.target_y = ny;
                                 st.px_w = nw.max(1) as u32;
                                 st.px_h = nh.max(1) as u32;
                                 st.dip_w = nw as f32 / sc;
                                 st.dip_h = nh as f32 / sc;
+                                st.preferred_dip_h = st.dip_h.max(MIN_MENU_H);
                                 st.clamp_scroll();
-                                let _ = st.rt.Resize(&D2D_SIZE_U {
-                                    width: st.px_w,
-                                    height: st.px_h,
-                                });
                                 pending_resize = Some((nx, ny, nw, nh));
                             }
                             return;
-                        }
-                        let lbtn_down = (wparam.0 & 0x0001) != 0;
-                        if !lbtn_down {
-                            st.drag_armed = false;
-                            if st.dragging || st.resizing.is_some() {
-                                st.finish_resize_or_drag();
-                            }
                         }
                         if st.drag_armed && !st.dragging {
                             let mut cur = POINT::default();
@@ -3666,7 +3903,15 @@ unsafe extern "system" fn start_wndproc(
                 let _ = SetCursor(LoadCursorW(None, IDC_SIZEALL).unwrap_or_default());
             }
             if let Some((nx, ny, nw, nh)) = pending_resize {
-                let _ = SetWindowPos(hwnd, HWND_TOPMOST, nx, ny, nw, nh, SWP_NOACTIVATE);
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    nx,
+                    ny,
+                    nw,
+                    nh,
+                    SWP_NOACTIVATE | SWP_NOZORDER,
+                );
                 let _ = InvalidateRect(hwnd, None, false);
             } else if let Some((nx, ny)) = pending_move {
                 let _ = SetWindowPos(
@@ -3676,7 +3921,7 @@ unsafe extern "system" fn start_wndproc(
                     ny,
                     0,
                     0,
-                    SWP_NOSIZE | SWP_NOACTIVATE,
+                    SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
                 );
             }
             return LRESULT(0);
@@ -3765,6 +4010,7 @@ unsafe extern "system" fn start_wndproc(
                                 (st.target_x, st.target_y, st.px_w as i32, st.px_h as i32)
                             };
                             st.resizing = Some(edge);
+                            st.resize_moved = false;
                             st.resize_start_cur = (cur.x, cur.y);
                             st.resize_start_rect = start_rect;
                             st.target_x = start_rect.0;
@@ -3782,13 +4028,15 @@ unsafe extern "system" fn start_wndproc(
                             return;
                         }
                         st.pressed = st.hit_test(dip_x, dip_y);
-                        // Arm drag if user presses in the top/search header or empty footer space
-                        // and moves >= 5px, so normal clicks still focus search or activate buttons.
-                        let in_header = (MARGIN..=st.dip_w - MARGIN).contains(&dip_x)
-                            && (0.0..=SEARCH_TOP + SEARCH_H).contains(&dip_y);
+                        // Arm drag from top chrome strip, outer margins, or empty footer space
+                        // so normal clicks inside the search input never trigger accidental drags.
+                        let in_top_chrome = (0.0..SEARCH_TOP).contains(&dip_y);
+                        let in_search_margins =
+                            (SEARCH_TOP..=SEARCH_TOP + SEARCH_H).contains(&dip_y)
+                                && (dip_x < MARGIN || dip_x > st.dip_w - MARGIN);
                         let in_empty_footer =
                             st.pressed.is_none() && dip_y >= st.dip_h - FOOTER_H;
-                        if in_header || in_empty_footer {
+                        if in_top_chrome || in_search_margins || in_empty_footer {
                             st.pressed = None;
                             st.actions_open = false;
                             st.pending_power = None;
@@ -3940,7 +4188,9 @@ unsafe extern "system" fn start_wndproc(
             } else if let Some(btn) = footer_act {
                 hide_start_window(hwnd, false);
                 run_power_action(btn);
+                return LRESULT(0);
             }
+            sync_auto_height_if_visible(hwnd);
             return LRESULT(0);
         }
         WM_RBUTTONUP => {
@@ -3965,6 +4215,7 @@ unsafe extern "system" fn start_wndproc(
                     }
                 }
             });
+            sync_auto_height_if_visible(hwnd);
             return LRESULT(0);
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
@@ -4114,10 +4365,12 @@ unsafe extern "system" fn start_wndproc(
                             st.move_selection(-1);
                             st.request_paint();
                         } else if vk == VK_NEXT.0 {
-                            st.move_selection(8);
+                            let step = ((st.list_height() / ROW_H).floor() as i32 - 1).max(1);
+                            st.move_selection(step);
                             st.request_paint();
                         } else if vk == VK_PRIOR.0 {
-                            st.move_selection(-8);
+                            let step = ((st.list_height() / ROW_H).floor() as i32 - 1).max(1);
+                            st.move_selection(-step);
                             st.request_paint();
                         } else if vk == VK_HOME.0 {
                             st.move_selection(-(st.items.len() as i32));
@@ -4197,7 +4450,9 @@ unsafe extern "system" fn start_wndproc(
                 execute_deferred_op(op);
             } else if close_now {
                 hide_start_window(hwnd, false);
+                return LRESULT(0);
             }
+            sync_auto_height_if_visible(hwnd);
             return LRESULT(0);
         }
         WM_SYSCHAR => {
@@ -4223,8 +4478,17 @@ unsafe extern "system" fn start_wndproc(
                             }
                         }
                     });
+                    sync_auto_height_if_visible(hwnd);
                 }
             }
+            return LRESULT(0);
+        }
+        WM_CLOSE => {
+            hide_start_window(hwnd, true);
+            return LRESULT(0);
+        }
+        WM_DESTROY => {
+            uninstall_start_mouse_hook();
             return LRESULT(0);
         }
         _ => {}
@@ -4360,6 +4624,7 @@ fn ensure_initialized(
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             DWRITE_WORD_WRAPPING_NO_WRAP
         );
+        crate::theme::apply_ellipsis_trimming(&dwrite, &header_fmt);
         let search_fmt = text_fmt!(
             w!("Segoe UI Variable Text"),
             DWRITE_FONT_WEIGHT_NORMAL,
@@ -4416,6 +4681,7 @@ fn ensure_initialized(
                 ui_scale: 1.0,
                 dip_w: init_dip_w,
                 dip_h: init_dip_h,
+                preferred_dip_h: init_dip_h,
                 px_w,
                 px_h,
                 material,
@@ -4436,6 +4702,7 @@ fn ensure_initialized(
                 pinned_count,
                 usage,
                 collapsed_sections: load_collapsed_sections(),
+                sections: Config::load().palette_sections,
                 items: Vec::new(),
                 rows: Vec::new(),
                 selected_idx: 0,
@@ -4466,6 +4733,7 @@ fn ensure_initialized(
                 drag_off_x: 0,
                 drag_off_y: 0,
                 resizing: None,
+                resize_moved: false,
                 resize_start_cur: (0, 0),
                 resize_start_rect: (0, 0, px_w as i32, px_h as i32),
                 opening: false,
@@ -4517,6 +4785,30 @@ pub fn is_open() -> bool {
         }
         false
     })
+}
+
+pub fn sync_sections(sections: PaletteSectionsConfig) {
+    let mut visible_hwnd: Option<HWND> = None;
+    START_STATE.with(|cell| {
+        if let Ok(mut b) = cell.try_borrow_mut() {
+            if let Some(st) = b.as_mut() {
+                if st.sections != sections {
+                    st.sections = sections;
+                    st.rebuild_items();
+                    st.clamp_scroll();
+                    st.request_paint();
+                    if unsafe { IsWindowVisible(st.hwnd).as_bool() } {
+                        visible_hwnd = Some(st.hwnd);
+                    }
+                }
+            }
+        }
+    });
+    if let Some(hwnd) = visible_hwnd {
+        unsafe {
+            sync_auto_height_if_visible(hwnd);
+        }
+    }
 }
 
 pub fn sync_theme(
@@ -4619,24 +4911,6 @@ pub fn toggle(
                         GetSystemMetrics(SM_CYSCREEN),
                     )
                 };
-            // Clamp saved DIP size to the target monitor so switching displays never overflows
-            let max_dip_w = (mw as f32 / scale - 24.0).max(MIN_MENU_W);
-            let max_dip_h = (mh as f32 / scale - 24.0).max(MIN_MENU_H);
-            st.dip_w = st.dip_w.clamp(MIN_MENU_W, max_dip_w);
-            st.dip_h = st.dip_h.clamp(MIN_MENU_H, max_dip_h);
-            let px_w = (st.dip_w * scale).round() as i32;
-            let px_h = (st.dip_h * scale).round() as i32;
-            st.dpi = dpi;
-            st.ui_scale = ui_scale;
-            st.px_w = px_w.max(1) as u32;
-            st.px_h = px_h.max(1) as u32;
-            // Always restore swapchain from 1x1 hidden size
-            st.rt.SetDpi(dpi * ui_scale, dpi * ui_scale);
-            let _ = st.rt.Resize(&D2D_SIZE_U {
-                width: st.px_w,
-                height: st.px_h,
-            });
-
             st.material = material;
             st.accent = accent;
             st.glass_opacity = glass_opacity;
@@ -4669,6 +4943,25 @@ pub fn toggle(
                 }
             }
             st.rebuild_items();
+
+            // Clamp saved DIP width to target monitor and auto-fit height to visible sections
+            let max_dip_w = (mw as f32 / scale - 24.0).max(MIN_MENU_W);
+            let max_dip_h = (mh as f32 / scale - 24.0).max(MIN_MENU_H);
+            st.dip_w = st.dip_w.clamp(MIN_MENU_W, max_dip_w);
+            st.preferred_dip_h = st.preferred_dip_h.clamp(MIN_MENU_H, max_dip_h);
+            st.dip_h = st.compute_auto_dip_h(max_dip_h);
+            let px_w = (st.dip_w * scale).round() as i32;
+            let px_h = (st.dip_h * scale).round() as i32;
+            st.dpi = dpi;
+            st.ui_scale = ui_scale;
+            st.px_w = px_w.max(1) as u32;
+            st.px_h = px_h.max(1) as u32;
+            // Always restore swapchain from 1x1 hidden size
+            st.rt.SetDpi(dpi * ui_scale, dpi * ui_scale);
+            let _ = st.rt.Resize(&D2D_SIZE_U {
+                width: st.px_w,
+                height: st.px_h,
+            });
 
             // Independent centered overlay (Command Palette style), NOT anchored
             // to the bar: the anchor point only selects which monitor to center on.
@@ -4737,6 +5030,7 @@ pub fn toggle(
             let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, px_w, px_h, SWP_SHOWWINDOW);
             let _ = ShowWindow(hwnd, SW_SHOW);
             force_foreground(hwnd);
+            install_start_mouse_hook(hwnd);
             START_STATE.with(|cell| {
                 if let Ok(mut b) = cell.try_borrow_mut() {
                     if let Some(st) = b.as_mut() {

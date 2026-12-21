@@ -526,6 +526,7 @@ unsafe extern "system" fn resize_zoomed_enum(hwnd: HWND, lparam: LPARAM) -> BOOL
                 | "TinyGlassMenuClass"
                 | "TinyPreviewClass"
                 | "TinyPeekWindowClass"
+                | "TinyPeekGlassClass"
         ) {
             return BOOL(1);
         }

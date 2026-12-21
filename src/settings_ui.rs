@@ -281,6 +281,9 @@ impl SettingsState {
         }
         match action {
             Action::ToggleDropdown(id) => {
+                if id == DropdownId::Blur && self.cfg.material != BackdropMaterial::Glass {
+                    return None;
+                }
                 self.open_dropdown = if self.open_dropdown == Some(id) {
                     None
                 } else {
@@ -360,10 +363,10 @@ impl SettingsState {
                 self.cfg.material = m;
             }
             Action::SetBlur(b) => {
-                self.cfg.blur_level = b;
                 if self.cfg.material != BackdropMaterial::Glass {
-                    self.cfg.material = BackdropMaterial::Glass;
+                    return None;
                 }
+                self.cfg.blur_level = b;
             }
             Action::SetAccent(a) => {
                 self.cfg.accent = a;
@@ -392,6 +395,16 @@ impl SettingsState {
                 "battery" => self.cfg.modules.battery = !self.cfg.modules.battery,
                 "clock" => self.cfg.modules.clock = !self.cfg.modules.clock,
                 "show_desktop" => self.cfg.modules.show_desktop = !self.cfg.modules.show_desktop,
+                "pal_pinned" => self.cfg.palette_sections.pinned = !self.cfg.palette_sections.pinned,
+                "pal_recent" => self.cfg.palette_sections.recent = !self.cfg.palette_sections.recent,
+                "pal_apps" => self.cfg.palette_sections.apps = !self.cfg.palette_sections.apps,
+                "pal_ai" => self.cfg.palette_sections.ai = !self.cfg.palette_sections.ai,
+                "pal_commands" => {
+                    self.cfg.palette_sections.commands = !self.cfg.palette_sections.commands
+                }
+                "pal_more_apps" => {
+                    self.cfg.palette_sections.more_apps = !self.cfg.palette_sections.more_apps
+                }
                 _ => {}
             },
         }
@@ -402,15 +415,22 @@ impl SettingsState {
 
     fn hit_test(&self, dip_x: f32, dip_y: f32) -> Option<Action> {
         let outside_content_clip = dip_x > SIDEBAR_W && (dip_y < TITLE_H + 46.0 || dip_y > WIN_H - 10.0);
+        let in_popup = self.open_dropdown_rect.is_some_and(|dr| {
+            dip_x >= dr.left && dip_x <= dr.right && dip_y >= dr.top && dip_y <= dr.bottom
+        });
         for z in self.zones.iter().rev() {
-            let in_dd_popup = self.open_dropdown_rect.is_some_and(|dr| {
+            let zone_in_popup = self.open_dropdown_rect.is_some_and(|dr| {
                 z.rect.left >= dr.left - 1.0
                     && z.rect.right <= dr.right + 1.0
                     && z.rect.top >= dr.top - 1.0
                     && z.rect.bottom <= dr.bottom + 1.0
             });
+            // Never bleed clicks/hover through an open dropdown popup to controls behind it.
+            if in_popup && !zone_in_popup {
+                return None;
+            }
             if outside_content_clip
-                && !in_dd_popup
+                && !zone_in_popup
                 && z.rect.left >= SIDEBAR_W
                 && z.action != Action::CloseWin
             {
@@ -446,10 +466,10 @@ impl SettingsState {
             self.rt.Clear(Some(&crate::theme::rgba(0.0, 0.0, 0.0, 0.0)));
             let op_t = ((self.cfg.settings_opacity.clamp(20, 100) - 20) as f32) / 80.0;
             let tint_col = if dark {
-                let a = 0.72 + op_t * 0.27; // 0.72 (frosted glass) .. 0.99 (solid)
+                let a = 0.24 + op_t * 0.74; // 0.24 (very translucent glass) .. 0.98 (solid)
                 rgba(0.095, 0.10, 0.115, a)
             } else {
-                let a = 0.76 + op_t * 0.23; // 0.76 (frosted light) .. 0.99 (solid)
+                let a = 0.28 + op_t * 0.70; // 0.28 (very translucent light) .. 0.98 (solid)
                 rgba(0.955, 0.96, 0.975, a)
             };
             if let Ok(bg_b) = self.rt.CreateSolidColorBrush(&tint_col, None) {
@@ -1676,6 +1696,19 @@ impl SettingsState {
                     y += height_h + 12.0;
                 }
                 Tab::Modules => {
+                    draw_text(
+                        &self.rt,
+                        &self.section_fmt,
+                        "Módulos de la barra",
+                        D2D_RECT_F {
+                            left: cx + 2.0,
+                            top: y,
+                            right: cx + cw,
+                            bottom: y + 20.0,
+                        },
+                        &muted_b,
+                    );
+                    y += 26.0;
                     let mods = [
                         ("\u{E721}", "start", "Botón Inicio (TinyStart)", self.cfg.modules.start),
                         ("\u{E71D}", "apps", "Apps abiertas y fijadas", self.cfg.modules.apps),
@@ -1775,6 +1808,104 @@ impl SettingsState {
                             &white_b,
                         );
                     }
+                    y += card_h + 22.0;
+
+                    // Command Palette (TinyStart) home sections
+                    draw_text(
+                        &self.rt,
+                        &self.section_fmt,
+                        "Paleta de comandos (TinyStart)",
+                        D2D_RECT_F {
+                            left: cx + 2.0,
+                            top: y,
+                            right: cx + cw,
+                            bottom: y + 20.0,
+                        },
+                        &muted_b,
+                    );
+                    y += 26.0;
+                    let pal_mods = [
+                        ("\u{E718}", "pal_pinned", "Fijadas", self.cfg.palette_sections.pinned),
+                        ("\u{E81C}", "pal_recent", "Recientes", self.cfg.palette_sections.recent),
+                        ("\u{E71D}", "pal_apps", "Aplicaciones", self.cfg.palette_sections.apps),
+                        ("\u{E99A}", "pal_ai", "Inteligencia artificial (IA)", self.cfg.palette_sections.ai),
+                        ("\u{E756}", "pal_commands", "Comandos del sistema", self.cfg.palette_sections.commands),
+                        ("\u{E8A9}", "pal_more_apps", "Más aplicaciones", self.cfg.palette_sections.more_apps),
+                    ];
+                    let pal_card_h = row_h * pal_mods.len() as f32;
+                    draw_card(&self.rt, cx, y, cw, pal_card_h, &card_b, &border_b);
+                    for (idx, (glyph, key, label, val)) in pal_mods.iter().enumerate() {
+                        let ry = y + idx as f32 * row_h;
+                        if idx > 0 {
+                            self.rt.DrawLine(
+                                D2D_POINT_2F { x: cx + 14.0, y: ry },
+                                D2D_POINT_2F {
+                                    x: cx + cw - 14.0,
+                                    y: ry,
+                                },
+                                &border_b,
+                                1.0,
+                                None,
+                            );
+                        }
+                        let act = Action::ToggleMod(key);
+                        self.zones.push(HitZone {
+                            rect: D2D_RECT_F {
+                                left: cx,
+                                top: ry,
+                                right: cx + cw,
+                                bottom: ry + row_h,
+                            },
+                            action: act,
+                        });
+                        if self.hovered == Some(act) {
+                            let rr = D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F {
+                                    left: cx + 2.0,
+                                    top: ry + 2.0,
+                                    right: cx + cw - 2.0,
+                                    bottom: ry + row_h - 2.0,
+                                },
+                                radiusX: 8.0,
+                                radiusY: 8.0,
+                            };
+                            self.rt.FillRoundedRectangle(&rr, &hover_b);
+                        }
+                        draw_text(
+                            &self.rt,
+                            &self.icon_fmt,
+                            glyph,
+                            D2D_RECT_F {
+                                left: cx + 14.0,
+                                top: ry,
+                                right: cx + 40.0,
+                                bottom: ry + row_h,
+                            },
+                            &muted_b,
+                        );
+                        draw_text(
+                            &self.rt,
+                            &self.row_title_fmt,
+                            label,
+                            D2D_RECT_F {
+                                left: cx + 44.0,
+                                top: ry,
+                                right: cx + cw - 66.0,
+                                bottom: ry + row_h,
+                            },
+                            &fg_b,
+                        );
+                        draw_switch(
+                            &self.rt,
+                            cx + cw - 52.0,
+                            ry + (row_h - 20.0) * 0.5,
+                            *val,
+                            &green_b,
+                            &sw_off_b,
+                            &white_b,
+                        );
+                    }
+                    y += pal_card_h + 12.0;
                 }
                 Tab::About => {
                     draw_card(&self.rt, cx, y, cw, 224.0, &card_b, &border_b);
@@ -1902,6 +2033,7 @@ impl SettingsState {
             }
 
             if let Some(menu) = pending_dropdown {
+                if menu.rect.bottom > clip_top && menu.rect.top < clip_bottom {
                 let menu_col = if self.dark {
                     rgba(0.145, 0.15, 0.168, 0.98)
                 } else {
@@ -1912,8 +2044,8 @@ impl SettingsState {
                     let pad = 4.0_f32;
                     let total_h = menu.items.len() as f32 * row_h + pad * 2.0;
                     let mut top = menu.rect.bottom + 4.0;
-                    if top + total_h > WIN_H - 12.0 {
-                        top = (menu.rect.top - 4.0 - total_h).max(TITLE_H + 8.0);
+                    if top + total_h > clip_bottom - 2.0 {
+                        top = (menu.rect.top - 4.0 - total_h).max(clip_top + 4.0);
                     }
                     let popup_rect = D2D_RECT_F {
                         left: menu.rect.left,
@@ -1976,6 +2108,7 @@ impl SettingsState {
                         );
                     }
                 }
+                }
             }
 
             let res = self.rt.EndDraw(None, None);
@@ -2017,8 +2150,10 @@ unsafe fn draw_dropdown_field(
         bottom: y + field_h,
     };
     let act = Action::ToggleDropdown(id);
-    let is_open = open_dropdown == Some(id);
-    zones.push(HitZone { rect, action: act });
+    let is_open = enabled && open_dropdown == Some(id);
+    if enabled {
+        zones.push(HitZone { rect, action: act });
+    }
     let rr = D2D1_ROUNDED_RECT {
         rect,
         radiusX: 8.0,
@@ -2026,7 +2161,7 @@ unsafe fn draw_dropdown_field(
     };
     rt.FillRoundedRectangle(
         &rr,
-        if is_open || hovered == Some(act) {
+        if is_open || (enabled && hovered == Some(act)) {
             hover_b
         } else {
             card_b
@@ -2168,6 +2303,10 @@ unsafe extern "system" fn settings_wndproc(
                 if let Ok(mut b) = cell.try_borrow_mut() {
                     if let Some(st) = b.as_mut() {
                         st.scroll_anim_running = false;
+                        st.open_dropdown = None;
+                        st.open_dropdown_rect = None;
+                        st.confirm_reset = false;
+                        st.confirm_quit = false;
                         let _ = st.rt.Resize(&D2D_SIZE_U {
                             width: 1,
                             height: 1,
@@ -2208,12 +2347,29 @@ unsafe extern "system" fn settings_wndproc(
         WM_KEYDOWN => {
             let vk = wparam.0 as u16;
             if vk == VK_ESCAPE.0 {
+                let closed_dd = SETTINGS_STATE.with(|cell| {
+                    if let Ok(mut b) = cell.try_borrow_mut() {
+                        if let Some(st) = b.as_mut() {
+                            if st.open_dropdown.take().is_some() {
+                                st.open_dropdown_rect = None;
+                                st.request_paint();
+                                return true;
+                            }
+                        }
+                    }
+                    false
+                });
+                if closed_dd {
+                    return LRESULT(0);
+                }
                 let _ = KillTimer(hwnd, TIMER_SETTINGS_ANIM);
                 let _ = ShowWindow(hwnd, SW_HIDE);
                 SETTINGS_STATE.with(|cell| {
                     if let Ok(mut b) = cell.try_borrow_mut() {
                         if let Some(st) = b.as_mut() {
                             st.scroll_anim_running = false;
+                            st.confirm_reset = false;
+                            st.confirm_quit = false;
                             let _ = st.rt.Resize(&D2D_SIZE_U {
                                 width: 1,
                                 height: 1,
@@ -2378,7 +2534,7 @@ unsafe extern "system" fn settings_wndproc(
                         let clip_top = TITLE_H + 46.0;
                         let clip_bot = WIN_H - 10.0;
                         let in_content_clip = dx > SIDEBAR_W && (clip_top..=clip_bot).contains(&dy);
-                        if in_content_clip {
+                        if in_content_clip && st.open_dropdown.is_none() {
                             if let Some(r) = st.opacity_slider_rect {
                                 if r.bottom > clip_top
                                     && r.top < clip_bot

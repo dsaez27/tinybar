@@ -9,6 +9,7 @@ mod layout;
 mod menu;
 mod peek;
 mod preview;
+mod qs_backend;
 mod quick_settings;
 mod renderer;
 mod settings_ui;
@@ -541,6 +542,7 @@ impl AppState {
             self.dark,
             self.cfg.glass_opacity,
         );
+        start_menu::sync_sections(self.cfg.palette_sections);
         start_menu::sync_theme(
             self.cfg.material,
             self.cfg.accent,

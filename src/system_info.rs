@@ -201,6 +201,7 @@ unsafe fn is_normal_app_window_for_desktop_check(hwnd: HWND) -> bool {
                 | "TinyGlassMenuClass"
                 | "TinyPreviewClass"
                 | "TinyPeekWindowClass"
+                | "TinyPeekGlassClass"
                 | "TinyTooltipClass"
         ) {
             return false;

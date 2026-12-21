@@ -633,7 +633,7 @@ pub fn show_windows(
             st.hovered_close = None;
             st.pressed_card = None;
 
-            let dpi = (GetDpiForWindow(st.hwnd) as f32).max(96.0);
+            let dpi = taskbar_native::monitor_dpi_at(anchor_center_x, bar_top_y);
             let sc = dpi / 96.0;
             let count = live.len();
             // Slightly tighter card width when showing 3–4 windows side-by-side

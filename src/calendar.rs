@@ -722,7 +722,7 @@ impl CalendarState {
                 &self.small_fmt,
                 "Notificaciones",
                 D2D_RECT_F {
-                    left: nr.left + 24.0,
+                    left: nr.left + 28.0,
                     top: nr.top,
                     right: nr.right - 6.0,
                     bottom: nr.bottom,

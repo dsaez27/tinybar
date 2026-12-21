@@ -5,39 +5,53 @@ use std::time::Instant;
 
 use windows::core::w;
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
+};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
+    D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
+    D2D1_ROUNDED_RECT,
+};
 use windows::Win32::Graphics::Dwm::{
-    DwmExtendFrameIntoClientArea, DwmRegisterThumbnail, DwmSetWindowAttribute,
-    DwmUnregisterThumbnail, DwmUpdateThumbnailProperties, DWMNCRP_DISABLED, DWMWA_NCRENDERING_POLICY,
+    DwmExtendFrameIntoClientArea, DwmGetWindowAttribute, DwmRegisterThumbnail,
+    DwmSetWindowAttribute, DwmUnregisterThumbnail, DwmUpdateThumbnailProperties, DWMNCRP_DISABLED,
+    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_NCRENDERING_POLICY,
     DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
     DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION,
     DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE,
 };
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, FillRect, GetStockObject, BLACK_BRUSH, HBRUSH, PAINTSTRUCT,
+    BeginPaint, EndPaint, FillRect, GetStockObject, InvalidateRect, ValidateRect, BLACK_BRUSH,
+    HBRUSH, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowRect, IsWindow,
-    KillTimer, RegisterClassExW, SetTimer, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, GetClassNameW, GetCursorPos,
+    GetWindowLongW, GetWindowRect, IsIconic, IsWindow, IsWindowVisible, KillTimer,
+    RegisterClassExW, SetTimer, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, WM_ERASEBKGND, WM_NCACTIVATE,
     WM_PAINT, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::system_info::find_desktop_host_hwnd;
+use crate::theme::rgba;
 
 const TIMER_PEEK_ANIM: usize = 61;
 const TIMER_PEEK_WATCHDOG: usize = 62;
-/// Peak desktop thumbnail opacity (~96%): crystal-clear live desktop + icons with a faint glass
-/// silhouette of the open windows underneath, matching classic Aero Peek ("Vistazo").
-const PEEK_TARGET_OPACITY: f32 = 244.0;
+/// 100% live desktop + icons visibility (255), paired with subtle translucent glass window outlines.
+const PEEK_TARGET_OPACITY: f32 = 255.0;
 const PEEK_FADE_IN_SPEED: f32 = 18.0;
 const PEEK_FADE_OUT_SPEED: f32 = 24.0;
 const WATCHDOG_PAD_PX: i32 = 6;
 
 struct PeekState {
     hwnd: HWND,
+    glass_hwnd: HWND,
     bar_hwnd: HWND,
     hthumb: isize,
     dest_w: i32,
@@ -50,6 +64,9 @@ struct PeekState {
     watchdog_running: bool,
     last_tick: Instant,
     trigger_rect: RECT,
+    glass_rects: Vec<RECT>,
+    _d2d: Option<ID2D1Factory>,
+    glass_rt: Option<ID2D1HwndRenderTarget>,
 }
 
 thread_local! {
@@ -102,6 +119,179 @@ unsafe fn apply_thumb_opacity(hthumb: isize, w: i32, h: i32, opacity: u8) {
     let _ = DwmUpdateThumbnailProperties(hthumb, &props);
 }
 
+unsafe fn collect_window_glass_rects(desk_rc: RECT, bar_hwnd: HWND, peek_hwnd: HWND, glass_hwnd: HWND) -> Vec<RECT> {
+    struct Ctx {
+        desk_rc: RECT,
+        bar_hwnd: HWND,
+        peek_hwnd: HWND,
+        glass_hwnd: HWND,
+        rects: Vec<RECT>,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut Ctx);
+        if hwnd == ctx.bar_hwnd
+            || hwnd == ctx.peek_hwnd
+            || hwnd == ctx.glass_hwnd
+            || !IsWindowVisible(hwnd).as_bool()
+            || IsIconic(hwnd).as_bool()
+        {
+            return BOOL(1);
+        }
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_TOPMOST.0)) != 0 {
+            return BOOL(1);
+        }
+        let mut cloaked: u32 = 0;
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut c_void,
+            size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && cloaked != 0
+        {
+            return BOOL(1);
+        }
+        let mut cls_buf = [0u16; 64];
+        let clen = GetClassNameW(hwnd, &mut cls_buf);
+        if clen > 0 {
+            let cls = String::from_utf16_lossy(&cls_buf[..clen as usize]);
+            if matches!(
+                cls.as_str(),
+                "Progman"
+                    | "WorkerW"
+                    | "Shell_TrayWnd"
+                    | "Shell_SecondaryTrayWnd"
+                    | "Windows.UI.Core.CoreWindow"
+                    | "TinyBarWindowClass"
+                    | "TinyStartMenuClass"
+                    | "TinyStartPaletteClass"
+                    | "TinySettingsWindowClass"
+                    | "TinyQuickSettingsClass"
+                    | "TinyCalendarClass"
+                    | "TinyTrayFlyoutClass"
+                    | "TinyGlassMenuClass"
+                    | "TinyPreviewClass"
+                    | "TinyPeekWindowClass"
+                    | "TinyPeekGlassClass"
+                    | "TinyTooltipClass"
+            ) {
+                return BOOL(1);
+            }
+        }
+        let mut rc = RECT::default();
+        let hr = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut rc as *mut RECT as *mut c_void,
+            size_of::<RECT>() as u32,
+        );
+        if hr.is_err() && GetWindowRect(hwnd, &mut rc).is_err() {
+            return BOOL(1);
+        }
+        let w = rc.right - rc.left;
+        let h = rc.bottom - rc.top;
+        if w < 60 || h < 60 {
+            return BOOL(1);
+        }
+        // Clip to desktop bounds so outlines stay clean
+        let clipped = RECT {
+            left: (rc.left - ctx.desk_rc.left).max(0),
+            top: (rc.top - ctx.desk_rc.top).max(0),
+            right: (rc.right - ctx.desk_rc.left).min(ctx.desk_rc.right - ctx.desk_rc.left),
+            bottom: (rc.bottom - ctx.desk_rc.top).min(ctx.desk_rc.bottom - ctx.desk_rc.top),
+        };
+        if clipped.right > clipped.left + 8 && clipped.bottom > clipped.top + 8 {
+            ctx.rects.push(clipped);
+        }
+        BOOL(1)
+    }
+
+    let mut ctx = Ctx {
+        desk_rc,
+        bar_hwnd,
+        peek_hwnd,
+        glass_hwnd,
+        rects: Vec::with_capacity(8),
+    };
+    let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut Ctx as isize));
+    ctx.rects
+}
+
+unsafe fn paint_glass_overlay(st: &mut PeekState) {
+    let Some(ref rt) = st.glass_rt else {
+        return;
+    };
+    let alpha_mul = (st.opacity / PEEK_TARGET_OPACITY).clamp(0.0, 1.0);
+    rt.BeginDraw();
+    rt.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
+    if alpha_mul > 0.02 && !st.glass_rects.is_empty() {
+        let fill_col = rgba(0.92, 0.96, 1.0, 0.055 * alpha_mul);
+        let rim_col = rgba(1.0, 1.0, 1.0, 0.50 * alpha_mul);
+        let shadow_col = rgba(0.0, 0.0, 0.0, 0.22 * alpha_mul);
+        if let (Ok(fill_b), Ok(rim_b), Ok(shadow_b)) = (
+            rt.CreateSolidColorBrush(&fill_col, None),
+            rt.CreateSolidColorBrush(&rim_col, None),
+            rt.CreateSolidColorBrush(&shadow_col, None),
+        ) {
+            // Draw back-to-front so foreground window silhouette sits on top cleanly
+            for rc in st.glass_rects.iter().rev() {
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: rc.left as f32 + 0.5,
+                        top: rc.top as f32 + 0.5,
+                        right: rc.right as f32 - 0.5,
+                        bottom: rc.bottom as f32 - 0.5,
+                    },
+                    radiusX: 8.0,
+                    radiusY: 8.0,
+                };
+                rt.FillRoundedRectangle(&rr, &fill_b);
+                let outer_rr = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: rc.left as f32 - 0.5,
+                        top: rc.top as f32 - 0.5,
+                        right: rc.right as f32 + 0.5,
+                        bottom: rc.bottom as f32 + 0.5,
+                    },
+                    radiusX: 8.5,
+                    radiusY: 8.5,
+                };
+                rt.DrawRoundedRectangle(&outer_rr, &shadow_b, 1.0, None);
+                rt.DrawRoundedRectangle(&rr, &rim_b, 1.25, None);
+            }
+        }
+    }
+    let _ = rt.EndDraw(None, None);
+}
+
+unsafe extern "system" fn peek_glass_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_NCACTIVATE => return LRESULT(1),
+        WM_PAINT => {
+            PEEK_STATE.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(st) = b.as_mut() {
+                        paint_glass_overlay(st);
+                    }
+                }
+            });
+            let _ = ValidateRect(hwnd, None);
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
 unsafe extern "system" fn peek_wndproc(
     hwnd: HWND,
     msg: u32,
@@ -133,9 +323,11 @@ unsafe extern "system" fn peek_wndproc(
                         h: i32,
                         opacity: u8,
                         stop_timer: bool,
+                        glass_hwnd: HWND,
                     },
                     FinishHide {
                         hthumb: isize,
+                        glass_hwnd: HWND,
                         stop_watchdog: bool,
                     },
                 }
@@ -164,6 +356,7 @@ unsafe extern "system" fn peek_wndproc(
                             st.watchdog_running = false;
                             return AnimAction::FinishHide {
                                 hthumb,
+                                glass_hwnd: st.glass_hwnd,
                                 stop_watchdog,
                             };
                         }
@@ -174,6 +367,7 @@ unsafe extern "system" fn peek_wndproc(
                         h: st.dest_h,
                         opacity: st.opacity.round().clamp(0.0, 255.0) as u8,
                         stop_timer: !still_running,
+                        glass_hwnd: st.glass_hwnd,
                     }
                 });
 
@@ -185,14 +379,19 @@ unsafe extern "system" fn peek_wndproc(
                         h,
                         opacity,
                         stop_timer,
+                        glass_hwnd,
                     } => {
                         apply_thumb_opacity(hthumb, w, h, opacity);
+                        if !glass_hwnd.is_invalid() {
+                            let _ = InvalidateRect(glass_hwnd, None, false);
+                        }
                         if stop_timer {
                             let _ = KillTimer(hwnd, TIMER_PEEK_ANIM);
                         }
                     }
                     AnimAction::FinishHide {
                         hthumb,
+                        glass_hwnd,
                         stop_watchdog,
                     } => {
                         let _ = KillTimer(hwnd, TIMER_PEEK_ANIM);
@@ -203,6 +402,9 @@ unsafe extern "system" fn peek_wndproc(
                             let _ = DwmUnregisterThumbnail(hthumb);
                         }
                         let _ = ShowWindow(hwnd, SW_HIDE);
+                        if !glass_hwnd.is_invalid() {
+                            let _ = ShowWindow(glass_hwnd, SW_HIDE);
+                        }
                     }
                 }
                 return LRESULT(0);
@@ -309,10 +511,85 @@ fn ensure_peek_window() -> Option<HWND> {
             size_of::<u32>() as u32,
         );
 
+        let glass_cls = w!("TinyPeekGlassClass");
+        let gwc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(peek_glass_wndproc),
+            hInstance: hinstance.into(),
+            lpszClassName: glass_cls,
+            ..Default::default()
+        };
+        RegisterClassExW(&gwc);
+        let glass_hwnd = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+            glass_cls,
+            w!("TinyPeekGlass"),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            None,
+            None,
+            hinstance,
+            None,
+        )
+        .unwrap_or_default();
+        let mut d2d_opt: Option<ID2D1Factory> = None;
+        let mut glass_rt_opt: Option<ID2D1HwndRenderTarget> = None;
+        if !glass_hwnd.is_invalid() {
+            let _ = DwmExtendFrameIntoClientArea(glass_hwnd, &margins);
+            let _ = DwmSetWindowAttribute(
+                glass_hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &no_round as *const _ as *const c_void,
+                size_of::<u32>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                glass_hwnd,
+                DWMWA_NCRENDERING_POLICY,
+                &no_nc as *const _ as *const c_void,
+                size_of::<u32>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                glass_hwnd,
+                DWMWA_TRANSITIONS_FORCEDISABLED,
+                &disable_trans as *const _ as *const c_void,
+                size_of::<u32>() as u32,
+            );
+            if let Ok(d2d) = D2D1CreateFactory::<ID2D1Factory>(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) {
+                let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+                    r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                    ..Default::default()
+                };
+                let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+                    hwnd: glass_hwnd,
+                    pixelSize: D2D_SIZE_U {
+                        width: 1,
+                        height: 1,
+                    },
+                    presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+                };
+                if let Ok(rt) = d2d.CreateHwndRenderTarget(&rt_props, &hwnd_props) {
+                    rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                    glass_rt_opt = Some(rt);
+                    d2d_opt = Some(d2d);
+                }
+            }
+        }
+
         let stored = PEEK_STATE.with(|cell| {
             if let Ok(mut b) = cell.try_borrow_mut() {
                 *b = Some(PeekState {
                     hwnd,
+                    glass_hwnd,
                     bar_hwnd: HWND::default(),
                     hthumb: 0,
                     dest_w: 1,
@@ -325,6 +602,9 @@ fn ensure_peek_window() -> Option<HWND> {
                     watchdog_running: false,
                     last_tick: Instant::now(),
                     trigger_rect: RECT::default(),
+                    glass_rects: Vec::new(),
+                    _d2d: d2d_opt,
+                    glass_rt: glass_rt_opt,
                 });
                 true
             } else {
@@ -332,6 +612,9 @@ fn ensure_peek_window() -> Option<HWND> {
             }
         });
         if !stored {
+            if !glass_hwnd.is_invalid() {
+                let _ = DestroyWindow(glass_hwnd);
+            }
             let _ = DestroyWindow(hwnd);
             return None;
         }
@@ -357,6 +640,14 @@ pub fn begin(bar_hwnd: HWND, trigger_rect: RECT) {
         return;
     };
 
+    let glass_hwnd = PEEK_STATE.with(|cell| {
+        cell.try_borrow()
+            .ok()
+            .and_then(|b| b.as_ref().map(|st| st.glass_hwnd))
+            .unwrap_or_default()
+    });
+    let glass_rects = unsafe { collect_window_glass_rects(desk_rc, bar_hwnd, hwnd, glass_hwnd) };
+
     // Release borrow before any Win32/DWM call (Invariant 1).
     let (existing_thumb, was_visible, start_anim, start_watchdog) = PEEK_STATE.with(|cell| {
         let Ok(mut b) = cell.try_borrow_mut() else {
@@ -368,6 +659,7 @@ pub fn begin(bar_hwnd: HWND, trigger_rect: RECT) {
         st.bar_hwnd = bar_hwnd;
         st.dest_w = w;
         st.dest_h = h;
+        st.glass_rects = glass_rects;
         st.trigger_rect = trigger_rect;
         st.target_opacity = PEEK_TARGET_OPACITY;
         st.fading_out = false;
@@ -378,6 +670,14 @@ pub fn begin(bar_hwnd: HWND, trigger_rect: RECT) {
         st.last_tick = Instant::now();
         let need_wd = !st.watchdog_running;
         st.watchdog_running = true;
+        if let Some(ref rt) = st.glass_rt {
+            unsafe {
+                let _ = rt.Resize(&D2D_SIZE_U {
+                    width: w as u32,
+                    height: h as u32,
+                });
+            }
+        }
         (st.hthumb, was_vis, need_anim, need_wd)
     });
 
@@ -416,8 +716,14 @@ pub fn begin(bar_hwnd: HWND, trigger_rect: RECT) {
         } else {
             SWP_NOACTIVATE | SWP_SHOWWINDOW
         };
-        // Insert immediately behind TinyBar so the taskbar stays crisp & clickable above Peek.
-        let _ = SetWindowPos(hwnd, bar_hwnd, desk_rc.left, desk_rc.top, w, h, flags);
+        // Insert glass outlines immediately behind TinyBar, and 100% desktop thumbnail behind glass.
+        if !glass_hwnd.is_invalid() {
+            let _ = SetWindowPos(glass_hwnd, bar_hwnd, desk_rc.left, desk_rc.top, w, h, flags);
+            let _ = SetWindowPos(hwnd, glass_hwnd, desk_rc.left, desk_rc.top, w, h, flags);
+            let _ = InvalidateRect(glass_hwnd, None, false);
+        } else {
+            let _ = SetWindowPos(hwnd, bar_hwnd, desk_rc.left, desk_rc.top, w, h, flags);
+        }
 
         if start_anim {
             SetTimer(hwnd, TIMER_PEEK_ANIM, 8, None);
@@ -480,10 +786,10 @@ pub fn cancel_immediate() {
         st.watchdog_running = false;
         let hthumb = st.hthumb;
         st.hthumb = 0;
-        Some((st.hwnd, hthumb, stop_anim, stop_watchdog))
+        Some((st.hwnd, st.glass_hwnd, hthumb, stop_anim, stop_watchdog))
     });
 
-    if let Some((hwnd, hthumb, stop_anim, stop_watchdog)) = cmd {
+    if let Some((hwnd, glass_hwnd, hthumb, stop_anim, stop_watchdog)) = cmd {
         unsafe {
             if stop_anim {
                 let _ = KillTimer(hwnd, TIMER_PEEK_ANIM);
@@ -497,29 +803,30 @@ pub fn cancel_immediate() {
             if IsWindow(hwnd).as_bool() {
                 let _ = ShowWindow(hwnd, SW_HIDE);
             }
+            if !glass_hwnd.is_invalid() && IsWindow(glass_hwnd).as_bool() {
+                let _ = ShowWindow(glass_hwnd, SW_HIDE);
+            }
         }
     }
 }
 
 /// Keeps the Peek overlay cleanly directly beneath `bar_hwnd` if TinyBar re-asserts topmost.
 pub fn keep_below(bar_hwnd: HWND) {
-    let hwnd_opt = PEEK_STATE.with(|cell| {
+    let pair = PEEK_STATE.with(|cell| {
         cell.try_borrow()
             .ok()
-            .and_then(|b| b.as_ref().filter(|st| st.visible).map(|st| st.hwnd))
+            .and_then(|b| b.as_ref().filter(|st| st.visible).map(|st| (st.hwnd, st.glass_hwnd)))
     });
-    if let Some(hwnd) = hwnd_opt {
+    if let Some((hwnd, glass_hwnd)) = pair {
         unsafe {
-            if IsWindow(hwnd).as_bool() {
-                let _ = SetWindowPos(
-                    hwnd,
-                    bar_hwnd,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
+            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+            if !glass_hwnd.is_invalid() && IsWindow(glass_hwnd).as_bool() {
+                let _ = SetWindowPos(glass_hwnd, bar_hwnd, 0, 0, 0, 0, flags);
+                if IsWindow(hwnd).as_bool() {
+                    let _ = SetWindowPos(hwnd, glass_hwnd, 0, 0, 0, 0, flags);
+                }
+            } else if IsWindow(hwnd).as_bool() {
+                let _ = SetWindowPos(hwnd, bar_hwnd, 0, 0, 0, 0, flags);
             }
         }
     }

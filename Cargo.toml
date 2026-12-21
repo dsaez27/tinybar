@@ -44,8 +44,16 @@ features = [
     "Win32_UI_WindowsAndMessaging",
 ]
 
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.release]
 opt-level = "z"
+lto = "thin"
+codegen-units = 4
+strip = true
+
+[profile.release-dist]
+inherits = "release"
 lto = true
 codegen-units = 1
-strip = true

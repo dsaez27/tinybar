@@ -56,14 +56,11 @@ pub fn popup_backdrop_params(
 ) -> (BackdropMaterial, u8) {
     match material {
         BackdropMaterial::Glass => match current_blur_level() {
-            BlurLevel::None if glass_opacity < 28 => {
-                (BackdropMaterial::Acrylic, glass_opacity.max(58))
-            }
             BlurLevel::None => (BackdropMaterial::Glass, glass_opacity),
-            BlurLevel::Soft => (BackdropMaterial::Glass, glass_opacity.max(24)),
-            BlurLevel::Strong => (BackdropMaterial::Acrylic, glass_opacity.max(42)),
+            BlurLevel::Soft => (BackdropMaterial::Glass, glass_opacity),
+            BlurLevel::Strong => (BackdropMaterial::Acrylic, glass_opacity),
         },
-        BackdropMaterial::Acrylic => (BackdropMaterial::Acrylic, glass_opacity.max(38)),
+        BackdropMaterial::Acrylic => (BackdropMaterial::Acrylic, glass_opacity),
         other => (other, glass_opacity),
     }
 }
@@ -227,7 +224,7 @@ pub fn apply_backdrop(
                         size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
                     );
                     let op = glass_opacity.min(100) as f32 / 100.0;
-                    let alpha = (28.0 + op * 140.0).round().clamp(28.0, 175.0) as u32;
+                    let alpha = (18.0 + op * 157.0).round().clamp(18.0, 175.0) as u32;
                     // AccentPolicy.gradient_color uses 0xAABBGGRR byte order
                     let bgr: u32 = if dark { 0x0032_2824 } else { 0x00FA_F6F4 };
                     let abgr = (alpha << 24) | bgr;
@@ -243,7 +240,7 @@ pub fn apply_backdrop(
                         size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
                     );
                     let op = glass_opacity.min(100) as f32 / 100.0;
-                    let alpha = (88.0 + op * 167.0).round().clamp(88.0, 255.0) as u32;
+                    let alpha = (32.0 + op * 223.0).round().clamp(32.0, 255.0) as u32;
                     let bgr: u32 = if dark { 0x0018_1412 } else { 0x00FA_F8F6 };
                     let abgr = (alpha << 24) | bgr;
                     set_accent_policy(hwnd, ACCENT_ENABLE_ACRYLICBLURBEHIND, abgr);
@@ -260,7 +257,7 @@ pub fn apply_backdrop(
                 );
                 // Safe non-zero alpha + non-black RGB prevents Win11 26H2 solid-black fallback
                 let op = glass_opacity.min(100) as f32 / 100.0;
-                let alpha = (24.0 + op * 231.0).round().clamp(24.0, 255.0) as u32;
+                let alpha = (18.0 + op * 237.0).round().clamp(18.0, 255.0) as u32;
                 let bgr: u32 = if dark { 0x0018_1412 } else { 0x00FA_F8F6 };
                 let abgr = (alpha << 24) | bgr;
                 set_accent_policy(hwnd, ACCENT_ENABLE_ACRYLICBLURBEHIND, abgr);

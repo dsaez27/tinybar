@@ -126,6 +126,30 @@ impl PalettePosition {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PaletteSectionsConfig {
+    pub pinned: bool,
+    pub recent: bool,
+    pub apps: bool,
+    pub ai: bool,
+    pub commands: bool,
+    pub more_apps: bool,
+}
+
+impl Default for PaletteSectionsConfig {
+    fn default() -> Self {
+        Self {
+            pinned: true,
+            recent: true,
+            apps: true,
+            ai: true,
+            commands: true,
+            more_apps: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ModulesConfig {
@@ -194,6 +218,8 @@ pub struct Config {
     /// Intercept Alt+Space to open TinyStart (in addition to solo Win tap)
     pub hijack_alt_space: bool,
     pub modules: ModulesConfig,
+    /// Visible sections on the Command Palette home screen
+    pub palette_sections: PaletteSectionsConfig,
     pub pinned: Vec<PinnedApp>,
     /// Custom order of system tray icons (lowercase exe paths)
     pub tray_order: Vec<String>,
@@ -221,6 +247,7 @@ impl Default for Config {
             desktop_peek: true,
             hijack_alt_space: true,
             modules: ModulesConfig::default(),
+            palette_sections: PaletteSectionsConfig::default(),
             pinned: Vec::new(),
             tray_order: Vec::new(),
             pinned_tray: Vec::new(),
@@ -385,5 +412,7 @@ mod tests {
         assert_eq!(parsed.palette_position, PalettePosition::Centered);
         assert!(parsed.desktop_peek);
         assert!(parsed.modules.show_desktop);
+        assert!(parsed.palette_sections.recent);
+        assert!(parsed.palette_sections.ai);
     }
 }
