@@ -1091,8 +1091,9 @@ unsafe extern "system" fn keyboard_hook_proc(
                 let was_down = WIN_DOWN.swap(false, Ordering::SeqCst);
                 let combo = WIN_COMBO_USED.swap(false, Ordering::SeqCst);
                 if was_down && !combo {
-                    // Mask solo Win tap with unassigned key so Windows suppresses native Start Menu
-                    // without leaving Win key stuck, then toggle TinyStart.
+                    // Swallow the original Win KEYUP and inject [0xE8 DOWN, 0xE8 UP, Win UP]
+                    // in strict order so Windows NEVER interprets it as a solo Win tap and
+                    // NEVER triggers StartMenuExperienceHost, while keeping Win+E/D/L/Shift+S working.
                     let mask_inputs = [
                         INPUT {
                             r#type: INPUT_KEYBOARD,
@@ -1113,6 +1114,16 @@ unsafe extern "system" fn keyboard_hook_proc(
                                 },
                             },
                         },
+                        INPUT {
+                            r#type: INPUT_KEYBOARD,
+                            Anonymous: INPUT_0 {
+                                ki: KEYBDINPUT {
+                                    wVk: VIRTUAL_KEY(vk),
+                                    dwFlags: KEYEVENTF_KEYUP,
+                                    ..Default::default()
+                                },
+                            },
+                        },
                     ];
                     SendInput(&mask_inputs, size_of::<INPUT>() as i32);
 
@@ -1121,6 +1132,7 @@ unsafe extern "system" fn keyboard_hook_proc(
                         let main_hwnd = HWND(main_raw as *mut std::ffi::c_void);
                         let _ = PostMessageW(main_hwnd, WM_TOGGLE_START, WPARAM(0), LPARAM(0));
                     }
+                    return LRESULT(1);
                 }
             }
         }

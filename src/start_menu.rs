@@ -87,7 +87,7 @@ const MENU_W: f32 = 760.0;
 const MENU_H: f32 = 560.0;
 const MIN_MENU_W: f32 = 540.0;
 const MIN_MENU_H: f32 = 380.0;
-const MIN_AUTO_MENU_H: f32 = 204.0;
+const MIN_AUTO_MENU_H: f32 = SEARCH_TOP + SEARCH_H + crate::theme::SPACE_MD + FOOTER_H;
 const RESIZE_BORDER_DIP: f32 = 8.0;
 const RESIZE_CORNER_DIP: f32 = 16.0;
 // 2026/27 visual guide tokens (theme.rs): 20px page margin, 4px spacing grid,
@@ -1699,6 +1699,11 @@ impl StartMenuState {
     /// shrinking cleanly when sections are empty, hidden, or collapsed, while never
     /// exceeding `preferred_dip_h` (or `max_dip_h` for the monitor).
     fn compute_auto_dip_h(&self, max_dip_h: f32) -> f32 {
+        let cap_h = self.preferred_dip_h.clamp(MIN_MENU_H, max_dip_h.max(MIN_MENU_H));
+        // Compact pure search-bar mode when no sections are visible and query is empty
+        if self.rows.is_empty() && self.query.trim().is_empty() && !self.actions_open {
+            return MIN_AUTO_MENU_H.min(cap_h);
+        }
         let list_needed = if self.rows.is_empty() {
             52.0
         } else {
@@ -1713,7 +1718,6 @@ impl StartMenuState {
         } else {
             list_needed
         };
-        let cap_h = self.preferred_dip_h.clamp(MIN_MENU_H, max_dip_h.max(MIN_MENU_H));
         (LIST_TOP + list_needed + LIST_BOTTOM_INSET + FOOTER_H).clamp(MIN_AUTO_MENU_H, cap_h)
     }
 
@@ -2818,24 +2822,21 @@ impl StartMenuState {
             // 2. Palette list
             let lr = self.list_rect();
             if self.rows.is_empty() {
-                let empty_msg = if self.query.trim().is_empty() {
-                    "No hay secciones visibles. Actívalas en Configuración → Módulos."
-                } else {
-                    "Sin resultados para esta búsqueda"
-                };
-                draw_text(
-                    &self.rt,
-                    &self.search_fmt,
-                    empty_msg,
-                    D2D_RECT_F {
-                        left: lr.left + crate::theme::SPACE_LG,
-                        top: lr.top + crate::theme::SPACE_MD,
-                        right: lr.right,
-                        bottom: lr.top + 64.0,
-                    },
-                    &muted_brush,
-                    true,
-                );
+                if !self.query.trim().is_empty() {
+                    draw_text(
+                        &self.rt,
+                        &self.search_fmt,
+                        "Sin resultados para esta búsqueda",
+                        D2D_RECT_F {
+                            left: lr.left + crate::theme::SPACE_LG,
+                            top: lr.top + crate::theme::SPACE_MD,
+                            right: lr.right,
+                            bottom: lr.top + 64.0,
+                        },
+                        &muted_brush,
+                        true,
+                    );
+                }
             } else {
                 for (row_idx, y, row_h) in self.row_positions(self.scroll_row) {
                     match &self.rows[row_idx] {
