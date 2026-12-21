@@ -11,13 +11,18 @@ use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
+    VIRTUAL_KEY, VK_MENU,
+};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, EnumWindows, GetAncestor, GetClassNameW, GetForegroundWindow,
     GetLastActivePopup, GetWindow, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
     GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
-    SetForegroundWindow, ShowWindow, ASFW_ANY, GA_ROOTOWNER, GWL_EXSTYLE, GW_OWNER, SW_MINIMIZE,
-    SW_RESTORE, SW_SHOW, WM_CLOSE, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    SetForegroundWindow, ShowWindow, ShowWindowAsync, SwitchToThisWindow, ASFW_ANY, GA_ROOTOWNER,
+    GWL_EXSTYLE, GW_HWNDNEXT, GW_OWNER, SC_MINIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WM_CLOSE,
+    WM_SYSCOMMAND, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
 use crate::config::PinnedApp;
@@ -367,6 +372,75 @@ pub fn collect_app_items(own_hwnd: HWND, pinned: &[PinnedApp]) -> Vec<AppItem> {
     items
 }
 
+unsafe fn unlock_foreground_lock() {
+    // TinyBar uses WS_EX_NOACTIVATE / MA_NOACTIVATE so it never owns the Windows foreground
+    // lock. A masked Alt press/release (with 0xFF so no menu bar activates) grants foreground
+    // switch permission cleanly, including for elevated (UIPI) windows like Task Manager.
+    let make_key = |vk: u16, flags| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(vk),
+                wScan: 0,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    let inputs = [
+        make_key(VK_MENU.0, KEYEVENTF_EXTENDEDKEY),
+        make_key(0xFF, KEYEVENTF_EXTENDEDKEY),
+        make_key(0xFF, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP),
+        make_key(VK_MENU.0, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP),
+    ];
+    let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
+}
+
+pub unsafe fn restore_and_focus_window(hwnd: HWND) {
+    if IsIconic(hwnd).as_bool() {
+        let _ = ShowWindow(hwnd, SW_RESTORE);
+    } else {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+    }
+    let _ = AllowSetForegroundWindow(ASFW_ANY);
+    let _ = SetForegroundWindow(hwnd);
+    if IsIconic(hwnd).as_bool() || GetForegroundWindow() != hwnd {
+        unlock_foreground_lock();
+        if IsIconic(hwnd).as_bool() {
+            SwitchToThisWindow(hwnd, true);
+            return;
+        }
+        let _ = SetForegroundWindow(hwnd);
+        if GetForegroundWindow() != hwnd {
+            SwitchToThisWindow(hwnd, true);
+        }
+    }
+}
+
+unsafe fn minimize_window(hwnd: HWND) {
+    // Use WM_SYSCOMMAND(SC_MINIMIZE) like Explorer's taskbar so Windows preserves
+    // WPF_RESTORETOMAXIMIZED and avoids cross-thread ShowWindow deadlocks.
+    if PostMessageW(hwnd, WM_SYSCOMMAND, WPARAM(SC_MINIMIZE as usize), LPARAM(0)).is_ok() {
+        return;
+    }
+    // PostMessageW fails with ERROR_ACCESS_DENIED (UIPI) when minimizing an elevated window
+    // (e.g. Task Manager) from a non-elevated TinyBar. Try ShowWindowAsync first; if still
+    // blocked by UIPI, switch focus to the next visible non-minimized window underneath.
+    let _ = ShowWindowAsync(hwnd, SW_MINIMIZE);
+    if !IsIconic(hwnd).as_bool() && GetForegroundWindow() == hwnd {
+        let mut cur = GetWindow(hwnd, GW_HWNDNEXT).unwrap_or_default();
+        while !cur.is_invalid() {
+            if is_taskbar_window(cur, hwnd) && !IsIconic(cur).as_bool() {
+                unlock_foreground_lock();
+                SwitchToThisWindow(cur, true);
+                return;
+            }
+            cur = GetWindow(cur, GW_HWNDNEXT).unwrap_or_default();
+        }
+    }
+}
+
 /// Focuses an open window, cycles through grouped windows if multiple are open,
 /// minimizes if single & already active, or launches a pinned app.
 pub fn activate_app_item(item: &AppItem) {
@@ -386,13 +460,7 @@ pub fn activate_app_item(item: &AppItem) {
                     live.first()
                 }
             } {
-                if IsIconic(next_hwnd).as_bool() {
-                    let _ = ShowWindow(next_hwnd, SW_RESTORE);
-                } else {
-                    let _ = ShowWindow(next_hwnd, SW_SHOW);
-                }
-                let _ = AllowSetForegroundWindow(ASFW_ANY);
-                let _ = SetForegroundWindow(next_hwnd);
+                restore_and_focus_window(next_hwnd);
                 return;
             }
         }
@@ -405,16 +473,14 @@ pub fn activate_app_item(item: &AppItem) {
     if let Some(hwnd) = item.hwnd {
         unsafe {
             if IsWindow(hwnd).as_bool() {
+                let fg = GetForegroundWindow();
+                let is_fg = fg == hwnd || (!fg.is_invalid() && GetAncestor(fg, GA_ROOTOWNER) == hwnd);
                 if IsIconic(hwnd).as_bool() {
-                    let _ = ShowWindow(hwnd, SW_RESTORE);
-                    let _ = AllowSetForegroundWindow(ASFW_ANY);
-                    let _ = SetForegroundWindow(hwnd);
-                } else if GetForegroundWindow() == hwnd {
-                    let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                    restore_and_focus_window(hwnd);
+                } else if is_fg {
+                    minimize_window(hwnd);
                 } else {
-                    let _ = ShowWindow(hwnd, SW_SHOW);
-                    let _ = AllowSetForegroundWindow(ASFW_ANY);
-                    let _ = SetForegroundWindow(hwnd);
+                    restore_and_focus_window(hwnd);
                 }
                 return;
             }

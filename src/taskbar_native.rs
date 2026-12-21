@@ -605,15 +605,25 @@ impl PendingBarPosition {
             if let Some((work, mon)) = self.resize_workarea {
                 resize_maximized_windows_to_workarea(self.hwnd, work, mon);
             }
-            let _ = SetWindowPos(
-                self.hwnd,
-                HWND_TOPMOST,
-                self.x,
-                self.y,
-                self.w,
-                self.h,
-                self.flags,
-            );
+            let want_visible = (self.flags.0 & SWP_HIDEWINDOW.0) == 0;
+            let is_visible = IsWindowVisible(self.hwnd).as_bool();
+            let mut cur_rc = RECT::default();
+            let same_rect = GetWindowRect(self.hwnd, &mut cur_rc).is_ok()
+                && cur_rc.left == self.x
+                && cur_rc.top == self.y
+                && (cur_rc.right - cur_rc.left) == self.w
+                && (cur_rc.bottom - cur_rc.top) == self.h;
+            if !same_rect || is_visible != want_visible {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    HWND_TOPMOST,
+                    self.x,
+                    self.y,
+                    self.w,
+                    self.h,
+                    self.flags,
+                );
+            }
         }
     }
 }
@@ -696,11 +706,11 @@ impl AppBarGuard {
                         || cur_wa.right != prim_w
                         || cur_wa.bottom != expected_bottom);
 
-                if wa_drifted
-                    || reserve_h != self.last_reserve_h
+                let config_changed = reserve_h != self.last_reserve_h
                     || screen_w != self.last_screen_w
-                    || screen_h != self.last_screen_h
-                {
+                    || screen_h != self.last_screen_h;
+
+                if wa_drifted || config_changed {
                     self.last_reserve_h = reserve_h;
                     self.last_screen_w = prim_w;
                     self.last_screen_h = prim_h;
@@ -718,16 +728,19 @@ impl AppBarGuard {
                         bottom: prim_h,
                     };
                     // Use fWinIni = 0 while TinyBar is active so Explorer doesn't immediately
-                    // hear SPIF_SENDCHANGE and reset the work area back to its hidden taskbar,
-                    // then resize already-maximized primary windows directly so they fill/respect
-                    // the new work area immediately with zero flicker.
+                    // hear SPIF_SENDCHANGE and reset the work area back to its hidden taskbar.
                     let _ = SystemParametersInfoW(
                         SPI_SETWORKAREA,
                         0,
                         Some(&mut work as *mut RECT as *mut c_void),
                         SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
                     );
-                    resize_workarea = Some((work, prim_mon));
+                    // Only resize maximized windows when TinyBar's reservation or monitor
+                    // geometry actually changed; doing so on repeated Explorer work-area drift
+                    // causes maximized apps (Brave, Explorer, Task Manager) to flicker in a loop.
+                    if config_changed {
+                        resize_workarea = Some((work, prim_mon));
+                    }
                 }
             }
 
