@@ -26,7 +26,8 @@ use windows::Win32::Graphics::Gdi::{InvalidateRect, ScreenToClient, ValidateRect
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
+    GetAsyncKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    VK_DOWN, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, IsWindowVisible, KillTimer, LoadCursorW,
@@ -141,6 +142,7 @@ struct SettingsState {
     max_scroll: f32,
     hovered: Option<Action>,
     pressed: Option<Action>,
+    focus_idx: Option<usize>,
     tracking_mouse: bool,
     opacity_slider_rect: Option<D2D_RECT_F>,
     dragging_opacity: bool,
@@ -256,7 +258,7 @@ impl SettingsState {
             self.scroll_anim_running = true;
             self.last_anim_tick = Instant::now();
             unsafe {
-                SetTimer(self.hwnd, TIMER_SETTINGS_ANIM, 8, None);
+                SetTimer(self.hwnd, TIMER_SETTINGS_ANIM, 16, None);
             }
         }
     }
@@ -2111,6 +2113,22 @@ impl SettingsState {
                 }
             }
 
+            if let Some(fi) = self.focus_idx {
+                if let Some(z) = self.zones.get(fi) {
+                    let focus_r = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: (z.rect.left - 1.5).max(1.5),
+                            top: (z.rect.top - 1.5).max(1.5),
+                            right: (z.rect.right + 1.5).min(WIN_W - 1.5),
+                            bottom: (z.rect.bottom + 1.5).min(WIN_H - 1.5),
+                        },
+                        radiusX: 7.0,
+                        radiusY: 7.0,
+                    };
+                    self.rt.DrawRoundedRectangle(&focus_r, &green_b, 2.0, None);
+                }
+            }
+
             let res = self.rt.EndDraw(None, None);
             if crate::theme::is_recreate_target(&res) {
                 self.recreate_target();
@@ -2370,6 +2388,7 @@ unsafe extern "system" fn settings_wndproc(
                             st.scroll_anim_running = false;
                             st.confirm_reset = false;
                             st.confirm_quit = false;
+                            st.focus_idx = None;
                             let _ = st.rt.Resize(&D2D_SIZE_U {
                                 width: 1,
                                 height: 1,
@@ -2378,12 +2397,33 @@ unsafe extern "system" fn settings_wndproc(
                     }
                 });
             } else {
+                let shift_down = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                let mut deferred: Option<DeferredSettingsOp> = None;
                 SETTINGS_STATE.with(|cell| {
                     if let Ok(mut b) = cell.try_borrow_mut() {
                         if let Some(st) = b.as_mut() {
                             match vk {
+                                x if x == VK_TAB.0 => {
+                                    let len = st.zones.len();
+                                    if len > 0 {
+                                        st.focus_idx = Some(match st.focus_idx {
+                                            None => if shift_down { len - 1 } else { 0 },
+                                            Some(i) if shift_down => if i == 0 { len - 1 } else { i - 1 },
+                                            Some(i) => (i + 1) % len,
+                                        });
+                                        st.request_paint();
+                                    }
+                                }
+                                x if x == VK_RETURN.0 || x == VK_SPACE.0 => {
+                                    if let Some(fi) = st.focus_idx {
+                                        if let Some(act) = st.zones.get(fi).map(|z| z.action) {
+                                            deferred = st.apply_action(act);
+                                        }
+                                    }
+                                }
                                 0x31 => {
                                     st.tab = Tab::General;
+                                    st.focus_idx = None;
                                     st.scroll_y = 0.0;
                                     st.target_scroll_y = 0.0;
                                     st.stop_scroll_anim();
@@ -2391,6 +2431,7 @@ unsafe extern "system" fn settings_wndproc(
                                 }
                                 0x32 => {
                                     st.tab = Tab::Appearance;
+                                    st.focus_idx = None;
                                     st.scroll_y = 0.0;
                                     st.target_scroll_y = 0.0;
                                     st.stop_scroll_anim();
@@ -2398,6 +2439,7 @@ unsafe extern "system" fn settings_wndproc(
                                 }
                                 0x33 => {
                                     st.tab = Tab::Modules;
+                                    st.focus_idx = None;
                                     st.scroll_y = 0.0;
                                     st.target_scroll_y = 0.0;
                                     st.stop_scroll_anim();
@@ -2405,16 +2447,30 @@ unsafe extern "system" fn settings_wndproc(
                                 }
                                 0x34 => {
                                     st.tab = Tab::About;
+                                    st.focus_idx = None;
                                     st.scroll_y = 0.0;
                                     st.target_scroll_y = 0.0;
                                     st.stop_scroll_anim();
                                     st.request_paint();
                                 }
-                                0x26 | 0x28 | 0x21 | 0x22 => {
-                                    // Up / Down / PageUp / PageDown
+                                x if x == VK_UP.0 || x == VK_DOWN.0 || x == 0x21 || x == 0x22 => {
+                                    if let (Some(fi), true) = (st.focus_idx, x == VK_UP.0 || x == VK_DOWN.0) {
+                                        let len = st.zones.len();
+                                        if len > 0 {
+                                            st.focus_idx = Some(if x == VK_DOWN.0 {
+                                                (fi + 1) % len
+                                            } else if fi == 0 {
+                                                len - 1
+                                            } else {
+                                                fi - 1
+                                            });
+                                            st.request_paint();
+                                            return;
+                                        }
+                                    }
                                     let delta = match vk {
-                                        0x26 => -52.0,
-                                        0x28 => 52.0,
+                                        x if x == VK_UP.0 => -52.0,
+                                        x if x == VK_DOWN.0 => 52.0,
                                         0x21 => -200.0,
                                         _ => 200.0,
                                     };
@@ -2429,6 +2485,9 @@ unsafe extern "system" fn settings_wndproc(
                         }
                     }
                 });
+                if let Some(op) = deferred {
+                    execute_deferred_settings_op(op);
+                }
             }
             return LRESULT(0);
         }
@@ -2528,6 +2587,7 @@ unsafe extern "system" fn settings_wndproc(
             SETTINGS_STATE.with(|cell| {
                 if let Ok(mut b) = cell.try_borrow_mut() {
                     if let Some(st) = b.as_mut() {
+                        st.focus_idx = None;
                         let sc = st.scale();
                         let dx = px / sc;
                         let dy = py / sc;
@@ -2710,25 +2770,29 @@ unsafe extern "system" fn settings_wndproc(
                 let _ = ReleaseCapture();
             }
             if let Some(op) = deferred {
-                match op {
-                    DeferredSettingsOp::Hide(h) => {
-                        let _ = ShowWindow(h, SW_HIDE);
-                    }
-                    DeferredSettingsOp::OpenUri(uri) => {
-                        open_uri(&uri);
-                    }
-                    DeferredSettingsOp::Quit(owner) => {
-                        if !owner.is_invalid() {
-                            let _ = PostMessageW(owner, WM_CLOSE, WPARAM(0), LPARAM(0));
-                        }
-                    }
-                }
+                execute_deferred_settings_op(op);
             }
             return LRESULT(0);
         }
         _ => {}
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+unsafe fn execute_deferred_settings_op(op: DeferredSettingsOp) {
+    match op {
+        DeferredSettingsOp::Hide(h) => {
+            let _ = ShowWindow(h, SW_HIDE);
+        }
+        DeferredSettingsOp::OpenUri(uri) => {
+            open_uri(&uri);
+        }
+        DeferredSettingsOp::Quit(owner) => {
+            if !owner.is_invalid() {
+                let _ = PostMessageW(owner, WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
 }
 
 fn ensure_init(owner_hwnd: HWND, notify_msg: u32, cfg: &Config, dark: bool) {
@@ -2932,6 +2996,7 @@ fn ensure_init(owner_hwnd: HWND, notify_msg: u32, cfg: &Config, dark: bool) {
                 max_scroll: 0.0,
                 hovered: None,
                 pressed: None,
+                focus_idx: None,
                 tracking_mouse: false,
                 opacity_slider_rect: None,
                 dragging_opacity: false,

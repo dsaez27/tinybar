@@ -278,16 +278,26 @@ impl Config {
     }
 
     pub fn load() -> Self {
+        const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
         let path = Self::config_path();
         if path.exists() {
-            if let Ok(content) = fs::read_to_string(&path) {
-                if let Ok(mut cfg) = toml::from_str::<Config>(&content) {
-                    cfg.sanitize();
-                    return cfg;
+            let within_limit = fs::metadata(&path)
+                .map(|m| m.len() <= MAX_CONFIG_BYTES)
+                .unwrap_or(false);
+            if within_limit {
+                if let Ok(content) = fs::read_to_string(&path) {
+                    if let Ok(mut cfg) = toml::from_str::<Config>(&content) {
+                        cfg.sanitize();
+                        return cfg;
+                    }
                 }
             }
-            // Back up invalid user config before falling back to defaults
+            // Rotate previous backup (.toml.bak -> .toml.bak2) before overwriting
             let bak = path.with_extension("toml.bak");
+            let bak2 = path.with_extension("toml.bak2");
+            if bak.exists() {
+                let _ = fs::rename(&bak, &bak2);
+            }
             let _ = fs::copy(&path, &bak);
             return Self::default();
         }

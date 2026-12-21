@@ -776,7 +776,7 @@ pub fn show_windows(
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
             if animate {
-                SetTimer(hwnd, TIMER_PREVIEW_ANIM, 8, None);
+                SetTimer(hwnd, TIMER_PREVIEW_ANIM, 16, None);
             } else {
                 let _ = KillTimer(hwnd, TIMER_PREVIEW_ANIM);
             }

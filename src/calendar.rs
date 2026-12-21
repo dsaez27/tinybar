@@ -28,7 +28,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE, VK_LEFT, VK_RIGHT,
+    GetAsyncKeyState, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_DOWN, VK_ESCAPE, VK_LEFT,
+    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClassNameW, GetWindowRect,
@@ -108,6 +109,7 @@ struct CalendarState {
     cells: Vec<DayCell>,
     hovered: Option<CalHit>,
     pressed: Option<CalHit>,
+    focus_btn: Option<u8>,
     tracking_mouse: bool,
     wheel_accum: i32,
     target_x: i32,
@@ -275,6 +277,10 @@ impl CalendarState {
         self.view_year = year;
         self.view_month = month;
         self.cells = build_month_cells(year, month);
+    }
+
+    fn show_today_btn(&self) -> bool {
+        self.view_year != self.today_year || self.view_month != self.today_month
     }
 
     fn step_month(&mut self, delta: i32) {
@@ -472,8 +478,7 @@ impl CalendarState {
             self.rt.DrawRoundedRectangle(&outer_rr, &border_b, 1.0, None);
 
             // 1. GNOME-style Hero Date Header
-            let show_today_btn =
-                self.view_year != self.today_year || self.view_month != self.today_month;
+            let show_today_btn = self.show_today_btn();
             let hero_right = if show_today_btn { w - 72.0 } else { w - 20.0 };
             let weekday_lbl = weekday_name_es(self.today_dow);
             draw_text(
@@ -730,6 +735,29 @@ impl CalendarState {
                 &fg_b,
             );
 
+            if let Some(fb) = self.focus_btn {
+                let target = match fb {
+                    0 => Some((self.prev_rect(), 15.0)),
+                    1 if show_today_btn => Some((self.today_btn_rect(), 12.0)),
+                    2 => Some((self.next_rect(), 15.0)),
+                    3 => Some((self.notif_btn_rect(), 8.0)),
+                    _ => None,
+                };
+                if let Some((fr, rad)) = target {
+                    let focus_r = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: (fr.left - 1.5).max(1.5),
+                            top: (fr.top - 1.5).max(1.5),
+                            right: (fr.right + 1.5).min(w - 1.5),
+                            bottom: (fr.bottom + 1.5).min(h - 1.5),
+                        },
+                        radiusX: rad,
+                        radiusY: rad,
+                    };
+                    self.rt.DrawRoundedRectangle(&focus_r, &accent_b, 2.0, None);
+                }
+            }
+
             let res = self.rt.EndDraw(None, None);
             if crate::theme::is_recreate_target(&res) {
                 self.recreate_target();
@@ -849,6 +877,7 @@ unsafe fn hide_calendar_window(hwnd: HWND) {
             if let Some(st) = b.as_mut() {
                 st.hovered = None;
                 st.pressed = None;
+                st.focus_btn = None;
                 st.tracking_mouse = false;
                 st.wheel_accum = 0;
                 let _ = st.rt.Resize(&D2D_SIZE_U {
@@ -957,8 +986,31 @@ unsafe extern "system" fn cal_wndproc(
             if vk == VK_ESCAPE.0 {
                 hide_calendar_window(hwnd);
                 return LRESULT(0);
-            } else if vk == VK_LEFT.0 || vk == VK_RIGHT.0 {
-                let delta = if vk == VK_LEFT.0 { -1 } else { 1 };
+            } else if vk == VK_TAB.0 {
+                let shift_down = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                CAL_STATE.with(|cell| {
+                    if let Ok(mut b) = cell.try_borrow_mut() {
+                        if let Some(st) = b.as_mut() {
+                            let order: &[u8] = if st.show_today_btn() {
+                                &[1, 0, 2, 3]
+                            } else {
+                                &[0, 2, 3]
+                            };
+                            let next = match st.focus_btn.and_then(|cur| order.iter().position(|&x| x == cur)) {
+                                None => if shift_down { order[order.len() - 1] } else { order[0] },
+                                Some(pos) if shift_down => {
+                                    order[if pos == 0 { order.len() - 1 } else { pos - 1 }]
+                                }
+                                Some(pos) => order[(pos + 1) % order.len()],
+                            };
+                            st.focus_btn = Some(next);
+                            st.request_paint();
+                        }
+                    }
+                });
+                return LRESULT(0);
+            } else if vk == VK_LEFT.0 || vk == VK_RIGHT.0 || vk == VK_UP.0 || vk == VK_DOWN.0 {
+                let delta = if vk == VK_LEFT.0 || vk == VK_UP.0 { -1 } else { 1 };
                 CAL_STATE.with(|cell| {
                     if let Ok(mut b) = cell.try_borrow_mut() {
                         if let Some(st) = b.as_mut() {
@@ -967,6 +1019,39 @@ unsafe extern "system" fn cal_wndproc(
                         }
                     }
                 });
+                return LRESULT(0);
+            } else if vk == VK_RETURN.0 || vk == VK_SPACE.0 {
+                let mut open_notifs = false;
+                CAL_STATE.with(|cell| {
+                    if let Ok(mut b) = cell.try_borrow_mut() {
+                        if let Some(st) = b.as_mut() {
+                            match st.focus_btn {
+                                Some(0) => {
+                                    st.step_month(-1);
+                                    st.request_paint();
+                                }
+                                Some(1) if st.show_today_btn() => {
+                                    st.refresh_today();
+                                    let (ty, tm) = (st.today_year, st.today_month);
+                                    st.set_month(ty, tm);
+                                    st.selected = None;
+                                    st.focus_btn = Some(0);
+                                    st.request_paint();
+                                }
+                                Some(2) => {
+                                    st.step_month(1);
+                                    st.request_paint();
+                                }
+                                Some(3) => open_notifs = true,
+                                _ => {}
+                            }
+                        }
+                    }
+                });
+                if open_notifs {
+                    hide_calendar_window(hwnd);
+                    open_calendar_center();
+                }
                 return LRESULT(0);
             } else if vk == 0x24 || vk == 0x54 {
                 // Home or 'T' jumps back to Today (matching "Hoy" button)
@@ -1052,6 +1137,7 @@ unsafe extern "system" fn cal_wndproc(
                 if let Ok(mut b) = cell.try_borrow_mut() {
                     if let Some(st) = b.as_mut() {
                         let sc = st.scale();
+                        st.focus_btn = None;
                         st.pressed = st.hit_test(px / sc, py / sc);
                     }
                 }
@@ -1313,6 +1399,7 @@ fn ensure_init(
                 cells,
                 hovered: None,
                 pressed: None,
+                focus_btn: None,
                 tracking_mouse: false,
                 wheel_accum: 0,
                 target_x: 0,
@@ -1434,6 +1521,7 @@ pub fn toggle(
             st.selected = None;
             st.hovered = None;
             st.pressed = None;
+            st.focus_btn = None;
             st.tracking_mouse = false;
             st.wheel_accum = 0;
             st.material = material;
@@ -1459,7 +1547,12 @@ pub fn toggle(
 
             let mon = taskbar_native::monitor_rect_at(anchor_x, bar_top_y);
             let gap = (10.0 * scale).round() as i32;
-            let slide_px = (12.0 * scale).round() as i32;
+            let anim_on = crate::system_info::animations_enabled();
+            let slide_px = if anim_on {
+                (12.0 * scale).round() as i32
+            } else {
+                0
+            };
             let x = (anchor_x - px_w / 2)
                 .clamp(mon.left + 10, (mon.right - px_w - 10).max(mon.left + 10));
             let y = (bar_top_y - px_h - gap)
@@ -1487,7 +1580,9 @@ pub fn toggle(
             let _ = ShowWindow(hwnd, SW_SHOW);
             taskbar_native::activate_popup(hwnd);
             ensure_mouse_hook(hwnd);
-            SetTimer(hwnd, TIMER_CAL_ANIM, 8, None);
+            if crate::system_info::animations_enabled() {
+                SetTimer(hwnd, TIMER_CAL_ANIM, 16, None);
+            }
             let _ = InvalidateRect(hwnd, None, false);
         }
     }

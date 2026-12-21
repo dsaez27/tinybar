@@ -1,11 +1,11 @@
 use std::cell::RefCell;
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use windows::core::w;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
 };
@@ -27,16 +27,20 @@ use windows::Win32::Graphics::Gdi::{InvalidateRect, ValidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_ESCAPE,
-    VK_RETURN,
+    GetAsyncKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    VK_BACK, VK_DOWN, VK_ESCAPE, VK_LBUTTON, VK_LEFT, VK_LWIN, VK_MBUTTON, VK_MENU, VK_RBUTTON,
+    VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, IsWindowVisible, KillTimer, LoadCursorW,
-    PostMessageW, RegisterClassExW, SetTimer, SetWindowPos, ShowWindow,
-    CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE,
-    WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_PAINT, WM_TIMER,
-    WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowRect,
+    IsWindowVisible, KillTimer, LoadCursorW, PostMessageW, RegisterClassExW, SetTimer,
+    SetWindowPos, SetWindowsHookExW, ShowWindow, SystemParametersInfoW, UnhookWindowsHookEx,
+    CS_HREDRAW, CS_VREDRAW, HHOOK, HWND_TOPMOST, IDC_ARROW, MSLLHOOKSTRUCT,
+    SPI_GETACTIVEWINDOWTRACKING, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WA_INACTIVE, WH_MOUSE_LL, WM_ACTIVATE,
+    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE,
+    WM_PAINT, WM_RBUTTONDOWN, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::backdrop;
@@ -226,6 +230,7 @@ struct QsState {
     battery: Option<BatteryState>,
     hovered: Option<QsHit>,
     pressed: Option<QsHit>,
+    focus_idx: Option<usize>,
     dragging_vol: bool,
     dragging_bright: bool,
     tracking_mouse: bool,
@@ -255,6 +260,7 @@ struct QsState {
     page: QsPage,
     scroll_idx: usize,
     wifi_loading: bool,
+    wifi_ssid: Option<String>,
     wifi_networks: Vec<WifiNetwork>,
     wifi_pw_target: Option<String>,
     wifi_pw_text: String,
@@ -273,6 +279,43 @@ thread_local! {
 impl QsState {
     fn scale(&self) -> f32 {
         (self.dpi / 96.0).max(1.0)
+    }
+
+    fn hit_to_action(&self, hit: QsHit) -> (QsAction, Option<(HWND, u32)>) {
+        let mut owner_info = None;
+        let action = match hit {
+            QsHit::MediaPrev => QsAction::MediaPrev,
+            QsHit::MediaPlayPause => QsAction::MediaPlayPause,
+            QsHit::MediaNext => QsAction::MediaNext,
+            QsHit::MuteBtn | QsHit::AudioToggleMute => QsAction::ToggleMute,
+            QsHit::Tile(0) => QsAction::OpenPage(QsPage::Wifi),
+            QsHit::Tile(1) => QsAction::OpenPage(QsPage::Bluetooth),
+            QsHit::Tile(2) => QsAction::OpenPage(QsPage::Power),
+            QsHit::Tile(3) => QsAction::OpenPage(QsPage::Airplane),
+            QsHit::Tile(4) => QsAction::OpenPage(QsPage::Accessibility),
+            QsHit::Tile(5) => QsAction::OpenPage(QsPage::NightLight),
+            QsHit::Tile(_) => QsAction::None,
+            QsHit::SoundSettings => QsAction::OpenPage(QsPage::Audio),
+            QsHit::DisplayRow => QsAction::OpenUri("ms-settings:display"),
+            QsHit::BatteryBtn => QsAction::OpenPage(QsPage::Power),
+            QsHit::WinSettings => QsAction::OpenUri("ms-settings:"),
+            QsHit::TinyBarSettings => {
+                owner_info = Some((self.owner_hwnd, self.open_settings_msg));
+                QsAction::OpenTinyBarSettings
+            }
+            QsHit::BackBtn => QsAction::OpenPage(QsPage::Main),
+            QsHit::RefreshBtn => QsAction::RefreshPage,
+            QsHit::WifiItem(i) => QsAction::ClickWifi(i),
+            QsHit::WifiDisconnect => QsAction::DisconnectWifi,
+            QsHit::WifiForget(i) => QsAction::ForgetWifi(i),
+            QsHit::WifiPwToggleShow => QsAction::TogglePwShow,
+            QsHit::WifiPwConnect => QsAction::SubmitWifiPassword,
+            QsHit::WifiPwCancel => QsAction::CancelWifiPassword,
+            QsHit::PowerItem(i) => QsAction::SelectPowerPlan(i),
+            QsHit::AccessItem(i) => QsAction::RunAccessItem(i),
+            QsHit::SubpageOpenSettings => QsAction::OpenUri(self.page.settings_uri()),
+        };
+        (action, owner_info)
     }
 
     fn request_paint(&self) {
@@ -1121,7 +1164,7 @@ impl QsState {
             let media_sub = if self.vol.muted || self.vol.percent == 0 {
                 "Salida silenciada · teclas globales"
             } else {
-                "Navegadores, Spotify y reproductores"
+                "Reproducir, pausar o cambiar pista"
             };
             draw_text(
                 &self.rt,
@@ -1262,7 +1305,7 @@ impl QsState {
 
                 let lbl_text = if idx == 0 {
                     if self.net == NetworkState::Connected {
-                        "Conectado"
+                        self.wifi_ssid.as_deref().unwrap_or("Conectado")
                     } else {
                         "Sin red"
                     }
@@ -1279,7 +1322,7 @@ impl QsState {
                         right: tx + tile_w + 2.0,
                         bottom: ty + pill_h + 20.0,
                     },
-                    if is_active || is_hov { &fg_b } else { &muted_b },
+                    &fg_b,
                 );
             }
             y += tile_step_y * 2.0 + 4.0;
@@ -1463,7 +1506,7 @@ impl QsState {
                 br_icon_r,
                 if self.brightness_supported { &fg_b } else { &muted_b },
             );
-            draw_text(&self.rt, &self.icon_fmt, "\u{E76C}", br_open_r, &muted_b);
+            draw_text(&self.rt, &self.icon_fmt, "\u{E7F4}", br_open_r, &muted_b);
 
             let b_cy = (br_top + br_bot) * 0.5;
             self.bright_track = if self.brightness_supported {
@@ -1650,6 +1693,22 @@ impl QsState {
                 draw_text(&self.rt, &self.icon_fmt, glyph, rect, &muted_b);
             }
 
+            if let Some(fi) = self.focus_idx {
+                if let Some((fr, _)) = self.zones.get(fi) {
+                    let focus_r = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: (fr.left - 1.5).max(1.5),
+                            top: (fr.top - 1.5).max(1.5),
+                            right: (fr.right + 1.5).min(w - 1.5),
+                            bottom: (fr.bottom + 1.5).min(h - 1.5),
+                        },
+                        radiusX: 8.0,
+                        radiusY: 8.0,
+                    };
+                    self.rt.DrawRoundedRectangle(&focus_r, &accent_b, 2.0, None);
+                }
+            }
+
             let res = self.rt.EndDraw(None, None);
             if crate::theme::is_recreate_target(&res) {
                 self.recreate_target();
@@ -1684,7 +1743,60 @@ fn hiword(val: usize) -> i16 {
     ((val >> 16) & 0xFFFF) as i16
 }
 
+static ACTIVE_QS_HWND: AtomicIsize = AtomicIsize::new(0);
+static QS_MOUSE_HOOK: AtomicIsize = AtomicIsize::new(0);
+const WM_XBUTTONDOWN: u32 = 0x020B;
+
+/// Global low-level mouse hook active ONLY while Quick Settings is visible.
+/// Ensures any click outside the Control Center dismisses it immediately even when
+/// Windows ActiveWindowTracking or focus rules prevent a fresh `WA_INACTIVE`.
+unsafe extern "system" fn qs_mouse_hook_proc(
+    code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if code >= 0 {
+        let msg = wparam.0 as u32;
+        if matches!(
+            msg,
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
+        ) {
+            let raw = ACTIVE_QS_HWND.load(Ordering::Relaxed);
+            if raw != 0 && lparam.0 != 0 {
+                let qs_hwnd = HWND(raw as *mut std::ffi::c_void);
+                let ms = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+                let mut rc = RECT::default();
+                if GetWindowRect(qs_hwnd, &mut rc).is_ok() {
+                    let pt = ms.pt;
+                    if pt.x < rc.left || pt.x >= rc.right || pt.y < rc.top || pt.y >= rc.bottom {
+                        let _ = PostMessageW(qs_hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
+                }
+            }
+        }
+    }
+    CallNextHookEx(None, code, wparam, lparam)
+}
+
+unsafe fn install_qs_mouse_hook(hwnd: HWND) {
+    ACTIVE_QS_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
+    if QS_MOUSE_HOOK.load(Ordering::Relaxed) == 0 {
+        if let Ok(hook) = SetWindowsHookExW(WH_MOUSE_LL, Some(qs_mouse_hook_proc), None, 0) {
+            QS_MOUSE_HOOK.store(hook.0 as isize, Ordering::SeqCst);
+        }
+    }
+}
+
+unsafe fn uninstall_qs_mouse_hook() {
+    ACTIVE_QS_HWND.store(0, Ordering::SeqCst);
+    let raw = QS_MOUSE_HOOK.swap(0, Ordering::SeqCst);
+    if raw != 0 {
+        let _ = UnhookWindowsHookEx(HHOOK(raw as *mut std::ffi::c_void));
+    }
+}
+
 unsafe fn hide_qs_window(hwnd: HWND, record_deactivate: bool) {
+    uninstall_qs_mouse_hook();
     let _ = KillTimer(hwnd, TIMER_QS_ANIM);
     QS_STATE.with(|cell| {
         if let Ok(mut b) = cell.try_borrow_mut() {
@@ -1702,7 +1814,11 @@ unsafe fn hide_qs_window(hwnd: HWND, record_deactivate: bool) {
                 st.dragging_bright = false;
                 st.hovered = None;
                 st.pressed = None;
+                st.focus_idx = None;
                 st.tracking_mouse = false;
+                qs_backend::zeroize_string(&mut st.wifi_pw_text);
+                st.wifi_pw_target = None;
+                st.wifi_pw_show = false;
                 st.last_deactivated = if record_deactivate {
                     Some(Instant::now())
                 } else {
@@ -1839,6 +1955,30 @@ unsafe extern "system" fn qs_wndproc(
         }
         WM_ACTIVATE => {
             if (wparam.0 & 0xFFFF) == WA_INACTIVE as usize {
+                // If Windows "Activate a window by hovering over it" (ActiveWindowTracking) is ON,
+                // moving the mouse off Quick Settings fires WA_INACTIVE with no click and no
+                // task-switch shortcut. Ignore that hover-only deactivation so it stays open until
+                // the user clicks outside (handled by WH_MOUSE_LL) or presses Esc/Alt+Tab/Win.
+                let mut tracking_on: i32 = 0;
+                let hover_tracking = SystemParametersInfoW(
+                    SPI_GETACTIVEWINDOWTRACKING,
+                    0,
+                    Some(&mut tracking_on as *mut i32 as *mut std::ffi::c_void),
+                    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+                )
+                .is_ok()
+                    && tracking_on != 0;
+                if hover_tracking {
+                    let btn_down = (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0
+                        || (GetAsyncKeyState(VK_RBUTTON.0 as i32) as u16 & 0x8000) != 0
+                        || (GetAsyncKeyState(VK_MBUTTON.0 as i32) as u16 & 0x8000) != 0;
+                    let switcher_down = (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0
+                        || (GetAsyncKeyState(VK_LWIN.0 as i32) as u16 & 0x8000) != 0
+                        || (GetAsyncKeyState(VK_RWIN.0 as i32) as u16 & 0x8000) != 0;
+                    if !btn_down && !switcher_down {
+                        return LRESULT(0);
+                    }
+                }
                 let mut hide_now = false;
                 let mut was_dragging = false;
                 QS_STATE.with(|cell| {
@@ -1870,7 +2010,7 @@ unsafe extern "system" fn qs_wndproc(
                     if let Ok(mut b) = cell.try_borrow_mut() {
                         if let Some(st) = b.as_mut() {
                             if st.wifi_pw_target.take().is_some() {
-                                st.wifi_pw_text.clear();
+                                qs_backend::zeroize_string(&mut st.wifi_pw_text);
                                 st.wifi_status = None;
                                 st.request_paint();
                                 return true;
@@ -1879,6 +2019,7 @@ unsafe extern "system" fn qs_wndproc(
                                 st.page = QsPage::Main;
                                 st.scroll_idx = 0;
                                 st.hovered = None;
+                                st.focus_idx = None;
                                 st.request_paint();
                                 return true;
                             }
@@ -1912,6 +2053,107 @@ unsafe extern "system" fn qs_wndproc(
                     submit_wifi_password_checked(hwnd, ssid, pw);
                     return LRESULT(0);
                 }
+            }
+
+            // Keyboard navigation (Tab / Shift+Tab / Arrows / Space / Enter) when not typing a password
+            let mut kb_action: Option<(QsAction, Option<(HWND, u32)>)> = None;
+            let mut kb_vol: Option<u8> = None;
+            let mut kb_bright: Option<u8> = None;
+            let shift_down = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+            let handled = QS_STATE.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(st) = b.as_mut() {
+                        if st.wifi_pw_target.is_some() {
+                            return false;
+                        }
+                        let len = st.zones.len();
+                        if len == 0 {
+                            return false;
+                        }
+                        if vk == VK_TAB.0 {
+                            let next = match st.focus_idx {
+                                None => if shift_down { len - 1 } else { 0 },
+                                Some(i) if shift_down => if i == 0 { len - 1 } else { i - 1 },
+                                Some(i) => (i + 1) % len,
+                            };
+                            st.focus_idx = Some(next);
+                            st.request_paint();
+                            return true;
+                        } else if vk == VK_DOWN.0 {
+                            let next = match st.focus_idx {
+                                None => 0,
+                                Some(i) => (i + 1) % len,
+                            };
+                            st.focus_idx = Some(next);
+                            st.request_paint();
+                            return true;
+                        } else if vk == VK_UP.0 {
+                            let next = match st.focus_idx {
+                                None => len - 1,
+                                Some(0) => len - 1,
+                                Some(i) => i - 1,
+                            };
+                            st.focus_idx = Some(next);
+                            st.request_paint();
+                            return true;
+                        } else if vk == VK_LEFT.0 || vk == VK_RIGHT.0 {
+                            let delta: i16 = if vk == VK_RIGHT.0 { 5 } else { -5 };
+                            let focused_hit = st.focus_idx.and_then(|i| st.zones.get(i).map(|z| z.1));
+                            match focused_hit {
+                                Some(QsHit::MuteBtn | QsHit::SoundSettings | QsHit::AudioToggleMute)
+                                    if st.vol.available =>
+                                {
+                                    let p = (st.vol.percent as i16 + delta).clamp(0, 100) as u8;
+                                    st.vol.percent = p;
+                                    if p > 0 {
+                                        st.vol.muted = false;
+                                    }
+                                    kb_vol = Some(p);
+                                    st.request_paint();
+                                    return true;
+                                }
+                                Some(QsHit::DisplayRow) if st.brightness_supported => {
+                                    let p = (st.brightness as i16 + delta).clamp(0, 100) as u8;
+                                    st.brightness = p;
+                                    kb_bright = Some(p);
+                                    st.request_paint();
+                                    return true;
+                                }
+                                _ => {
+                                    let next = match st.focus_idx {
+                                        None => 0,
+                                        Some(i) if vk == VK_RIGHT.0 => (i + 1) % len,
+                                        Some(0) => len - 1,
+                                        Some(i) => i - 1,
+                                    };
+                                    st.focus_idx = Some(next);
+                                    st.request_paint();
+                                    return true;
+                                }
+                            }
+                        } else if vk == VK_RETURN.0 || vk == VK_SPACE.0 {
+                            if let Some(fi) = st.focus_idx {
+                                if let Some((_, hit)) = st.zones.get(fi).copied() {
+                                    kb_action = Some(st.hit_to_action(hit));
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+                false
+            });
+            if let Some(p) = kb_vol {
+                system_info::set_volume_percent(p);
+            }
+            if let Some(b) = kb_bright {
+                system_info::set_brightness_percent(b);
+            }
+            if let Some((act, owner_info)) = kb_action {
+                dispatch_qs_action(hwnd, act, owner_info);
+            }
+            if handled {
+                return LRESULT(0);
             }
         }
         WM_CHAR => {
@@ -1985,6 +2227,7 @@ unsafe extern "system" fn qs_wndproc(
                                 }
                                 let max_vis = ((QS_H - FOOTER_H - 94.0) / 46.0).floor().max(1.0) as usize;
                                 st.scroll_idx = st.scroll_idx.min(nets.len().saturating_sub(max_vis));
+                                st.wifi_ssid = nets.iter().find(|n| n.connected).map(|n| n.ssid.clone());
                                 st.wifi_networks = nets;
                                 st.request_paint();
                             }
@@ -2003,7 +2246,7 @@ unsafe extern "system" fn qs_wndproc(
                                 st.wifi_status = Some(msg);
                                 if ok {
                                     st.wifi_pw_target = None;
-                                    st.wifi_pw_text.clear();
+                                    qs_backend::zeroize_string(&mut st.wifi_pw_text);
                                 } else if let Some(ssid) = failed_ssid {
                                     // Prompt for password on failed saved/new connect so user can fix a stale key.
                                     st.wifi_pw_target = Some(ssid);
@@ -2197,8 +2440,10 @@ unsafe extern "system" fn qs_wndproc(
                             }
                         }
                         if !captured {
+                            st.focus_idx = None;
                             st.pressed = st.hit_test(dx, dy);
                         } else {
+                            st.focus_idx = None;
                             st.pressed = None;
                         }
                     }
@@ -2235,40 +2480,9 @@ unsafe extern "system" fn qs_wndproc(
                         let pressed = st.pressed.take();
                         if let Some(hit) = st.hit_test(px / sc, py / sc) {
                             if pressed == Some(hit) {
-                                action = match hit {
-                                    QsHit::MediaPrev => QsAction::MediaPrev,
-                                    QsHit::MediaPlayPause => QsAction::MediaPlayPause,
-                                    QsHit::MediaNext => QsAction::MediaNext,
-                                    QsHit::MuteBtn | QsHit::AudioToggleMute => QsAction::ToggleMute,
-                                    QsHit::Tile(0) => QsAction::OpenPage(QsPage::Wifi),
-                                    QsHit::Tile(1) => QsAction::OpenPage(QsPage::Bluetooth),
-                                    QsHit::Tile(2) => QsAction::OpenPage(QsPage::Power),
-                                    QsHit::Tile(3) => QsAction::OpenPage(QsPage::Airplane),
-                                    QsHit::Tile(4) => QsAction::OpenPage(QsPage::Accessibility),
-                                    QsHit::Tile(5) => QsAction::OpenPage(QsPage::NightLight),
-                                    QsHit::Tile(_) => QsAction::None,
-                                    QsHit::SoundSettings => QsAction::OpenPage(QsPage::Audio),
-                                    QsHit::DisplayRow => QsAction::OpenUri("ms-settings:display"),
-                                    QsHit::BatteryBtn => QsAction::OpenPage(QsPage::Power),
-                                    QsHit::WinSettings => QsAction::OpenUri("ms-settings:"),
-                                    QsHit::TinyBarSettings => {
-                                        owner_info = Some((st.owner_hwnd, st.open_settings_msg));
-                                        QsAction::OpenTinyBarSettings
-                                    }
-                                    QsHit::BackBtn => QsAction::OpenPage(QsPage::Main),
-                                    QsHit::RefreshBtn => QsAction::RefreshPage,
-                                    QsHit::WifiItem(i) => QsAction::ClickWifi(i),
-                                    QsHit::WifiDisconnect => QsAction::DisconnectWifi,
-                                    QsHit::WifiForget(i) => QsAction::ForgetWifi(i),
-                                    QsHit::WifiPwToggleShow => QsAction::TogglePwShow,
-                                    QsHit::WifiPwConnect => QsAction::SubmitWifiPassword,
-                                    QsHit::WifiPwCancel => QsAction::CancelWifiPassword,
-                                    QsHit::PowerItem(i) => QsAction::SelectPowerPlan(i),
-                                    QsHit::AccessItem(i) => QsAction::RunAccessItem(i),
-                                    QsHit::SubpageOpenSettings => {
-                                        QsAction::OpenUri(st.page.settings_uri())
-                                    }
-                                };
+                                let (act, oi) = st.hit_to_action(hit);
+                                action = act;
+                                owner_info = oi;
                             }
                         }
                     }
@@ -2278,7 +2492,28 @@ unsafe extern "system" fn qs_wndproc(
                 let _ = ReleaseCapture();
                 return LRESULT(0);
             }
-            match action {
+            dispatch_qs_action(hwnd, action, owner_info);
+            return LRESULT(0);
+        }
+        WM_CLOSE => {
+            hide_qs_window(hwnd, true);
+            return LRESULT(0);
+        }
+        WM_DESTROY => {
+            uninstall_qs_mouse_hook();
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+unsafe fn dispatch_qs_action(
+    hwnd: HWND,
+    action: QsAction,
+    owner_info: Option<(HWND, u32)>,
+) {
+    match action {
                 QsAction::None => {}
                 QsAction::MediaPrev => system_info::media_prev(),
                 QsAction::MediaPlayPause => system_info::media_play_pause(),
@@ -2303,7 +2538,7 @@ unsafe extern "system" fn qs_wndproc(
                                 st.scroll_idx = 0;
                                 st.hovered = None;
                                 st.wifi_pw_target = None;
-                                st.wifi_pw_text.clear();
+                                qs_backend::zeroize_string(&mut st.wifi_pw_text);
                                 st.wifi_status = None;
                                 match page {
                                     QsPage::Wifi => st.wifi_loading = true,
@@ -2444,7 +2679,7 @@ unsafe extern "system" fn qs_wndproc(
                         if let Ok(mut b) = cell.try_borrow_mut() {
                             if let Some(st) = b.as_mut() {
                                 st.wifi_pw_target = None;
-                                st.wifi_pw_text.clear();
+                                qs_backend::zeroize_string(&mut st.wifi_pw_text);
                                 st.wifi_status = None;
                                 st.request_paint();
                             }
@@ -2479,7 +2714,12 @@ unsafe extern "system" fn qs_wndproc(
                 QsAction::RunAccessItem(idx) => {
                     if let Some((_, _, _, target)) = ACCESS_ITEMS.get(idx) {
                         hide();
-                        system_info::open_uri(target);
+                        if target.ends_with(".exe") {
+                            let exe = system_info::system32_exe(target);
+                            let _ = std::process::Command::new(exe).spawn();
+                        } else {
+                            system_info::open_uri(target);
+                        }
                     }
                 }
                 QsAction::OpenUri(uri) => {
@@ -2495,11 +2735,6 @@ unsafe extern "system" fn qs_wndproc(
                     }
                 }
             }
-            return LRESULT(0);
-        }
-        _ => {}
-    }
-    DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
 fn ensure_init(
@@ -2686,6 +2921,7 @@ fn ensure_init(
                 battery: None,
                 hovered: None,
                 pressed: None,
+                focus_idx: None,
                 dragging_vol: false,
                 dragging_bright: false,
                 tracking_mouse: false,
@@ -2715,6 +2951,7 @@ fn ensure_init(
                 page: QsPage::Main,
                 scroll_idx: 0,
                 wifi_loading: false,
+                wifi_ssid: None,
                 wifi_networks: Vec::new(),
                 wifi_pw_target: None,
                 wifi_pw_text: String::new(),
@@ -2776,8 +3013,9 @@ fn spawn_wifi_scan(hwnd: HWND) {
     });
 }
 
-fn submit_wifi_password_checked(hwnd: HWND, ssid: String, pw: String) {
+fn submit_wifi_password_checked(hwnd: HWND, ssid: String, mut pw: String) {
     if pw.chars().count() < 8 {
+        qs_backend::zeroize_string(&mut pw);
         QS_STATE.with(|cell| {
             if let Ok(mut b) = cell.try_borrow_mut() {
                 if let Some(st) = b.as_mut() {
@@ -2791,7 +3029,7 @@ fn submit_wifi_password_checked(hwnd: HWND, ssid: String, pw: String) {
     start_wifi_connect(hwnd, ssid, Some(pw), false);
 }
 
-fn start_wifi_connect(hwnd: HWND, ssid: String, password: Option<String>, create_open: bool) {
+fn start_wifi_connect(hwnd: HWND, ssid: String, mut password: Option<String>, create_open: bool) {
     QS_STATE.with(|cell| {
         if let Ok(mut b) = cell.try_borrow_mut() {
             if let Some(st) = b.as_mut() {
@@ -2804,6 +3042,9 @@ fn start_wifi_connect(hwnd: HWND, ssid: String, password: Option<String>, create
     std::thread::spawn(move || {
         let ssid_fail = ssid.clone();
         let res = qs_backend::connect_wifi(&ssid, password.as_deref(), create_open);
+        if let Some(ref mut pw) = password {
+            qs_backend::zeroize_string(pw);
+        }
         if let Ok(mut g) = PENDING_WIFI_STATUS.lock() {
             *g = Some(match res {
                 Ok(msg) => (msg, true, None),
@@ -2951,13 +3192,24 @@ pub fn toggle(
                         .clamp(mon.left + margin, (mon.right - px_w - margin).max(mon.left + margin));
                     let y = (bar_top_y - px_h - gap)
                         .clamp(mon.top + margin, (mon.bottom - px_h - margin).max(mon.top + margin));
-                    let slide_px = (12.0 * sc).round() as i32;
+                    let anim_on = crate::system_info::animations_enabled();
+                    let slide_px = if anim_on {
+                        (12.0 * sc).round() as i32
+                    } else {
+                        0
+                    };
 
                     st.target_x = x;
                     st.target_y = y;
                     st.slide_px = slide_px;
                     st.page = QsPage::Main;
                     st.scroll_idx = 0;
+                    st.focus_idx = None;
+                    st.wifi_ssid = if sys.network == NetworkState::Connected {
+                        qs_backend::connected_wifi_ssid()
+                    } else {
+                        None
+                    };
                     st.wifi_pw_target = None;
                     st.wifi_pw_text.clear();
                     st.wifi_status = None;
@@ -2975,10 +3227,11 @@ pub fn toggle(
         }
         return;
     }
-    if let Some((h, x, start_y, px_w, px_h, _)) = show_cmd {
+    if let Some((h, x, start_y, px_w, px_h, slide_px)) = show_cmd {
         unsafe {
             let _ = SetWindowPos(h, HWND_TOPMOST, x, start_y, px_w, px_h, SWP_SHOWWINDOW);
             taskbar_native::activate_popup(h);
+            install_qs_mouse_hook(h);
             QS_STATE.with(|cell| {
                 if let Ok(mut b) = cell.try_borrow_mut() {
                     if let Some(st) = b.as_mut() {
@@ -2987,7 +3240,9 @@ pub fn toggle(
                 }
             });
             let _ = InvalidateRect(h, None, false);
-            SetTimer(h, TIMER_QS_ANIM, 8, None);
+            if slide_px > 0 {
+                SetTimer(h, TIMER_QS_ANIM, 16, None);
+            }
         }
     }
 }

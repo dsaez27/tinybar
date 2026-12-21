@@ -1369,9 +1369,19 @@ fn usage_path() -> PathBuf {
     PathBuf::from("palette_usage.txt")
 }
 
+const MAX_STATE_FILE_BYTES: u64 = 1024 * 1024;
+
+fn read_bounded_text(path: &Path, max_bytes: u64) -> Option<String> {
+    let meta = fs::metadata(path).ok()?;
+    if meta.len() > max_bytes {
+        return None;
+    }
+    fs::read_to_string(path).ok()
+}
+
 fn load_usage() -> HashMap<String, u32> {
     let mut map = HashMap::new();
-    if let Ok(text) = fs::read_to_string(usage_path()) {
+    if let Some(text) = read_bounded_text(&usage_path(), MAX_STATE_FILE_BYTES) {
         for line in text.lines() {
             if let Some((n, path)) = line.split_once('\t') {
                 if let Ok(count) = n.parse::<u32>() {
@@ -1388,7 +1398,7 @@ fn palette_pos_path() -> PathBuf {
 }
 
 fn load_palette_pos() -> Option<(i32, i32)> {
-    let text = fs::read_to_string(palette_pos_path()).ok()?;
+    let text = read_bounded_text(&palette_pos_path(), MAX_STATE_FILE_BYTES)?;
     let (x, y) = text.trim().split_once(',')?;
     Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
 }
@@ -1425,7 +1435,7 @@ fn serialize_collapsed_sections(sections: &HashSet<String>) -> String {
 }
 
 fn load_collapsed_sections() -> HashSet<String> {
-    fs::read_to_string(palette_collapsed_path())
+    read_bounded_text(&palette_collapsed_path(), MAX_STATE_FILE_BYTES)
         .map(|text| parse_collapsed_sections(&text))
         .unwrap_or_default()
 }
@@ -1452,7 +1462,7 @@ fn palette_size_path() -> PathBuf {
 }
 
 fn load_palette_size() -> Option<(f32, f32)> {
-    let text = fs::read_to_string(palette_size_path()).ok()?;
+    let text = read_bounded_text(&palette_size_path(), MAX_STATE_FILE_BYTES)?;
     let (w_s, h_s) = text.trim().split_once(',')?;
     let w: f32 = w_s.trim().parse().ok()?;
     let h: f32 = h_s.trim().parse().ok()?;
@@ -1601,25 +1611,25 @@ fn run_power_action(btn: FooterBtn) {
     match btn {
         FooterBtn::Settings => crate::request_open_settings(),
         FooterBtn::Lock => {
-            let _ = std::process::Command::new("rundll32.exe")
+            let _ = std::process::Command::new(crate::system_info::system32_exe("rundll32.exe"))
                 .args(["user32.dll,LockWorkStation"])
                 .creation_flags(CREATE_NO_WINDOW)
                 .spawn();
         }
         FooterBtn::Sleep => {
-            let _ = std::process::Command::new("rundll32.exe")
+            let _ = std::process::Command::new(crate::system_info::system32_exe("rundll32.exe"))
                 .args(["powrprof.dll,SetSuspendState", "0,1,0"])
                 .creation_flags(CREATE_NO_WINDOW)
                 .spawn();
         }
         FooterBtn::Restart => {
-            let _ = std::process::Command::new("shutdown")
+            let _ = std::process::Command::new(crate::system_info::system32_exe("shutdown.exe"))
                 .args(["/r", "/t", "0"])
                 .creation_flags(CREATE_NO_WINDOW)
                 .spawn();
         }
         FooterBtn::Shutdown => {
-            let _ = std::process::Command::new("shutdown")
+            let _ = std::process::Command::new(crate::system_info::system32_exe("shutdown.exe"))
                 .args(["/s", "/t", "0"])
                 .creation_flags(CREATE_NO_WINDOW)
                 .spawn();
@@ -2780,7 +2790,7 @@ impl StartMenuState {
                 draw_text(
                     &self.rt,
                     &self.search_fmt,
-                    "Buscar aplicaciones, comandos o pregunta a la IA…",
+                    "Buscar apps, comandos o IA…",
                     text_rect,
                     &muted_brush,
                     true,
@@ -3383,7 +3393,7 @@ impl StartMenuState {
             } else if self.pending_power.is_some() {
                 "Enter de nuevo para confirmar".to_string()
             } else {
-                "↑↓ · Enter · Alt+Enter admin · Tab acciones · Esc".to_string()
+                "↑↓ navegar · Alt+Enter admin · Tab acciones".to_string()
             };
             let center_brush = if self.status.is_some() || self.pending_power.is_some() {
                 &accent_brush
@@ -4966,7 +4976,12 @@ pub fn toggle(
 
             // Independent centered overlay (Command Palette style), NOT anchored
             // to the bar: the anchor point only selects which monitor to center on.
-            let slide_px = (10.0 * scale).round() as i32;
+            let anim_on = crate::system_info::animations_enabled();
+            let slide_px = if anim_on {
+                (10.0 * scale).round() as i32
+            } else {
+                0
+            };
             if st.palette_position != palette_position {
                 // Mode changed in Settings: forget the dragged spot
                 st.custom_pos = None;
@@ -5013,7 +5028,7 @@ pub fn toggle(
             st.slide_px = slide_px;
             st.anim_start = Instant::now();
             st.opening = true;
-            st.anim_running = true;
+            st.anim_running = slide_px > 0;
 
             Some((st.hwnd, x, y + slide_px, px_w, px_h))
         }
@@ -5039,7 +5054,9 @@ pub fn toggle(
                     }
                 }
             });
-            SetTimer(hwnd, TIMER_START_ANIM, 8, None);
+            if crate::system_info::animations_enabled() {
+                SetTimer(hwnd, TIMER_START_ANIM, 16, None);
+            }
             let _ = InvalidateRect(hwnd, None, false);
         }
     }

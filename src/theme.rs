@@ -3,6 +3,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use windows::core::w;
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
+use windows::Win32::Graphics::Gdi::{
+    GetSysColor, COLOR_BTNFACE, COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT,
+    COLOR_WINDOW, COLOR_WINDOWTEXT,
+};
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, IDWriteTextFormat, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
     DWRITE_WORD_WRAPPING_NO_WRAP,
@@ -237,7 +241,43 @@ pub fn accent_color(preset: AccentPreset, dark: bool) -> D2D1_COLOR_F {
     }
 }
 
+fn sys_color(idx: windows::Win32::Graphics::Gdi::SYS_COLOR_INDEX, a: f32) -> D2D1_COLOR_F {
+    let c = unsafe { GetSysColor(idx) };
+    rgba(
+        (c & 0xFF) as f32 / 255.0,
+        ((c >> 8) & 0xFF) as f32 / 255.0,
+        ((c >> 16) & 0xFF) as f32 / 255.0,
+        a,
+    )
+}
+
 pub fn palette(preset: AccentPreset, dark: bool, glass_opacity: u8) -> ThemePalette {
+    if crate::system_info::is_high_contrast() {
+        let win = sys_color(COLOR_WINDOW, 1.0);
+        let btn = sys_color(COLOR_BTNFACE, 1.0);
+        let text = sys_color(COLOR_WINDOWTEXT, 1.0);
+        let muted = sys_color(COLOR_GRAYTEXT, 1.0);
+        let hi = sys_color(COLOR_HIGHLIGHT, 1.0);
+        let hi_fg = sys_color(COLOR_HIGHLIGHTTEXT, 1.0);
+        return ThemePalette {
+            fg: text,
+            muted,
+            dim: muted,
+            solid_bg: win,
+            glass_tint: win,
+            settings_tint: win,
+            card_bg: btn,
+            footer_bg: win,
+            hover_bg: rgba(hi.r, hi.g, hi.b, 0.25),
+            active_bg: rgba(hi.r, hi.g, hi.b, 0.35),
+            border: text,
+            specular_top: text,
+            accent: hi,
+            accent_fg: hi_fg,
+            switch_off: btn,
+            danger_hover: rgba(hi.r, hi.g, hi.b, 0.50),
+        };
+    }
     let accent = accent_color(preset, dark);
     let accent_lum = 0.2126 * accent.r + 0.7152 * accent.g + 0.0722 * accent.b;
     let accent_fg = if accent_lum > 0.62 {

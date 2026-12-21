@@ -726,7 +726,7 @@ pub fn begin(bar_hwnd: HWND, trigger_rect: RECT) {
         }
 
         if start_anim {
-            SetTimer(hwnd, TIMER_PEEK_ANIM, 8, None);
+            SetTimer(hwnd, TIMER_PEEK_ANIM, 16, None);
         }
         if start_watchdog {
             SetTimer(hwnd, TIMER_PEEK_WATCHDOG, 140, None);
@@ -760,7 +760,7 @@ pub fn end() {
                 let _ = KillTimer(hwnd, TIMER_PEEK_WATCHDOG);
             }
             if start_anim {
-                SetTimer(hwnd, TIMER_PEEK_ANIM, 8, None);
+                SetTimer(hwnd, TIMER_PEEK_ANIM, 16, None);
             }
         }
     }

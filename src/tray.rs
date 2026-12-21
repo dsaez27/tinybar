@@ -3289,7 +3289,12 @@ pub fn toggle_system_tray(
 
             let mon = taskbar_native::monitor_rect_at(anchor_x, bar_top_y);
             let gap = (10.0 * scale).round() as i32;
-            let slide_px = (10.0 * scale).round() as i32;
+            let anim_on = crate::system_info::animations_enabled();
+            let slide_px = if anim_on {
+                (10.0 * scale).round() as i32
+            } else {
+                0
+            };
             let x = (anchor_x - px_w / 2)
                 .clamp(mon.left + 10, (mon.right - px_w - 10).max(mon.left + 10));
             let y = (bar_top_y - px_h - gap)
@@ -3323,7 +3328,9 @@ pub fn toggle_system_tray(
                     }
                 }
             });
-            SetTimer(hwnd, TIMER_TRAY_ANIM, 8, None);
+            if crate::system_info::animations_enabled() {
+                SetTimer(hwnd, TIMER_TRAY_ANIM, 16, None);
+            }
             let _ = InvalidateRect(hwnd, None, false);
         }
     }

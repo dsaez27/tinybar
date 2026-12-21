@@ -1,94 +1,165 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
-use std::fs;
+use std::mem::size_of;
 use std::os::windows::process::CommandExt;
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{compiler_fence, Ordering};
 
-use windows::core::{s, w, GUID};
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::core::{GUID, PCWSTR};
+use windows::Win32::Devices::Bluetooth::{
+    BluetoothFindDeviceClose, BluetoothFindFirstDevice, BluetoothFindNextDevice,
+    BLUETOOTH_DEVICE_INFO, BLUETOOTH_DEVICE_SEARCH_PARAMS,
+};
+use windows::Win32::Foundation::{BOOL, HANDLE};
+use windows::Win32::NetworkManagement::WiFi::{
+    dot11_BSS_type_any, wlan_connection_mode_profile, wlan_interface_state_connected,
+    wlan_intf_opcode_current_connection, WlanCloseHandle, WlanConnect, WlanDeleteProfile,
+    WlanDisconnect, WlanEnumInterfaces, WlanFreeMemory, WlanGetAvailableNetworkList,
+    WlanGetProfileList, WlanOpenHandle, WlanQueryInterface, WlanReasonCodeToString, WlanScan,
+    WlanSetProfile, WLAN_AVAILABLE_NETWORK_CONNECTED, WLAN_AVAILABLE_NETWORK_HAS_PROFILE,
+    WLAN_AVAILABLE_NETWORK_LIST, WLAN_CONNECTION_ATTRIBUTES, WLAN_CONNECTION_PARAMETERS,
+    WLAN_INTERFACE_INFO_LIST, WLAN_PROFILE_INFO_LIST, WLAN_PROFILE_USER,
+};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-static TEMP_PROFILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
-#[repr(C)]
-struct WlanInterfaceInfo {
-    interface_guid: GUID,
-    description: [u16; 256],
-    is_state: u32,
-}
-
-#[repr(C)]
-struct WlanInterfaceInfoList {
-    num_items: u32,
-    index: u32,
-    items: [WlanInterfaceInfo; 1],
-}
-
-/// Triggers an active hardware Wi-Fi scan via `wlanapi.dll!WlanScan` (loaded dynamically so
-/// zero extra Cargo features are needed). On Windows 11, `netsh wlan show networks` only reads
-/// the passive cache until `WlanScan` wakes the radio to discover nearby networks.
-pub fn trigger_wlan_scan() -> bool {
-    type WlanOpenHandleFn =
-        unsafe extern "system" fn(u32, *const c_void, *mut u32, *mut *mut c_void) -> u32;
-    type WlanCloseHandleFn = unsafe extern "system" fn(*mut c_void, *const c_void) -> u32;
-    type WlanEnumInterfacesFn =
-        unsafe extern "system" fn(*mut c_void, *const c_void, *mut *mut WlanInterfaceInfoList) -> u32;
-    type WlanScanFn = unsafe extern "system" fn(
-        *mut c_void,
-        *const GUID,
-        *const c_void,
-        *const c_void,
-        *const c_void,
-    ) -> u32;
-    type WlanFreeMemoryFn = unsafe extern "system" fn(*mut c_void);
-
+/// Securely overwrites a `String`'s heap buffer with zeros before clearing its length.
+pub fn zeroize_string(s: &mut String) {
+    // SAFETY: writing 0u8 over `Vec<u8>` bytes produces valid empty/NUL UTF-8 before `clear()`.
     unsafe {
-        let Ok(lib) = LoadLibraryW(w!("wlanapi.dll")) else {
-            return false;
-        };
-        let (Some(p_open), Some(p_close), Some(p_enum), Some(p_scan), Some(p_free)) = (
-            GetProcAddress(lib, s!("WlanOpenHandle")),
-            GetProcAddress(lib, s!("WlanCloseHandle")),
-            GetProcAddress(lib, s!("WlanEnumInterfaces")),
-            GetProcAddress(lib, s!("WlanScan")),
-            GetProcAddress(lib, s!("WlanFreeMemory")),
-        ) else {
-            return false;
-        };
-        let wlan_open: WlanOpenHandleFn = std::mem::transmute(p_open);
-        let wlan_close: WlanCloseHandleFn = std::mem::transmute(p_close);
-        let wlan_enum: WlanEnumInterfacesFn = std::mem::transmute(p_enum);
-        let wlan_scan: WlanScanFn = std::mem::transmute(p_scan);
-        let wlan_free: WlanFreeMemoryFn = std::mem::transmute(p_free);
+        let vec = s.as_mut_vec();
+        for b in vec.iter_mut() {
+            std::ptr::write_volatile(b, 0);
+        }
+        compiler_fence(Ordering::SeqCst);
+        vec.clear();
+    }
+}
 
+fn zeroize_u16_slice(buf: &mut [u16]) {
+    for c in buf.iter_mut() {
+        // SAFETY: `c` is a valid mutable reference to an element of `buf`.
+        unsafe {
+            std::ptr::write_volatile(c, 0);
+        }
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+struct WlanHandle(HANDLE);
+
+impl WlanHandle {
+    fn open() -> Result<Self, u32> {
         let mut negotiated: u32 = 0;
-        let mut handle: *mut c_void = std::ptr::null_mut();
-        if wlan_open(2, std::ptr::null(), &mut negotiated, &mut handle) != 0 || handle.is_null() {
-            return false;
+        let mut handle = HANDLE::default();
+        let rc = unsafe { WlanOpenHandle(2, None, &mut negotiated, &mut handle) };
+        if rc == 0 && !handle.is_invalid() {
+            Ok(Self(handle))
+        } else {
+            Err(rc)
         }
-        let mut list_ptr: *mut WlanInterfaceInfoList = std::ptr::null_mut();
-        let mut triggered = false;
-        if wlan_enum(handle, std::ptr::null(), &mut list_ptr) == 0 && !list_ptr.is_null() {
-            let count = (*list_ptr).num_items as usize;
-            let base = &(*list_ptr).items[0] as *const WlanInterfaceInfo;
-            for i in 0..count {
-                let info = &*base.add(i);
-                if wlan_scan(
-                    handle,
-                    &info.interface_guid,
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    std::ptr::null(),
-                ) == 0
-                {
-                    triggered = true;
-                }
+    }
+}
+
+impl Drop for WlanHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = WlanCloseHandle(self.0, None);
             }
-            wlan_free(list_ptr as *mut c_void);
         }
-        let _ = wlan_close(handle, std::ptr::null());
+    }
+}
+
+struct WlanMem<T>(*mut T);
+
+impl<T> Drop for WlanMem<T> {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                WlanFreeMemory(self.0 as *const c_void);
+            }
+        }
+    }
+}
+
+unsafe fn enumerate_wlan_guids(handle: HANDLE) -> Vec<GUID> {
+    let mut list_ptr: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
+    if WlanEnumInterfaces(handle, None, &mut list_ptr) != 0 || list_ptr.is_null() {
+        return Vec::new();
+    }
+    let _mem = WlanMem(list_ptr);
+    let count = (*list_ptr).dwNumberOfItems as usize;
+    let base = (*list_ptr).InterfaceInfo.as_ptr();
+    (0..count).map(|i| (*base.add(i)).InterfaceGuid).collect()
+}
+
+unsafe fn query_connected_ssid(handle: HANDLE, guid: &GUID) -> Option<String> {
+    let mut data_size: u32 = 0;
+    let mut data_ptr: *mut c_void = std::ptr::null_mut();
+    if WlanQueryInterface(
+        handle,
+        guid,
+        wlan_intf_opcode_current_connection,
+        None,
+        &mut data_size,
+        &mut data_ptr,
+        None,
+    ) != 0
+        || data_ptr.is_null()
+        || (data_size as usize) < size_of::<WLAN_CONNECTION_ATTRIBUTES>()
+    {
+        if !data_ptr.is_null() {
+            WlanFreeMemory(data_ptr);
+        }
+        return None;
+    }
+    let _mem = WlanMem(data_ptr);
+    let attrs = &*(data_ptr as *const WLAN_CONNECTION_ATTRIBUTES);
+    if attrs.isState != wlan_interface_state_connected {
+        return None;
+    }
+    let raw = &attrs.wlanAssociationAttributes.dot11Ssid;
+    let len = (raw.uSSIDLength as usize).min(raw.ucSSID.len());
+    let ssid = String::from_utf8_lossy(&raw.ucSSID[..len]).trim().to_string();
+    if ssid.is_empty() {
+        None
+    } else {
+        Some(ssid)
+    }
+}
+
+/// Returns the currently connected Wi-Fi SSID via `wlanapi.dll` without launching child processes.
+pub fn connected_wifi_ssid() -> Option<String> {
+    let wlan = WlanHandle::open().ok()?;
+    unsafe {
+        for guid in enumerate_wlan_guids(wlan.0) {
+            if let Some(ssid) = query_connected_ssid(wlan.0, &guid) {
+                return Some(ssid);
+            }
+        }
+    }
+    None
+}
+
+fn wide_z_to_string(buf: &[u16]) -> String {
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..end]).trim().to_string()
+}
+
+/// Triggers an active hardware Wi-Fi scan via `wlanapi.dll!WlanScan`.
+pub fn trigger_wlan_scan() -> bool {
+    let Ok(wlan) = WlanHandle::open() else {
+        return false;
+    };
+    unsafe {
+        let guids = enumerate_wlan_guids(wlan.0);
+        let mut triggered = false;
+        for guid in &guids {
+            if WlanScan(wlan.0, guid, None, None, None) == 0 {
+                triggered = true;
+            }
+        }
         triggered
     }
 }
@@ -115,6 +186,7 @@ pub struct PowerPlan {
     pub active: bool,
 }
 
+#[allow(dead_code)]
 fn run_hidden(program: &str, args: &[&str]) -> Option<String> {
     let out = Command::new(program)
         .args(args)
@@ -124,6 +196,7 @@ fn run_hidden(program: &str, args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+#[allow(dead_code)]
 fn parse_connected_ssid(interfaces_out: &str) -> String {
     for line in interfaces_out.lines() {
         let trimmed = line.trim();
@@ -142,6 +215,7 @@ fn parse_connected_ssid(interfaces_out: &str) -> String {
     String::new()
 }
 
+#[allow(dead_code)]
 fn parse_saved_profiles(profiles_out: &str) -> HashSet<String> {
     let mut set = HashSet::new();
     for line in profiles_out.lines() {
@@ -165,6 +239,7 @@ fn parse_saved_profiles(profiles_out: &str) -> HashSet<String> {
     set
 }
 
+#[allow(dead_code)]
 pub fn parse_netsh_networks(
     output: &str,
     connected_ssid: &str,
@@ -271,30 +346,98 @@ pub fn parse_netsh_networks(
     list
 }
 
-/// Reads the current Windows Wi-Fi cache in parallel across the 3 `netsh` queries (~100ms total).
+/// Reads available & saved Wi-Fi networks natively via `wlanapi.dll` (0 child processes).
 pub fn scan_wifi_networks_cached() -> Vec<WifiNetwork> {
-    let (interfaces, profiles_out, networks_out) = std::thread::scope(|s| {
-        let t_if = s.spawn(|| run_hidden("netsh", &["wlan", "show", "interfaces"]).unwrap_or_default());
-        let t_pr = s.spawn(|| run_hidden("netsh", &["wlan", "show", "profiles"]).unwrap_or_default());
-        let t_nw = s.spawn(|| {
-            run_hidden("netsh", &["wlan", "show", "networks", "mode=bssid"]).unwrap_or_default()
-        });
-        (
-            t_if.join().unwrap_or_default(),
-            t_pr.join().unwrap_or_default(),
-            t_nw.join().unwrap_or_default(),
-        )
+    let Ok(wlan) = WlanHandle::open() else {
+        return Vec::new();
+    };
+    let mut by_ssid: HashMap<String, WifiNetwork> = HashMap::new();
+    unsafe {
+        let guids = enumerate_wlan_guids(wlan.0);
+        for guid in &guids {
+            let connected_ssid = query_connected_ssid(wlan.0, guid).unwrap_or_default();
+
+            let mut saved_profiles: HashSet<String> = HashSet::new();
+            let mut prof_ptr: *mut WLAN_PROFILE_INFO_LIST = std::ptr::null_mut();
+            if WlanGetProfileList(wlan.0, guid, None, &mut prof_ptr) == 0 && !prof_ptr.is_null() {
+                let _pmem = WlanMem(prof_ptr);
+                let pcount = (*prof_ptr).dwNumberOfItems as usize;
+                let pbase = (*prof_ptr).ProfileInfo.as_ptr();
+                for i in 0..pcount {
+                    let name = wide_z_to_string(&(*pbase.add(i)).strProfileName);
+                    if !name.is_empty() {
+                        saved_profiles.insert(name);
+                    }
+                }
+            }
+
+            let mut net_ptr: *mut WLAN_AVAILABLE_NETWORK_LIST = std::ptr::null_mut();
+            if WlanGetAvailableNetworkList(wlan.0, guid, 0, None, &mut net_ptr) == 0
+                && !net_ptr.is_null()
+            {
+                let _nmem = WlanMem(net_ptr);
+                let ncount = (*net_ptr).dwNumberOfItems as usize;
+                let nbase = (*net_ptr).Network.as_ptr();
+                for i in 0..ncount {
+                    let net = &*nbase.add(i);
+                    let len = (net.dot11Ssid.uSSIDLength as usize).min(net.dot11Ssid.ucSSID.len());
+                    let ssid = String::from_utf8_lossy(&net.dot11Ssid.ucSSID[..len])
+                        .trim()
+                        .to_string();
+                    if ssid.is_empty() {
+                        continue;
+                    }
+                    let signal = (net.wlanSignalQuality as u8).min(100);
+                    let secured = net.bSecurityEnabled.as_bool();
+                    let connected = (net.dwFlags & WLAN_AVAILABLE_NETWORK_CONNECTED) != 0
+                        || ssid == connected_ssid;
+                    let saved = (net.dwFlags & WLAN_AVAILABLE_NETWORK_HAS_PROFILE) != 0
+                        || saved_profiles.contains(&ssid);
+
+                    let entry = by_ssid.entry(ssid.clone()).or_insert(WifiNetwork {
+                        ssid,
+                        signal,
+                        secured,
+                        connected,
+                        saved,
+                    });
+                    entry.signal = entry.signal.max(signal);
+                    entry.secured |= secured;
+                    entry.connected |= connected;
+                    entry.saved |= saved;
+                }
+            }
+
+            if !connected_ssid.is_empty() && !by_ssid.contains_key(&connected_ssid) {
+                by_ssid.insert(
+                    connected_ssid.clone(),
+                    WifiNetwork {
+                        ssid: connected_ssid,
+                        signal: 100,
+                        secured: true,
+                        connected: true,
+                        saved: true,
+                    },
+                );
+            }
+        }
+    }
+
+    let mut list: Vec<WifiNetwork> = by_ssid.into_values().collect();
+    list.sort_by(|a, b| {
+        b.connected
+            .cmp(&a.connected)
+            .then_with(|| b.saved.cmp(&a.saved))
+            .then_with(|| b.signal.cmp(&a.signal))
+            .then_with(|| a.ssid.to_lowercase().cmp(&b.ssid.to_lowercase()))
     });
-    let connected_ssid = parse_connected_ssid(&interfaces);
-    let saved = parse_saved_profiles(&profiles_out);
-    parse_netsh_networks(&networks_out, &connected_ssid, &saved)
+    list
 }
 
 #[allow(dead_code)]
 pub fn scan_wifi_networks() -> Vec<WifiNetwork> {
     if trigger_wlan_scan() {
-        // Give the Wi-Fi radio a moment to collect probe responses before reading netsh cache.
-        std::thread::sleep(Duration::from_millis(1400));
+        std::thread::sleep(std::time::Duration::from_millis(1400));
     }
     scan_wifi_networks_cached()
 }
@@ -348,57 +491,73 @@ pub fn build_wifi_profile_xml(ssid: &str, password: Option<&str>) -> String {
     }
 }
 
+fn format_wlan_reason(reason: u32) -> String {
+    if reason == 0 {
+        return String::new();
+    }
+    let buf = [0u16; 256];
+    let rc = unsafe { WlanReasonCodeToString(reason, &buf, None) };
+    if rc == 0 {
+        wide_z_to_string(&buf)
+    } else {
+        format!("código {reason}")
+    }
+}
+
 pub fn connect_wifi(ssid: &str, password: Option<&str>, create_open_profile: bool) -> Result<String, String> {
+    let wlan = WlanHandle::open().map_err(|e| format!("Error abriendo Wi-Fi (0x{e:X})"))?;
+    let guids = unsafe { enumerate_wlan_guids(wlan.0) };
+    let Some(guid) = guids.first().copied() else {
+        return Err("No hay adaptador Wi-Fi disponible".to_string());
+    };
+
     if password.is_some() || create_open_profile {
-        let xml = build_wifi_profile_xml(ssid, password);
-        let seq = TEMP_PROFILE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id();
-        let tmp = std::env::temp_dir().join(format!("tinybar_wlan_{pid}_{seq}.xml"));
-        fs::write(&tmp, xml.as_bytes()).map_err(|e| format!("No se pudo crear perfil: {e}"))?;
-        let path_str = tmp.to_string_lossy().into_owned();
-        let add_out = Command::new("netsh")
-            .args(["wlan", "add", "profile", &format!("filename={path_str}"), "user=current"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
-        let _ = fs::remove_file(&tmp);
-        match add_out {
-            Ok(o) if o.status.success() => {}
-            Ok(o) => {
-                let msg = String::from_utf8_lossy(&o.stdout).trim().to_string();
-                return Err(if msg.is_empty() {
-                    "Error agregando perfil Wi-Fi".to_string()
-                } else {
-                    msg
-                });
-            }
-            Err(e) => return Err(format!("No se pudo ejecutar netsh: {e}")),
+        let mut xml = build_wifi_profile_xml(ssid, password);
+        let mut xml_w: Vec<u16> = xml.encode_utf16().chain(std::iter::once(0)).collect();
+        zeroize_string(&mut xml);
+        let mut reason: u32 = 0;
+        let rc = unsafe {
+            WlanSetProfile(
+                wlan.0,
+                &guid,
+                WLAN_PROFILE_USER,
+                PCWSTR(xml_w.as_ptr()),
+                None,
+                BOOL(1),
+                None,
+                &mut reason,
+            )
+        };
+        zeroize_u16_slice(&mut xml_w);
+        if rc != 0 {
+            let r = format_wlan_reason(reason);
+            return Err(if r.is_empty() {
+                format!("Error agregando perfil Wi-Fi ({rc})")
+            } else {
+                r
+            });
         }
     }
 
-    let out = Command::new("netsh")
-        .args([
-            "wlan",
-            "connect",
-            &format!("name={ssid}"),
-            &format!("ssid={ssid}"),
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| format!("No se pudo conectar: {e}"))?;
-    if !out.status.success() {
-        let msg = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        return Err(if msg.is_empty() {
-            "No se pudo conectar a la red".to_string()
-        } else {
-            msg
-        });
+    let ssid_w: Vec<u16> = ssid.encode_utf16().chain(std::iter::once(0)).collect();
+    let params = WLAN_CONNECTION_PARAMETERS {
+        wlanConnectionMode: wlan_connection_mode_profile,
+        strProfile: PCWSTR(ssid_w.as_ptr()),
+        pDot11Ssid: std::ptr::null_mut(),
+        pDesiredBssidList: std::ptr::null_mut(),
+        dot11BssType: dot11_BSS_type_any,
+        dwFlags: 0,
+    };
+    let rc = unsafe { WlanConnect(wlan.0, &guid, &params, None) };
+    if rc != 0 {
+        return Err(format!("No se pudo conectar a la red ({rc})"));
     }
 
-    // Verify Windows actually connected to this SSID rather than trusting exit code 0.
-    for _ in 0..7 {
-        std::thread::sleep(Duration::from_millis(500));
-        if let Some(iface) = run_hidden("netsh", &["wlan", "show", "interfaces"]) {
-            if parse_connected_ssid(&iface) == ssid {
+    // Verify Windows actually connected to this SSID rather than trusting WlanConnect rc == 0.
+    for _ in 0..14 {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        if let Some(cur) = unsafe { query_connected_ssid(wlan.0, &guid) } {
+            if cur == ssid {
                 return Ok(format!("Conectado a {ssid}"));
             }
         }
@@ -407,12 +566,17 @@ pub fn connect_wifi(ssid: &str, password: Option<&str>, create_open_profile: boo
 }
 
 pub fn forget_wifi(ssid: &str) -> Result<(), String> {
-    let out = Command::new("netsh")
-        .args(["wlan", "delete", "profile", &format!("name={ssid}")])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| format!("Error al olvidar red: {e}"))?;
-    if out.status.success() {
+    let wlan = WlanHandle::open().map_err(|e| format!("Error al olvidar red ({e})"))?;
+    let guids = unsafe { enumerate_wlan_guids(wlan.0) };
+    let ssid_w: Vec<u16> = ssid.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut deleted = false;
+    for guid in &guids {
+        let rc = unsafe { WlanDeleteProfile(wlan.0, guid, PCWSTR(ssid_w.as_ptr()), None) };
+        if rc == 0 {
+            deleted = true;
+        }
+    }
+    if deleted {
         Ok(())
     } else {
         Err("No se pudo olvidar el perfil".to_string())
@@ -420,18 +584,22 @@ pub fn forget_wifi(ssid: &str) -> Result<(), String> {
 }
 
 pub fn disconnect_wifi() -> Result<(), String> {
-    let out = Command::new("netsh")
-        .args(["wlan", "disconnect"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| format!("Error al desconectar: {e}"))?;
-    if out.status.success() {
+    let wlan = WlanHandle::open().map_err(|e| format!("Error al desconectar ({e})"))?;
+    let guids = unsafe { enumerate_wlan_guids(wlan.0) };
+    let mut ok = false;
+    for guid in &guids {
+        if unsafe { WlanDisconnect(wlan.0, guid, None) } == 0 {
+            ok = true;
+        }
+    }
+    if ok {
         Ok(())
     } else {
         Err("No se pudo desconectar".to_string())
     }
 }
 
+#[allow(dead_code)]
 pub fn parse_bt_lines(text: &str) -> Vec<BtDevice> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
@@ -479,13 +647,45 @@ pub fn parse_bt_lines(text: &str) -> Vec<BtDevice> {
 }
 
 pub fn scan_bt_devices() -> Vec<BtDevice> {
-    let script = "Get-PnpDevice -Class Bluetooth -ErrorAction SilentlyContinue | ForEach-Object { if ($_.FriendlyName) { Write-Output ($_.Status + '|' + $_.FriendlyName) } }";
-    let out = run_hidden(
-        "powershell.exe",
-        &["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script],
-    )
-    .unwrap_or_default();
-    parse_bt_lines(&out)
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    let params = BLUETOOTH_DEVICE_SEARCH_PARAMS {
+        dwSize: size_of::<BLUETOOTH_DEVICE_SEARCH_PARAMS>() as u32,
+        fReturnAuthenticated: BOOL(1),
+        fReturnRemembered: BOOL(1),
+        fReturnUnknown: BOOL(0),
+        fReturnConnected: BOOL(1),
+        fIssueInquiry: BOOL(0),
+        cTimeoutMultiplier: 0,
+        hRadio: HANDLE::default(),
+    };
+    let mut info = BLUETOOTH_DEVICE_INFO {
+        dwSize: size_of::<BLUETOOTH_DEVICE_INFO>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        if let Ok(find) = BluetoothFindFirstDevice(&params, &mut info) {
+            loop {
+                let name = wide_z_to_string(&info.szName);
+                if !name.is_empty() && seen.insert(name.to_lowercase()) {
+                    out.push(BtDevice {
+                        name,
+                        connected: info.fConnected.as_bool(),
+                    });
+                }
+                if BluetoothFindNextDevice(find, &mut info).is_err() {
+                    break;
+                }
+            }
+            let _ = BluetoothFindDeviceClose(find);
+        }
+    }
+    out.sort_by(|a, b| {
+        b.connected
+            .cmp(&a.connected)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    out
 }
 
 pub fn parse_powercfg_list(output: &str) -> Vec<PowerPlan> {
@@ -517,12 +717,20 @@ pub fn parse_powercfg_list(output: &str) -> Vec<PowerPlan> {
 }
 
 pub fn list_power_plans() -> Vec<PowerPlan> {
-    let out = run_hidden("powercfg", &["/list"]).unwrap_or_default();
+    let exe = crate::system_info::system32_exe("powercfg.exe");
+    let out = Command::new(exe)
+        .args(["/list"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
     parse_powercfg_list(&out)
 }
 
 pub fn set_power_plan(guid: &str) -> bool {
-    Command::new("powercfg")
+    let exe = crate::system_info::system32_exe("powercfg.exe");
+    Command::new(exe)
         .args(["/setactive", guid])
         .creation_flags(CREATE_NO_WINDOW)
         .status()
@@ -606,5 +814,16 @@ SSID 2 : Cafe Gratis
         assert_eq!(plans[0].name, "Equilibrado");
         assert!(!plans[1].active);
         assert_eq!(plans[1].name, "Alto rendimiento");
+    }
+
+    #[test]
+    fn test_zeroize_string_wipes_capacity() {
+        let mut s = String::from("SuperSecretWifi123!");
+        let cap = s.capacity();
+        let ptr = s.as_ptr();
+        zeroize_string(&mut s);
+        assert!(s.is_empty());
+        let slice = unsafe { std::slice::from_raw_parts(ptr, cap.min(19)) };
+        assert!(slice.iter().all(|&b| b == 0));
     }
 }

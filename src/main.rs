@@ -109,6 +109,8 @@ const WM_TOGGLE_START: u32 = WM_APP + 3;
 const WM_CONFIG_UPDATED: u32 = WM_APP + 4;
 const WM_OPEN_SETTINGS: u32 = WM_APP + 5;
 const WM_TRAY_ORDER_SAVED: u32 = WM_APP + 6;
+const WM_STATUS_CHANGED: u32 = WM_APP + 12;
+const WM_POWERBROADCAST: u32 = 0x0218;
 const LLKHF_ALTDOWN_BIT: u32 = 0x20;
 const TIMER_STATUS_ID: usize = 1;
 const TIMER_ANIM_ID: usize = 2;
@@ -297,6 +299,23 @@ fn flush_bar_win32() {
     }
 }
 
+unsafe fn dispatch_status_refresh(hwnd: HWND) {
+    let mut hover_cmd: Option<HoverUiCmd> = None;
+    STATE.with(|cell| {
+        if let Ok(mut b) = cell.try_borrow_mut() {
+            if let Some(st) = b.as_mut() {
+                if st.refresh_status_only() {
+                    hover_cmd = st.live_hover_refresh_cmd();
+                }
+            }
+        }
+    });
+    if let Some(cmd) = hover_cmd {
+        apply_hover_ui_cmd(hwnd, cmd);
+    }
+    flush_bar_win32();
+}
+
 impl AppState {
     fn take_deferred_win32(&mut self) -> DeferredBarWin32 {
         std::mem::take(&mut self.pending_win32)
@@ -362,6 +381,19 @@ impl AppState {
         }
     }
 
+    fn tray_signature_hash(entries: &[tray::TrayEntry]) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for e in entries {
+            for b in e.exe_path.as_bytes().iter().chain(e.name.as_bytes()) {
+                h ^= *b as u64;
+                h = h.wrapping_mul(0x0000_0100_0000_01B3);
+            }
+            h ^= 0xff;
+            h = h.wrapping_mul(0x0000_0100_0000_01B3);
+        }
+        h
+    }
+
     fn refresh_status_only(&mut self) -> bool {
         if self.cfg.replace_native_taskbar {
             taskbar_native::ensure_native_taskbar_hidden();
@@ -370,14 +402,9 @@ impl AppState {
         }
         self.sync_fullscreen_visibility();
         self.status_ticks = self.status_ticks.wrapping_add(1);
-        // Check background tray count every 3 seconds so `^` auto-hides/shows cleanly with ~0% CPU
         let prev_pinned_len = self.pinned_tray.len();
-        let prev_pinned_sig: Vec<(String, String)> = self
-            .pinned_tray
-            .iter()
-            .map(|e| (e.exe_path.clone(), e.name.clone()))
-            .collect();
-        let tray_cnt = if self.cfg.modules.system_tray && self.status_ticks.is_multiple_of(3) {
+        let prev_pinned_hash = Self::tray_signature_hash(&self.pinned_tray);
+        let tray_cnt = if self.cfg.modules.system_tray {
             let (pinned, unpinned_cnt) = tray::collect_pinned_and_unpinned_count(
                 &self.cfg.pinned_tray,
                 &self.cfg.tray_order,
@@ -389,12 +416,8 @@ impl AppState {
         };
         let next = poll_system_snapshot(self.cfg.clock_24h, tray_cnt);
         let pinned_len_changed = self.pinned_tray.len() != prev_pinned_len;
-        let pinned_content_changed = pinned_len_changed
-            || self
-                .pinned_tray
-                .iter()
-                .zip(prev_pinned_sig.iter())
-                .any(|(e, (p, n))| e.exe_path != *p || e.name != *n);
+        let pinned_content_changed =
+            pinned_len_changed || Self::tray_signature_hash(&self.pinned_tray) != prev_pinned_hash;
         if pinned_content_changed {
             self.renderer.clear_stale_icons(&self.apps, &self.pinned_tray);
         }
@@ -670,7 +693,7 @@ impl AppState {
             self.anim_running = true;
             self.last_anim_tick = Instant::now();
             unsafe {
-                SetTimer(self.hwnd, TIMER_ANIM_ID, 8, None);
+                SetTimer(self.hwnd, TIMER_ANIM_ID, 16, None);
             }
         }
     }
@@ -1375,22 +1398,14 @@ unsafe extern "system" fn wndproc(
             flush_bar_win32();
             return LRESULT(0);
         }
+        WM_STATUS_CHANGED | WM_POWERBROADCAST => {
+            dispatch_status_refresh(hwnd);
+            return LRESULT(0);
+        }
         WM_TIMER => {
             if wparam.0 == TIMER_STATUS_ID {
-                let mut hover_cmd: Option<HoverUiCmd> = None;
-                STATE.with(|cell| {
-                    if let Ok(mut b) = cell.try_borrow_mut() {
-                        if let Some(st) = b.as_mut() {
-                            if st.refresh_status_only() {
-                                hover_cmd = st.live_hover_refresh_cmd();
-                            }
-                        }
-                    }
-                });
-                if let Some(cmd) = hover_cmd {
-                    apply_hover_ui_cmd(hwnd, cmd);
-                }
-                flush_bar_win32();
+                dispatch_status_refresh(hwnd);
+                SetTimer(hwnd, TIMER_STATUS_ID, system_info::ms_until_next_minute(), None);
             } else if wparam.0 == TIMER_ANIM_ID {
                 let move_cmd = STATE.with(|cell| {
                     if let Ok(mut b) = cell.try_borrow_mut() {
@@ -2322,8 +2337,9 @@ fn main() {
         });
         init_win32.apply();
 
-        // 1-second timer only for clock / battery / network updates (0% idle CPU)
-        SetTimer(hwnd, TIMER_STATUS_ID, 1000, None);
+        system_info::set_status_notify(hwnd, WM_STATUS_CHANGED);
+        // Align clock updates to the wall-clock minute rollover (~0% idle CPU)
+        SetTimer(hwnd, TIMER_STATUS_ID, system_info::ms_until_next_minute(), None);
 
         let mut msg = MSG::default();
         loop {
