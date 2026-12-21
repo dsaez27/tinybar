@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 #![allow(clippy::missing_const_for_thread_local)]
 
+mod anim;
 mod backdrop;
 mod calendar;
 mod config;
@@ -120,7 +121,7 @@ const TIMER_PREVIEW_ID: usize = 5;
 const TIMER_PEEK_ID: usize = 6;
 const APP_DRAG_THRESHOLD_DIP: f32 = 6.0;
 const AUTOHIDE_HIDE_DELAY_MS: u128 = 1100;
-const VK_MASK_KEY: u16 = 0xE8; // Unassigned virtual key to suppress native Start on solo Win tap
+const VK_MASK_KEY: u16 = 0xFF; // Standard Windows shell mask key to suppress native Start on solo Win tap
 
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 static HIJACK_ALT_SPACE: AtomicBool = AtomicBool::new(true);
@@ -345,11 +346,27 @@ impl AppState {
         }
         if self.cfg.replace_native_taskbar {
             taskbar_native::ensure_native_taskbar_hidden();
+            let _ = taskbar_native::dismiss_native_start_menu_if_open();
         }
+        let prev_active = self
+            .apps
+            .iter()
+            .find(|a| a.is_active)
+            .map(|a| a.icon_key.clone());
         self.apps = collect_app_items(self.hwnd, &self.cfg.pinned);
+        let next_active = self
+            .apps
+            .iter()
+            .find(|a| a.is_active)
+            .map(|a| a.icon_key.clone());
         self.renderer.clear_stale_icons(&self.apps, &self.pinned_tray);
         self.sync_fullscreen_visibility();
         self.relayout_and_reposition();
+        if !self.anim.active_ind_init || !system_info::animations_enabled() {
+            self.anim.step(1.0, &self.layout, &self.apps, self.hovered);
+        } else if prev_active != next_active {
+            self.start_anim();
+        }
         self.request_paint();
     }
 
@@ -397,6 +414,7 @@ impl AppState {
     fn refresh_status_only(&mut self) -> bool {
         if self.cfg.replace_native_taskbar {
             taskbar_native::ensure_native_taskbar_hidden();
+            let _ = taskbar_native::dismiss_native_start_menu_if_open();
         } else {
             tray::ensure_proxy_topmost();
         }
@@ -809,7 +827,9 @@ impl AppState {
         } else {
             0.0_f32
         };
-        if (target_hide - self.hide_progress).abs() > 0.003 {
+        if !system_info::animations_enabled() {
+            self.hide_progress = target_hide;
+        } else if (target_hide - self.hide_progress).abs() > 0.003 {
             let rate = if target_hide > self.hide_progress {
                 8.5_f32
             } else {
@@ -896,9 +916,6 @@ impl AppState {
             MenuAction::ShowDesktop => {
                 return Some(DeferredMenuOp::ShowDesktop);
             }
-            MenuAction::OpenWindowsTaskbarSettings => {
-                return Some(DeferredMenuOp::OpenUri("ms-settings:taskbar".to_string()));
-            }
             MenuAction::OpenSettings => {
                 return Some(DeferredMenuOp::OpenSettings(self.cfg.clone(), self.dark));
             }
@@ -941,7 +958,7 @@ impl AppState {
 
 unsafe extern "system" fn win_event_proc(
     _hook: HWINEVENTHOOK,
-    _event: u32,
+    event: u32,
     hwnd: HWND,
     id_object: i32,
     _id_child: i32,
@@ -955,6 +972,13 @@ unsafe extern "system" fn win_event_proc(
     // Zero-frame suppression: if Explorer tries to show Shell_TrayWnd, disable & hide immediately!
     if taskbar_native::is_native_tray_hwnd(hwnd) {
         taskbar_native::suppress_tray_hwnd_now(hwnd);
+        return;
+    }
+    // Zero-frame suppression: dismiss native Windows Start Menu whenever TinyBar replaces the bar.
+    if ((event == EVENT_OBJECT_SHOW || event == EVENT_OBJECT_CREATE)
+        && taskbar_native::dismiss_native_start_menu_hwnd(hwnd))
+        || (event == EVENT_SYSTEM_FOREGROUND && taskbar_native::dismiss_native_start_menu_if_open())
+    {
         return;
     }
     let main_raw = MAIN_HWND.load(Ordering::Relaxed);
@@ -1007,6 +1031,20 @@ unsafe extern "system" fn keyboard_hook_proc(
                 // Alt+Space toggles the Command Palette (TinyStart) like Raycast/Spotlight
                 let alt_down = (kb.flags.0 & LLKHF_ALTDOWN_BIT) != 0;
                 let shift_down = GetAsyncKeyState(VK_SHIFT.0 as i32) < 0;
+                // Ctrl+Esc also triggers the native Windows Start Menu: hijack it to open TinyStart instead.
+                if vk == VK_ESCAPE.0
+                    && !alt_down
+                    && !shift_down
+                    && GetAsyncKeyState(VK_CONTROL.0 as i32) < 0
+                    && !WIN_DOWN.load(Ordering::SeqCst)
+                {
+                    let main_raw = MAIN_HWND.load(Ordering::Relaxed);
+                    if main_raw != 0 {
+                        let main_hwnd = HWND(main_raw as *mut std::ffi::c_void);
+                        let _ = PostMessageW(main_hwnd, WM_TOGGLE_START, WPARAM(0), LPARAM(0));
+                        return LRESULT(1);
+                    }
+                }
                 if vk == VK_SPACE.0
                     && alt_down
                     && !shift_down

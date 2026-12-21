@@ -1,27 +1,37 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem::size_of;
-use std::os::windows::process::CommandExt;
-use std::process::Command;
 use std::sync::atomic::{compiler_fence, Ordering};
 
-use windows::core::{GUID, PCWSTR};
+use windows::core::{w, GUID, PCWSTR};
+use windows::Devices::Radios::{Radio, RadioKind, RadioState};
 use windows::Win32::Devices::Bluetooth::{
-    BluetoothFindDeviceClose, BluetoothFindFirstDevice, BluetoothFindNextDevice,
-    BLUETOOTH_DEVICE_INFO, BLUETOOTH_DEVICE_SEARCH_PARAMS,
+    BluetoothAuthenticateDeviceEx, BluetoothFindDeviceClose, BluetoothFindFirstDevice,
+    BluetoothFindNextDevice, BluetoothRemoveDevice, BLUETOOTH_ADDRESS, BLUETOOTH_ADDRESS_0,
+    BLUETOOTH_DEVICE_INFO, BLUETOOTH_DEVICE_SEARCH_PARAMS, MITMProtectionNotRequired,
 };
-use windows::Win32::Foundation::{BOOL, HANDLE};
+use windows::Win32::Foundation::{BOOL, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HANDLE, HLOCAL, LocalFree};
 use windows::Win32::NetworkManagement::WiFi::{
-    dot11_BSS_type_any, wlan_connection_mode_profile, wlan_interface_state_connected,
-    wlan_intf_opcode_current_connection, WlanCloseHandle, WlanConnect, WlanDeleteProfile,
-    WlanDisconnect, WlanEnumInterfaces, WlanFreeMemory, WlanGetAvailableNetworkList,
-    WlanGetProfileList, WlanOpenHandle, WlanQueryInterface, WlanReasonCodeToString, WlanScan,
+    dot11_BSS_type_any, dot11_radio_state_off, dot11_radio_state_on, wlan_connection_mode_profile,
+    wlan_interface_state_connected, wlan_intf_opcode_current_connection,
+    wlan_intf_opcode_radio_state, WlanCloseHandle, WlanConnect, WlanDeleteProfile, WlanDisconnect,
+    WlanEnumInterfaces, WlanFreeMemory, WlanGetAvailableNetworkList, WlanGetProfileList,
+    WlanOpenHandle, WlanQueryInterface, WlanReasonCodeToString, WlanScan, WlanSetInterface,
     WlanSetProfile, WLAN_AVAILABLE_NETWORK_CONNECTED, WLAN_AVAILABLE_NETWORK_HAS_PROFILE,
     WLAN_AVAILABLE_NETWORK_LIST, WLAN_CONNECTION_ATTRIBUTES, WLAN_CONNECTION_PARAMETERS,
-    WLAN_INTERFACE_INFO_LIST, WLAN_PROFILE_INFO_LIST, WLAN_PROFILE_USER,
+    WLAN_INTERFACE_INFO_LIST, WLAN_PHY_RADIO_STATE, WLAN_PROFILE_INFO_LIST, WLAN_PROFILE_USER,
+    WLAN_RADIO_STATE,
 };
-
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+use windows::Win32::System::Power::{
+    GetSystemPowerStatus, PowerEnumerate, PowerGetActiveScheme, PowerReadFriendlyName,
+    PowerSetActiveScheme, ACCESS_SCHEME, SYSTEM_POWER_STATUS,
+};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+    HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_BINARY, REG_DWORD, REG_VALUE_TYPE,
+};
+use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
 
 /// Securely overwrites a `String`'s heap buffer with zeros before clearing its length.
 pub fn zeroize_string(s: &mut String) {
@@ -142,6 +152,104 @@ pub fn connected_wifi_ssid() -> Option<String> {
     None
 }
 
+/// Returns `true` if any WLAN interface has software radio enabled.
+pub fn is_wifi_radio_on() -> bool {
+    let Ok(wlan) = WlanHandle::open() else {
+        return false;
+    };
+    unsafe {
+        for guid in enumerate_wlan_guids(wlan.0) {
+            let mut data_size: u32 = 0;
+            let mut data_ptr: *mut c_void = std::ptr::null_mut();
+            if WlanQueryInterface(
+                wlan.0,
+                &guid,
+                wlan_intf_opcode_radio_state,
+                None,
+                &mut data_size,
+                &mut data_ptr,
+                None,
+            ) == 0
+                && !data_ptr.is_null()
+            {
+                let _mem = WlanMem(data_ptr);
+                if (data_size as usize) >= size_of::<u32>() {
+                    let rs = &*(data_ptr as *const WLAN_RADIO_STATE);
+                    let count = (rs.dwNumberOfPhys as usize).min(rs.PhyRadioState.len());
+                    for phy in &rs.PhyRadioState[..count] {
+                        if phy.dot11SoftwareRadioState == dot11_radio_state_on {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Enables or disables the Wi-Fi software radio natively via `WlanSetInterface`.
+pub fn set_wifi_radio(enable: bool) -> Result<(), String> {
+    let wlan = WlanHandle::open().map_err(|e| format!("Error abriendo Wi-Fi (0x{e:X})"))?;
+    let guids = unsafe { enumerate_wlan_guids(wlan.0) };
+    if guids.is_empty() {
+        return Err("No hay adaptador Wi-Fi disponible".to_string());
+    }
+    let target = if enable {
+        dot11_radio_state_on
+    } else {
+        dot11_radio_state_off
+    };
+    let mut updated = false;
+    unsafe {
+        for guid in &guids {
+            let mut phy_count = 1_u32;
+            let mut data_size: u32 = 0;
+            let mut data_ptr: *mut c_void = std::ptr::null_mut();
+            if WlanQueryInterface(
+                wlan.0,
+                guid,
+                wlan_intf_opcode_radio_state,
+                None,
+                &mut data_size,
+                &mut data_ptr,
+                None,
+            ) == 0
+                && !data_ptr.is_null()
+            {
+                let _mem = WlanMem(data_ptr);
+                if (data_size as usize) >= size_of::<u32>() {
+                    let rs = &*(data_ptr as *const WLAN_RADIO_STATE);
+                    phy_count = rs.dwNumberOfPhys.clamp(1, 64);
+                }
+            }
+            for phy_idx in 0..phy_count {
+                let state = WLAN_PHY_RADIO_STATE {
+                    dwPhyIndex: phy_idx,
+                    dot11SoftwareRadioState: target,
+                    dot11HardwareRadioState: Default::default(),
+                };
+                if WlanSetInterface(
+                    wlan.0,
+                    guid,
+                    wlan_intf_opcode_radio_state,
+                    size_of::<WLAN_PHY_RADIO_STATE>() as u32,
+                    &state as *const _ as *const c_void,
+                    None,
+                ) == 0
+                {
+                    updated = true;
+                }
+            }
+        }
+    }
+    if updated {
+        Ok(())
+    } else {
+        Err("No se pudo cambiar el estado del Wi-Fi".to_string())
+    }
+}
+
 fn wide_z_to_string(buf: &[u16]) -> String {
     let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     String::from_utf16_lossy(&buf[..end]).trim().to_string()
@@ -176,7 +284,9 @@ pub struct WifiNetwork {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BtDevice {
     pub name: String,
+    pub address: u64,
     pub connected: bool,
+    pub authenticated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -184,16 +294,6 @@ pub struct PowerPlan {
     pub guid: String,
     pub name: String,
     pub active: bool,
-}
-
-#[allow(dead_code)]
-fn run_hidden(program: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new(program)
-        .args(args)
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()?;
-    Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 #[allow(dead_code)]
@@ -634,29 +734,33 @@ pub fn parse_bt_lines(text: &str) -> Vec<BtDevice> {
         if seen.insert(lower) {
             out.push(BtDevice {
                 name: name.to_string(),
+                address: 0,
                 connected: status.eq_ignore_ascii_case("ok"),
+                authenticated: true,
             });
         }
     }
     out.sort_by(|a, b| {
         b.connected
             .cmp(&a.connected)
+            .then_with(|| b.authenticated.cmp(&a.authenticated))
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
     out
 }
 
-pub fn scan_bt_devices() -> Vec<BtDevice> {
-    let mut seen = HashSet::new();
+fn find_bt_devices(issue_inquiry: bool, timeout_mult: u8) -> Vec<BtDevice> {
+    let mut seen_addr: HashSet<u64> = HashSet::new();
+    let mut seen_name: HashSet<String> = HashSet::new();
     let mut out = Vec::new();
     let params = BLUETOOTH_DEVICE_SEARCH_PARAMS {
         dwSize: size_of::<BLUETOOTH_DEVICE_SEARCH_PARAMS>() as u32,
         fReturnAuthenticated: BOOL(1),
         fReturnRemembered: BOOL(1),
-        fReturnUnknown: BOOL(0),
+        fReturnUnknown: BOOL(if issue_inquiry { 1 } else { 0 }),
         fReturnConnected: BOOL(1),
-        fIssueInquiry: BOOL(0),
-        cTimeoutMultiplier: 0,
+        fIssueInquiry: BOOL(if issue_inquiry { 1 } else { 0 }),
+        cTimeoutMultiplier: timeout_mult,
         hRadio: HANDLE::default(),
     };
     let mut info = BLUETOOTH_DEVICE_INFO {
@@ -667,10 +771,15 @@ pub fn scan_bt_devices() -> Vec<BtDevice> {
         if let Ok(find) = BluetoothFindFirstDevice(&params, &mut info) {
             loop {
                 let name = wide_z_to_string(&info.szName);
-                if !name.is_empty() && seen.insert(name.to_lowercase()) {
+                let addr = info.Address.Anonymous.ullLong;
+                let fresh_addr = addr == 0 || seen_addr.insert(addr);
+                let fresh_name = !name.is_empty() && seen_name.insert(name.to_lowercase());
+                if fresh_addr && fresh_name {
                     out.push(BtDevice {
                         name,
+                        address: addr,
                         connected: info.fConnected.as_bool(),
+                        authenticated: info.fAuthenticated.as_bool(),
                     });
                 }
                 if BluetoothFindNextDevice(find, &mut info).is_err() {
@@ -683,11 +792,61 @@ pub fn scan_bt_devices() -> Vec<BtDevice> {
     out.sort_by(|a, b| {
         b.connected
             .cmp(&a.connected)
+            .then_with(|| b.authenticated.cmp(&a.authenticated))
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
     out
 }
 
+/// Fast scan returning currently paired/connected Bluetooth devices.
+pub fn scan_bt_devices() -> Vec<BtDevice> {
+    find_bt_devices(false, 0)
+}
+
+/// Active Bluetooth inquiry (~3.8 s) returning paired, remembered, and nearby discoverable devices.
+pub fn discover_bt_devices() -> Vec<BtDevice> {
+    find_bt_devices(true, 3)
+}
+
+/// Pairs with a discovered Bluetooth device using Windows' native authentication helper.
+pub fn pair_bt_device(address: u64) -> Result<(), String> {
+    if address == 0 {
+        return Err("Dirección Bluetooth inválida".to_string());
+    }
+    let mut info = BLUETOOTH_DEVICE_INFO {
+        dwSize: size_of::<BLUETOOTH_DEVICE_INFO>() as u32,
+        Address: BLUETOOTH_ADDRESS {
+            Anonymous: BLUETOOTH_ADDRESS_0 { ullLong: address },
+        },
+        ..Default::default()
+    };
+    let rc = unsafe {
+        BluetoothAuthenticateDeviceEx(None, None, &mut info, None, MITMProtectionNotRequired)
+    };
+    if rc == ERROR_SUCCESS.0 || rc == ERROR_NO_MORE_ITEMS.0 {
+        Ok(())
+    } else {
+        Err(format!("No se pudo emparejar (código {rc})"))
+    }
+}
+
+/// Unpairs/removes a paired Bluetooth device from Windows.
+pub fn remove_bt_device(address: u64) -> Result<(), String> {
+    if address == 0 {
+        return Err("Dirección Bluetooth inválida".to_string());
+    }
+    let addr = BLUETOOTH_ADDRESS {
+        Anonymous: BLUETOOTH_ADDRESS_0 { ullLong: address },
+    };
+    let rc = unsafe { BluetoothRemoveDevice(&addr) };
+    if rc == ERROR_SUCCESS.0 {
+        Ok(())
+    } else {
+        Err(format!("No se pudo quitar el dispositivo (código {rc})"))
+    }
+}
+
+#[allow(dead_code)]
 pub fn parse_powercfg_list(output: &str) -> Vec<PowerPlan> {
     let mut plans = Vec::new();
     for line in output.lines() {
@@ -716,26 +875,422 @@ pub fn parse_powercfg_list(output: &str) -> Vec<PowerPlan> {
     plans
 }
 
-pub fn list_power_plans() -> Vec<PowerPlan> {
-    let exe = crate::system_info::system32_exe("powercfg.exe");
-    let out = Command::new(exe)
-        .args(["/list"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        .unwrap_or_default();
-    parse_powercfg_list(&out)
+const GUID_POWER_SAVER: GUID = GUID::from_u128(0xa1841308_3541_4fab_bc81_f71556f20b4a);
+const GUID_BALANCED: GUID = GUID::from_u128(0x381b4222_f694_41f0_9685_ff5bb260df2e);
+
+fn format_guid(g: &GUID) -> String {
+    format!(
+        "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        g.data1,
+        g.data2,
+        g.data3,
+        g.data4[0],
+        g.data4[1],
+        g.data4[2],
+        g.data4[3],
+        g.data4[4],
+        g.data4[5],
+        g.data4[6],
+        g.data4[7]
+    )
 }
 
-pub fn set_power_plan(guid: &str) -> bool {
-    let exe = crate::system_info::system32_exe("powercfg.exe");
-    Command::new(exe)
-        .args(["/setactive", guid])
-        .creation_flags(CREATE_NO_WINDOW)
-        .status()
-        .map(|s| s.success())
+fn parse_guid_str(s: &str) -> Option<GUID> {
+    let hex: String = s.trim().trim_matches(|c| c == '{' || c == '}').replace('-', "");
+    if hex.len() != 32 {
+        return None;
+    }
+    u128::from_str_radix(&hex, 16).ok().map(GUID::from_u128)
+}
+
+unsafe fn read_power_scheme_name(guid: &GUID) -> String {
+    let mut size: u32 = 0;
+    let _ = PowerReadFriendlyName(None, Some(guid), None, None, None, &mut size);
+    if !(2..=4096).contains(&size) {
+        return String::new();
+    }
+    let mut buf = vec![0u8; size as usize];
+    if PowerReadFriendlyName(
+        None,
+        Some(guid),
+        None,
+        None,
+        Some(buf.as_mut_ptr()),
+        &mut size,
+    ) == ERROR_SUCCESS
+    {
+        let u16s: Vec<u16> = buf[..(size as usize).min(buf.len())]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return wide_z_to_string(&u16s);
+    }
+    String::new()
+}
+
+unsafe fn active_power_scheme_guid() -> Option<GUID> {
+    let mut ptr: *mut GUID = std::ptr::null_mut();
+    if PowerGetActiveScheme(None, &mut ptr) == ERROR_SUCCESS && !ptr.is_null() {
+        let g = *ptr;
+        let _ = LocalFree(HLOCAL(ptr as *mut c_void));
+        Some(g)
+    } else {
+        None
+    }
+}
+
+/// Returns `(active_plan_name, is_power_saver_active)` natively via `powrprof.dll` (0 child processes).
+pub fn active_power_plan_info() -> (String, bool) {
+    unsafe {
+        let mut sps = SYSTEM_POWER_STATUS::default();
+        let flag_on = GetSystemPowerStatus(&mut sps).is_ok() && sps.SystemStatusFlag != 0;
+        let Some(active) = active_power_scheme_guid() else {
+            return (
+                if flag_on { "Ahorro".to_string() } else { "Equilibrado".to_string() },
+                flag_on,
+            );
+        };
+        let name = read_power_scheme_name(&active);
+        let is_saver = active == GUID_POWER_SAVER || flag_on;
+        let display = if name.is_empty() {
+            if is_saver { "Ahorro".to_string() } else { "Equilibrado".to_string() }
+        } else {
+            name
+        };
+        (display, is_saver)
+    }
+}
+
+/// Toggles between Power Saver and Balanced plans natively via `PowerSetActiveScheme`.
+pub fn toggle_power_saver() -> bool {
+    unsafe {
+        let cur = active_power_scheme_guid();
+        let next = if cur == Some(GUID_POWER_SAVER) {
+            GUID_BALANCED
+        } else {
+            GUID_POWER_SAVER
+        };
+        PowerSetActiveScheme(None, Some(&next)) == ERROR_SUCCESS
+    }
+}
+
+pub fn list_power_plans() -> Vec<PowerPlan> {
+    let mut plans = Vec::new();
+    unsafe {
+        let active = active_power_scheme_guid();
+        let mut idx: u32 = 0;
+        loop {
+            let mut guid = GUID::default();
+            let mut size = size_of::<GUID>() as u32;
+            let rc = PowerEnumerate(
+                None,
+                None,
+                None,
+                ACCESS_SCHEME,
+                idx,
+                Some(&mut guid as *mut GUID as *mut u8),
+                &mut size,
+            );
+            if rc != ERROR_SUCCESS {
+                break;
+            }
+            let name = read_power_scheme_name(&guid);
+            if !name.is_empty() {
+                plans.push(PowerPlan {
+                    guid: format_guid(&guid),
+                    name,
+                    active: active == Some(guid),
+                });
+            }
+            idx += 1;
+            if idx > 64 {
+                break;
+            }
+        }
+    }
+    plans
+}
+
+pub fn set_power_plan(guid_str: &str) -> bool {
+    let Some(guid) = parse_guid_str(guid_str) else {
+        return false;
+    };
+    unsafe { PowerSetActiveScheme(None, Some(&guid)) == ERROR_SUCCESS }
+}
+
+const NIGHT_LIGHT_REG_PATH: PCWSTR = w!(
+    "Software\\Microsoft\\Windows\\CurrentVersion\\CloudStore\\Store\\DefaultAccount\\Current\\default$windows.data.bluelightreduction.bluelightreductionstate\\windows.data.bluelightreduction.bluelightreductionstate"
+);
+
+pub fn is_night_light_blob_on(data: &[u8]) -> bool {
+    data.len() > 24 && data[18] == 0x15 && data[23] == 0x10 && data[24] == 0x00
+}
+
+/// Flips the Windows 10/11 Night Light CloudStore binary payload and returns `(new_blob, new_is_on)`.
+pub fn toggle_night_light_blob(data: &[u8]) -> Option<(Vec<u8>, bool)> {
+    if data.len() < 25 {
+        return None;
+    }
+    let currently_on = is_night_light_blob_on(data);
+    let mut out = if currently_on {
+        let mut v = Vec::with_capacity(data.len().saturating_sub(2));
+        v.extend_from_slice(&data[..23]);
+        v.extend_from_slice(&data[25..]);
+        if v.len() > 18 {
+            v[18] = 0x13;
+        }
+        v
+    } else {
+        let mut v = Vec::with_capacity(data.len() + 2);
+        v.extend_from_slice(&data[..23]);
+        v.extend_from_slice(&[0x10, 0x00]);
+        v.extend_from_slice(&data[23..]);
+        if v.len() > 18 {
+            v[18] = 0x15;
+        }
+        v
+    };
+
+    // Bump the CloudStore protobuf timestamp bytes [10..15] so the Shell notices the update.
+    for byte in out.iter_mut().take(15).skip(10) {
+        if *byte < 0xFF {
+            *byte = byte.wrapping_add(1);
+            break;
+        }
+        *byte = 0x01;
+    }
+    Some((out, !currently_on))
+}
+
+unsafe fn read_night_light_blob() -> Option<Vec<u8>> {
+    let mut hkey = HKEY::default();
+    if RegOpenKeyExW(HKEY_CURRENT_USER, NIGHT_LIGHT_REG_PATH, 0, KEY_READ, &mut hkey).is_err() {
+        return None;
+    }
+    let mut reg_type = REG_VALUE_TYPE(0);
+    let mut size: u32 = 0;
+    let ok = RegQueryValueExW(
+        hkey,
+        w!("Data"),
+        None,
+        Some(&mut reg_type),
+        None,
+        Some(&mut size),
+    )
+    .is_ok()
+        && reg_type == REG_BINARY
+        && (25..=512).contains(&size);
+    let mut buf = if ok { vec![0u8; size as usize] } else { Vec::new() };
+    let read_ok = ok
+        && RegQueryValueExW(
+            hkey,
+            w!("Data"),
+            None,
+            Some(&mut reg_type),
+            Some(buf.as_mut_ptr()),
+            Some(&mut size),
+        )
+        .is_ok();
+    let _ = RegCloseKey(hkey);
+    if read_ok {
+        Some(buf)
+    } else {
+        None
+    }
+}
+
+pub fn is_night_light_on() -> bool {
+    unsafe { read_night_light_blob() }
+        .map(|b| is_night_light_blob_on(&b))
         .unwrap_or(false)
+}
+
+pub fn toggle_night_light() -> Result<bool, String> {
+    unsafe {
+        let cur = read_night_light_blob()
+            .ok_or_else(|| "No se pudo leer el estado de Luz nocturna".to_string())?;
+        let (next_blob, new_state) = toggle_night_light_blob(&cur)
+            .ok_or_else(|| "Formato de Luz nocturna no compatible".to_string())?;
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            NIGHT_LIGHT_REG_PATH,
+            0,
+            KEY_SET_VALUE,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return Err("No se pudo abrir la clave de Luz nocturna".to_string());
+        }
+        let res = RegSetValueExW(hkey, w!("Data"), 0, REG_BINARY, Some(&next_blob));
+        let _ = RegCloseKey(hkey);
+        if res.is_ok() {
+            Ok(new_state)
+        } else {
+            Err("No se pudo guardar Luz nocturna".to_string())
+        }
+    }
+}
+
+unsafe fn read_reg_dword_nonzero(root: HKEY, subkey: PCWSTR, value_name: PCWSTR) -> bool {
+    let mut hkey = HKEY::default();
+    if RegOpenKeyExW(root, subkey, 0, KEY_READ, &mut hkey).is_err() {
+        return false;
+    }
+    let mut reg_type = REG_VALUE_TYPE(0);
+    let mut val: u32 = 0;
+    let mut size = size_of::<u32>() as u32;
+    let ok = RegQueryValueExW(
+        hkey,
+        value_name,
+        None,
+        Some(&mut reg_type),
+        Some(&mut val as *mut u32 as *mut u8),
+        Some(&mut size),
+    )
+    .is_ok();
+    let _ = RegCloseKey(hkey);
+    ok && reg_type == REG_DWORD && val != 0
+}
+
+/// Returns `(wifi_on, bt_on, airplane_on)` via WinRT `Windows.Devices.Radios` + system RadioManagement key.
+pub fn get_radio_states() -> (bool, bool, bool) {
+    let wifi_fallback = is_wifi_radio_on();
+    let airplane_reg = unsafe {
+        read_reg_dword_nonzero(
+            HKEY_LOCAL_MACHINE,
+            w!("SYSTEM\\CurrentControlSet\\Control\\RadioManagement\\SystemRadioState"),
+            w!(""),
+        )
+    };
+    let mut wifi_found = false;
+    let mut wifi_on = wifi_fallback;
+    let mut bt_found = false;
+    let mut bt_on = false;
+
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+        if let Ok(op) = Radio::GetRadiosAsync() {
+            if let Ok(radios) = op.get() {
+                for r in radios {
+                    if let Ok(kind) = r.Kind() {
+                        let is_on = r.State().ok() == Some(RadioState::On);
+                        if kind == RadioKind::WiFi {
+                            if !wifi_found {
+                                wifi_on = false;
+                                wifi_found = true;
+                            }
+                            wifi_on |= is_on;
+                        } else if kind == RadioKind::Bluetooth {
+                            bt_found = true;
+                            bt_on |= is_on;
+                        }
+                    }
+                }
+            }
+        }
+        if hr.is_ok() {
+            CoUninitialize();
+        }
+    }
+
+    let airplane_on = airplane_reg || (!wifi_on && !bt_on && (wifi_found || bt_found));
+    (wifi_on, bt_on, airplane_on)
+}
+
+/// Enables or disables Bluetooth radios natively via `Windows.Devices.Radios`.
+pub fn set_bluetooth_radio(enable: bool) -> Result<(), String> {
+    let target = if enable {
+        RadioState::On
+    } else {
+        RadioState::Off
+    };
+    let mut updated = false;
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+        if let Ok(op) = Radio::GetRadiosAsync() {
+            if let Ok(radios) = op.get() {
+                for r in radios {
+                    if r.Kind().ok() == Some(RadioKind::Bluetooth) {
+                        if let Ok(set_op) = r.SetStateAsync(target) {
+                            let _ = set_op.get();
+                            updated = true;
+                        }
+                    }
+                }
+            }
+        }
+        if hr.is_ok() {
+            CoUninitialize();
+        }
+    }
+    if updated {
+        Ok(())
+    } else {
+        Err("No se encontró radio Bluetooth".to_string())
+    }
+}
+
+/// Toggles all Wi-Fi + Bluetooth radios for Airplane-mode behavior via `Windows.Devices.Radios`.
+pub fn set_airplane_radios(enable_airplane: bool) -> Result<(), String> {
+    let target = if enable_airplane {
+        RadioState::Off
+    } else {
+        RadioState::On
+    };
+    let mut updated = false;
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+        if let Ok(op) = Radio::GetRadiosAsync() {
+            if let Ok(radios) = op.get() {
+                for r in radios {
+                    if matches!(r.Kind().ok(), Some(RadioKind::WiFi | RadioKind::Bluetooth)) {
+                        if let Ok(set_op) = r.SetStateAsync(target) {
+                            let _ = set_op.get();
+                            updated = true;
+                        }
+                    }
+                }
+            }
+        }
+        if hr.is_ok() {
+            CoUninitialize();
+        }
+    }
+    if updated {
+        Ok(())
+    } else {
+        Err("No se pudieron controlar las radios inalámbricas".to_string())
+    }
+}
+
+/// Returns active state for the 6 items in `ACCESS_ITEMS`:
+/// `[Magnifier, On-Screen Keyboard, Narrator, Live Captions, Color Filters, High Contrast]`.
+pub fn accessibility_states() -> [bool; 6] {
+    unsafe {
+        let mag = FindWindowW(w!("MagUIClass"), PCWSTR::null())
+            .map(|h| !h.0.is_null())
+            .unwrap_or(false);
+        let osk = FindWindowW(w!("OSKMainClass"), PCWSTR::null())
+            .map(|h| !h.0.is_null())
+            .unwrap_or(false);
+        let nar = FindWindowW(w!("NarratorHelperWindow"), PCWSTR::null())
+            .map(|h| !h.0.is_null())
+            .unwrap_or(false);
+        let cap = FindWindowW(w!("LiveCaptionsDesktopWindow"), PCWSTR::null())
+            .map(|h| !h.0.is_null())
+            .unwrap_or(false);
+        let color = read_reg_dword_nonzero(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\ColorFiltering"),
+            w!("Active"),
+        );
+        let hc = crate::system_info::is_high_contrast();
+        [mag, osk, nar, cap, color, hc]
+    }
 }
 
 #[cfg(test)]
@@ -825,5 +1380,25 @@ SSID 2 : Cafe Gratis
         assert!(s.is_empty());
         let slice = unsafe { std::slice::from_raw_parts(ptr, cap.min(19)) };
         assert!(slice.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn test_night_light_blob_toggle_roundtrip() {
+        let off_sample: Vec<u8> = vec![
+            0x43, 0x42, 0x01, 0x00, 0x0A, 0x02, 0x01, 0x00, 0x2A, 0x06, 0xA9, 0xEB, 0x89, 0xD9,
+            0x06, 0x2A, 0x2B, 0x0E, 0x13, 0x43, 0x42, 0x01, 0x00, 0xD0, 0x0A, 0x02, 0xC6, 0x14,
+            0xC9, 0xCD, 0xAB, 0xDA, 0xFE, 0xA1, 0xD6, 0xEE, 0x01, 0x00, 0x00, 0x00, 0x00,
+        ];
+        assert!(!is_night_light_blob_on(&off_sample));
+        let (on_blob, is_on) = toggle_night_light_blob(&off_sample).expect("toggle on");
+        assert!(is_on);
+        assert!(is_night_light_blob_on(&on_blob));
+        assert_eq!(on_blob.len(), off_sample.len() + 2);
+        assert_eq!(&on_blob[23..25], &[0x10, 0x00]);
+
+        let (off_again, is_on2) = toggle_night_light_blob(&on_blob).expect("toggle off");
+        assert!(!is_on2);
+        assert!(!is_night_light_blob_on(&off_again));
+        assert_eq!(off_again.len(), off_sample.len());
     }
 }

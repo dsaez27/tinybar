@@ -12,6 +12,8 @@ toml = "0.8"
 [dependencies.windows]
 version = "0.58"
 features = [
+    "Devices_Radios",
+    "Foundation_Collections",
     "Foundation_Numerics",
     "Win32_Foundation",
     "Win32_Security",

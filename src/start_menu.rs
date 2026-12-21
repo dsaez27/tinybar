@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::time::Instant;
 
 use windows::core::{w, Interface, PCWSTR};
+use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::{
     GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
@@ -70,6 +71,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
+use crate::anim;
 use crate::backdrop;
 use crate::config::{
     AccentPreset, BackdropMaterial, BarMode, Config, PalettePosition, PaletteSectionsConfig,
@@ -112,6 +114,7 @@ const WM_DPICHANGED: u32 = 0x02E0;
 const WM_SYSCHAR: u32 = 0x0106;
 const WM_MOUSEACTIVATE: u32 = 0x0021;
 const WM_ICONS_READY: u32 = 0x8000 + 77;
+const WM_APPS_READY: u32 = 0x8000 + 42;
 const MA_ACTIVATE: isize = 1;
 const TIMER_START_ANIM: usize = 10;
 const PIN_BTN_SIZE: f32 = 28.0;
@@ -205,6 +208,31 @@ fn bg_icon_cache() -> &'static std::sync::Mutex<HashMap<String, Option<crate::ic
         std::sync::Mutex<HashMap<String, Option<crate::icons::IconRgba>>>,
     > = std::sync::OnceLock::new();
     CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+type PendingAppsSlot = std::sync::Mutex<Option<(Vec<StartEntry>, usize)>>;
+
+static PENDING_APPS: PendingAppsSlot = std::sync::Mutex::new(None);
+
+fn spawn_apps_scan(hwnd: HWND, pinned: Vec<PinnedApp>) {
+    let hwnd_raw = hwnd.0 as isize;
+    std::thread::spawn(move || unsafe {
+        let _ = windows::Win32::System::Com::CoInitializeEx(
+            None,
+            windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+        );
+        let result = scan_start_apps(&pinned);
+        if let Ok(mut g) = PENDING_APPS.lock() {
+            *g = Some(result);
+        }
+        let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+            HWND(hwnd_raw as *mut std::ffi::c_void),
+            WM_APPS_READY,
+            WPARAM(0),
+            LPARAM(0),
+        );
+        windows::Win32::System::Com::CoUninitialize();
+    });
 }
 
 fn spawn_icon_warmer(hwnd: HWND, paths: Vec<String>) {
@@ -567,16 +595,25 @@ unsafe fn sync_auto_height_if_visible(hwnd: HWND) {
                 let max_dip_h = (mh as f32 / sc - 24.0).max(MIN_MENU_H);
                 let target_dip_h = st.compute_auto_dip_h(max_dip_h);
                 let new_px_h = (target_dip_h * sc).round().max(1.0) as u32;
-                if new_px_h != st.px_h {
-                    st.dip_h = target_dip_h;
-                    st.px_h = new_px_h;
-                    let _ = st.rt.Resize(&D2D_SIZE_U {
-                        width: st.px_w,
-                        height: st.px_h,
-                    });
-                    st.clamp_scroll();
-                    st.request_paint();
-                    resize_op = Some((st.target_x, st.target_y, st.px_w as i32, st.px_h as i32));
+                if !crate::system_info::animations_enabled()
+                    || (target_dip_h - st.dip_h).abs() < 0.5
+                {
+                    st.target_dip_h = target_dip_h;
+                    if new_px_h != st.px_h {
+                        st.dip_h = target_dip_h;
+                        st.px_h = new_px_h;
+                        let _ = st.rt.Resize(&D2D_SIZE_U {
+                            width: st.px_w,
+                            height: st.px_h,
+                        });
+                        st.clamp_scroll();
+                        st.request_paint();
+                        resize_op =
+                            Some((st.target_x, st.target_y, st.px_w as i32, st.px_h as i32));
+                    }
+                } else if (target_dip_h - st.target_dip_h).abs() >= 0.5 || new_px_h != st.px_h {
+                    st.target_dip_h = target_dip_h;
+                    st.start_anim();
                 }
             }
         }
@@ -628,10 +665,6 @@ unsafe fn hide_start_window(hwnd: HWND, record_deactivate: bool) {
                 } else {
                     None
                 };
-                let _ = st.rt.Resize(&D2D_SIZE_U {
-                    width: 1,
-                    height: 1,
-                });
             }
         }
     });
@@ -795,7 +828,11 @@ struct StartMenuState {
     actions_open: bool,
     actions: Vec<String>,
     action_selected: usize,
+    actions_anim_w: f32,
+    sel_anim_y: Option<f32>,
+    target_dip_h: f32,
     anim_start: Instant,
+    last_anim_tick: Instant,
     anim_running: bool,
     target_x: i32,
     target_y: i32,
@@ -1293,6 +1330,38 @@ fn match_quick_command(q: &str) -> Option<FooterBtn> {
     }
 }
 
+/// Fast zero-I/O initial list built from pinned apps so TinyStart opens in < 10 ms.
+fn pinned_seed_entries(pinned: &[PinnedApp]) -> (Vec<StartEntry>, usize) {
+    let mut apps = Vec::new();
+    let mut seen = HashSet::new();
+    for p in pinned {
+        if !p.exe_path.is_empty() {
+            let name = if p.name.is_empty() {
+                Path::new(&p.exe_path)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("App")
+                    .to_string()
+            } else {
+                p.name.clone()
+            };
+            let lower = fold_diacritics(&name);
+            let path_lower = p.exe_path.to_lowercase();
+            if seen.insert(lower.clone()) {
+                apps.push(StartEntry {
+                    name,
+                    name_lower: lower,
+                    path: p.exe_path.clone(),
+                    is_uwp: path_lower.starts_with("shell:appsfolder\\"),
+                    is_pinned: true,
+                });
+            }
+        }
+    }
+    let cnt = apps.len();
+    (apps, cnt)
+}
+
 /// Returns (apps, pinned_count). Pinned apps always come first.
 fn scan_start_apps(pinned: &[PinnedApp]) -> (Vec<StartEntry>, usize) {
     let mut apps = Vec::new();
@@ -1650,13 +1719,33 @@ impl StartMenuState {
         ACTION_PANEL_W.min((self.dip_w * 0.42).max(190.0))
     }
 
-    fn actions_width(&self) -> f32 {
-        // Panel + its 12px gap from the list
-        if self.actions_open {
-            self.action_panel_width() + crate::theme::SPACE_MD
-        } else {
-            0.0
+    fn start_anim(&mut self) {
+        if !crate::system_info::animations_enabled() {
+            return;
         }
+        self.last_anim_tick = Instant::now();
+        if !self.anim_running {
+            self.anim_running = true;
+            unsafe {
+                let _ = SetTimer(self.hwnd, TIMER_START_ANIM, 16, None);
+            }
+        }
+    }
+
+    fn set_selected(&mut self, idx: usize) {
+        if self.selected_idx != idx {
+            self.selected_idx = idx;
+            if crate::system_info::animations_enabled() {
+                self.start_anim();
+            } else {
+                self.sel_anim_y = self.selected_row_target_y();
+            }
+        }
+    }
+
+    fn actions_width(&self) -> f32 {
+        // Animated panel + its 12px gap from the list
+        self.actions_anim_w
     }
 
     fn list_rect(&self) -> D2D_RECT_F {
@@ -1780,6 +1869,17 @@ impl StartMenuState {
             .position(|r| matches!(r, Row::Item(i) if *i == self.selected_idx))
     }
 
+    fn selected_row_target_y(&self) -> Option<f32> {
+        for (row_idx, y, _h) in self.row_positions(self.scroll_row) {
+            if let Row::Item(i) = self.rows[row_idx] {
+                if i == self.selected_idx {
+                    return Some(y);
+                }
+            }
+        }
+        None
+    }
+
     fn clamp_scroll(&mut self) {
         self.scroll_row = self.scroll_row.min(self.rows.len().saturating_sub(1));
         let view_h = self.list_height();
@@ -1832,11 +1932,17 @@ impl StartMenuState {
         }
         let cur = self.selected_idx as i32;
         let next = (cur + delta).clamp(0, self.items.len() as i32 - 1);
+        let prev_scroll = self.scroll_row;
         self.selected_idx = next as usize;
         self.keyboard_nav = true;
         self.pending_power = None;
         self.status = None;
         self.ensure_selected_visible();
+        if self.scroll_row != prev_scroll || !crate::system_info::animations_enabled() {
+            self.sel_anim_y = self.selected_row_target_y();
+        } else {
+            self.start_anim();
+        }
         if self.actions_open {
             self.refresh_actions();
         }
@@ -1896,6 +2002,7 @@ impl StartMenuState {
         if !self.items.is_empty() {
             self.selected_idx = prev_sel.min(self.items.len() - 1);
         }
+        self.sel_anim_y = self.selected_row_target_y();
         self.hovered = None;
         self.request_paint();
     }
@@ -1917,6 +2024,7 @@ impl StartMenuState {
         self.items.clear();
         self.rows.clear();
         self.actions_open = false;
+        self.actions_anim_w = 0.0;
         let q = fold_diacritics(self.query.trim());
         let mut seen: HashSet<String> = HashSet::new();
 
@@ -2119,6 +2227,7 @@ impl StartMenuState {
 
         self.selected_idx = 0;
         self.scroll_row = 0;
+        self.sel_anim_y = self.selected_row_target_y();
     }
 
     fn refresh_actions(&mut self) {
@@ -2159,6 +2268,22 @@ impl StartMenuState {
         }
         self.refresh_actions();
         self.actions_open = true;
+        if crate::system_info::animations_enabled() {
+            self.start_anim();
+        } else {
+            self.actions_anim_w = self.action_panel_width() + crate::theme::SPACE_MD;
+        }
+    }
+
+    fn close_actions(&mut self) {
+        if self.actions_open {
+            self.actions_open = false;
+            if crate::system_info::animations_enabled() {
+                self.start_anim();
+            } else {
+                self.actions_anim_w = 0.0;
+            }
+        }
     }
 
     fn footer_buttons(&self) -> [(FooterBtn, D2D_RECT_F); 5] {
@@ -2433,7 +2558,10 @@ impl StartMenuState {
                     self.target_y = ny;
                     self.px_w = px_w.max(1) as u32;
                     self.px_h = px_h.max(1) as u32;
+                    self.target_dip_h = self.dip_h;
+                    self.slide_px = 0;
                     self.anim_running = false;
+                    self.sel_anim_y = self.selected_row_target_y();
                     unsafe {
                         let _ = self.rt.Resize(&D2D_SIZE_U {
                             width: self.px_w,
@@ -2848,6 +2976,36 @@ impl StartMenuState {
                     );
                 }
             } else {
+                if let Some(target_y) = self.selected_row_target_y() {
+                    let draw_y = self.sel_anim_y.unwrap_or(target_y);
+                    let sel_r = D2D_RECT_F {
+                        left: lr.left + crate::theme::SPACE_XS,
+                        top: draw_y + 3.0,
+                        right: lr.right - crate::theme::SPACE_XS,
+                        bottom: draw_y + ROW_H - 3.0,
+                    };
+                    self.rt
+                        .PushAxisAlignedClip(&lr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect: sel_r,
+                        radiusX: crate::theme::RADIUS_MD,
+                        radiusY: crate::theme::RADIUS_MD,
+                    };
+                    self.rt.FillRoundedRectangle(&rr, &hover_brush);
+                    let bar = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: sel_r.left,
+                            top: sel_r.top + crate::theme::SPACE_MD,
+                            right: sel_r.left + 3.0,
+                            bottom: sel_r.bottom - crate::theme::SPACE_MD,
+                        },
+                        radiusX: 1.5,
+                        radiusY: 1.5,
+                    };
+                    self.rt.FillRoundedRectangle(&bar, &accent_brush);
+                    self.rt.PopAxisAlignedClip();
+                }
+
                 for (row_idx, y, row_h) in self.row_positions(self.scroll_row) {
                     match &self.rows[row_idx] {
                         Row::Header {
@@ -2924,27 +3082,14 @@ impl StartMenuState {
                                 Some(HitTarget::PaletteItem(i) | HitTarget::PinItem(i)) if i == *item_idx
                             );
                             let is_selected = *item_idx == self.selected_idx;
-                            // Selection always visible (calm Arke/Fluent 2: soft fill + crisp left bar)
-                            if is_selected || is_hovered {
+                            // Hover fill for non-selected items (selected pill + accent bar animate smoothly above)
+                            if is_hovered && !is_selected {
                                 let rr = D2D1_ROUNDED_RECT {
                                     rect: r,
                                     radiusX: crate::theme::RADIUS_MD,
                                     radiusY: crate::theme::RADIUS_MD,
                                 };
                                 self.rt.FillRoundedRectangle(&rr, &hover_brush);
-                                if is_selected {
-                                    let bar = D2D1_ROUNDED_RECT {
-                                        rect: D2D_RECT_F {
-                                            left: r.left,
-                                            top: r.top + crate::theme::SPACE_MD,
-                                            right: r.left + 3.0,
-                                            bottom: r.bottom - crate::theme::SPACE_MD,
-                                        },
-                                        radiusX: 1.5,
-                                        radiusY: 1.5,
-                                    };
-                                    self.rt.FillRoundedRectangle(&bar, &accent_brush);
-                                }
                             }
 
                             // Tile (squircle icon tile / glyph / initials)
@@ -3220,8 +3365,26 @@ impl StartMenuState {
                 }
             }
 
-            // 3. Actions pane (Tab / right click)
-            if self.actions_open {
+            // 3. Actions pane (Tab / right click) with smooth lateral slide
+            if self.actions_anim_w > 1.0 && !self.actions.is_empty() {
+                let full_aw = self.action_panel_width() + crate::theme::SPACE_MD;
+                let offset_x = (full_aw - self.actions_anim_w).max(0.0);
+                let clip_left = (self.dip_w - MARGIN - self.actions_anim_w
+                    + crate::theme::SPACE_MD
+                    - 2.0)
+                    .max(MARGIN);
+                self.rt.PushAxisAlignedClip(
+                    &D2D_RECT_F {
+                        left: clip_left,
+                        top: LIST_TOP - 2.0,
+                        right: self.dip_w - MARGIN + 2.0,
+                        bottom: self.dip_h - FOOTER_H,
+                    },
+                    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                );
+                if offset_x > 0.1 {
+                    self.rt.SetTransform(&Matrix3x2::translation(offset_x, 0.0));
+                }
                 let panel = D2D1_ROUNDED_RECT {
                     rect: self.actions_rect(),
                     radiusX: crate::theme::RADIUS_LG,
@@ -3319,6 +3482,10 @@ impl StartMenuState {
                     );
                     y += step;
                 }
+                if offset_x > 0.1 {
+                    self.rt.SetTransform(&Matrix3x2::identity());
+                }
+                self.rt.PopAxisAlignedClip();
             }
 
             // 4. Footer: user, status/hints, power buttons
@@ -3659,39 +3826,188 @@ unsafe extern "system" fn start_wndproc(
             });
             return LRESULT(0);
         }
+        WM_APPS_READY => {
+            if let Ok(mut g) = PENDING_APPS.lock() {
+                if let Some((apps, pinned_cnt)) = g.take() {
+                    let mut missing = Vec::new();
+                    START_STATE.with(|cell| {
+                        if let Ok(mut b) = cell.try_borrow_mut() {
+                            if let Some(st) = b.as_mut() {
+                                st.all_apps = apps;
+                                st.pinned_count = pinned_cnt;
+                                missing = st
+                                    .all_apps
+                                    .iter()
+                                    .filter(|a| !st.bitmaps.contains_key(&a.path))
+                                    .map(|a| a.path.clone())
+                                    .collect();
+                                st.rebuild_items();
+                                st.request_paint();
+                            }
+                        }
+                    });
+                    if !missing.is_empty() {
+                        spawn_icon_warmer(hwnd, missing);
+                    }
+                    sync_auto_height_if_visible(hwnd);
+                }
+            }
+            return LRESULT(0);
+        }
         WM_TIMER => {
             if wparam.0 == TIMER_START_ANIM {
+                struct StartAnimStep {
+                    tx: i32,
+                    cy: i32,
+                    pw: i32,
+                    ph: i32,
+                    pos_changed: bool,
+                    size_changed: bool,
+                    need_paint: bool,
+                    stop: bool,
+                }
                 // Invariant 1 (AGENTS.md): extract params, drop borrow, then Win32
-                let mut pending: Option<(i32, i32, bool)> = None;
+                let mut pending: Option<StartAnimStep> = None;
                 START_STATE.with(|cell| {
                     if let Ok(mut b) = cell.try_borrow_mut() {
                         if let Some(st) = b.as_mut() {
-                            let t =
-                                (st.anim_start.elapsed().as_secs_f32() / 0.145).clamp(0.0, 1.0);
-                            let eased = 1.0 - (1.0 - t).powi(3);
-                            let cur_y = st.target_y
-                                + ((1.0 - eased) * st.slide_px as f32).round() as i32;
-                            let done = t >= 1.0;
-                            if done {
+                            let dt = st.last_anim_tick.elapsed().as_secs_f32().clamp(0.001, 0.05);
+                            st.last_anim_tick = Instant::now();
+
+                            let mut still_running = false;
+                            let mut need_paint = false;
+
+                            // 1. Entrance slide (250 ms ease_out_cubic)
+                            let mut cur_y = st.target_y;
+                            let mut pos_changed = false;
+                            if st.slide_px > 0 {
+                                let t = (st.anim_start.elapsed().as_secs_f32() / 0.250)
+                                    .clamp(0.0, 1.0);
+                                let eased = anim::ease_out_cubic(t);
+                                cur_y = st.target_y
+                                    + ((1.0 - eased) * st.slide_px as f32).round() as i32;
+                                pos_changed = true;
+                                if t < 1.0 {
+                                    still_running = true;
+                                } else {
+                                    st.slide_px = 0;
+                                    cur_y = st.target_y;
+                                }
+                            }
+
+                            // 2. Smooth sliding row selection highlight
+                            if let Some(ty) = st.selected_row_target_y() {
+                                let mut sy = st.sel_anim_y.unwrap_or(ty);
+                                let prev = sy;
+                                let moving = anim::step_toward(&mut sy, ty, 14.0, dt, 0.35);
+                                st.sel_anim_y = Some(sy);
+                                if (sy - prev).abs() > 0.001 {
+                                    need_paint = true;
+                                }
+                                if moving {
+                                    still_running = true;
+                                }
+                            } else {
+                                st.sel_anim_y = None;
+                            }
+
+                            // 3. Smooth lateral Actions panel slide
+                            let target_aw = if st.actions_open && !st.actions.is_empty() {
+                                st.action_panel_width() + crate::theme::SPACE_MD
+                            } else {
+                                0.0
+                            };
+                            if (st.actions_anim_w - target_aw).abs() > 0.001 {
+                                let prev = st.actions_anim_w;
+                                let moving = anim::step_toward(
+                                    &mut st.actions_anim_w,
+                                    target_aw,
+                                    13.0,
+                                    dt,
+                                    0.5,
+                                );
+                                if (st.actions_anim_w - prev).abs() > 0.001 {
+                                    need_paint = true;
+                                }
+                                if moving {
+                                    still_running = true;
+                                }
+                            }
+
+                            // 4. Smooth auto-height resize
+                            let mut size_changed = false;
+                            if st.resizing.is_none() && (st.dip_h - st.target_dip_h).abs() > 0.01 {
+                                let prev = st.dip_h;
+                                let moving = anim::step_toward(
+                                    &mut st.dip_h,
+                                    st.target_dip_h,
+                                    13.0,
+                                    dt,
+                                    0.5,
+                                );
+                                let sc = st.scale();
+                                let new_px_h = (st.dip_h * sc).round().max(1.0) as u32;
+                                if new_px_h != st.px_h {
+                                    st.px_h = new_px_h;
+                                    let _ = st.rt.Resize(&D2D_SIZE_U {
+                                        width: st.px_w,
+                                        height: st.px_h,
+                                    });
+                                    st.clamp_scroll();
+                                    size_changed = true;
+                                    need_paint = true;
+                                } else if (st.dip_h - prev).abs() > 0.001 {
+                                    need_paint = true;
+                                }
+                                if moving {
+                                    still_running = true;
+                                }
+                            }
+
+                            if !still_running {
                                 st.anim_running = false;
                             }
-                            pending = Some((st.target_x, cur_y, done));
+                            pending = Some(StartAnimStep {
+                                tx: st.target_x,
+                                cy: cur_y,
+                                pw: st.px_w as i32,
+                                ph: st.px_h as i32,
+                                pos_changed,
+                                size_changed,
+                                need_paint,
+                                stop: !still_running,
+                            });
                         }
                     }
                 });
-                if let Some((tx, cy, done)) = pending {
-                    let _ = SetWindowPos(
-                        hwnd,
-                        HWND_TOPMOST,
-                        tx,
-                        cy,
-                        0,
-                        0,
-                        SWP_NOSIZE
-                            | SWP_NOACTIVATE
-                            | windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER,
-                    );
-                    if done {
+                if let Some(step) = pending {
+                    if step.size_changed {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            HWND_TOPMOST,
+                            step.tx,
+                            step.cy,
+                            step.pw,
+                            step.ph,
+                            SWP_NOACTIVATE | SWP_NOZORDER,
+                        );
+                    } else if step.pos_changed {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            HWND_TOPMOST,
+                            step.tx,
+                            step.cy,
+                            0,
+                            0,
+                            SWP_NOSIZE
+                                | SWP_NOACTIVATE
+                                | windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER,
+                        );
+                    }
+                    if step.need_paint {
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                    if step.stop {
                         let _ = KillTimer(hwnd, TIMER_START_ANIM);
                     }
                 }
@@ -3851,6 +4167,7 @@ unsafe extern "system" fn start_wndproc(
                                 st.px_h = nh.max(1) as u32;
                                 st.dip_w = nw as f32 / sc;
                                 st.dip_h = nh as f32 / sc;
+                                st.target_dip_h = st.dip_h;
                                 st.preferred_dip_h = st.dip_h.max(MIN_MENU_H);
                                 st.clamp_scroll();
                                 pending_resize = Some((nx, ny, nw, nh));
@@ -3894,7 +4211,7 @@ unsafe extern "system" fn start_wndproc(
                                     next
                                 {
                                     if st.selected_idx != idx {
-                                        st.selected_idx = idx;
+                                        st.set_selected(idx);
                                         st.pending_power = None;
                                         st.status = None;
                                     }
@@ -3977,6 +4294,7 @@ unsafe extern "system" fn start_wndproc(
                         }
                         st.clamp_scroll();
                         if st.scroll_row != prev_scroll {
+                            st.sel_anim_y = st.selected_row_target_y();
                             st.request_paint();
                         }
                     }
@@ -4028,6 +4346,7 @@ unsafe extern "system" fn start_wndproc(
                             st.target_y = start_rect.1;
                             let had_actions = st.actions_open;
                             st.actions_open = false;
+                            st.actions_anim_w = 0.0;
                             st.pressed = None;
                             st.drag_armed = false;
                             st.dragging = false;
@@ -4049,7 +4368,7 @@ unsafe extern "system" fn start_wndproc(
                             st.pressed.is_none() && dip_y >= st.dip_h - FOOTER_H;
                         if in_top_chrome || in_search_margins || in_empty_footer {
                             st.pressed = None;
-                            st.actions_open = false;
+                            st.close_actions();
                             st.pending_power = None;
                             st.status = None;
                             let mut cur = POINT::default();
@@ -4100,13 +4419,13 @@ unsafe extern "system" fn start_wndproc(
                                     st.toggle_section(row_idx);
                                 }
                                 Some(HitTarget::PaletteItem(idx)) => {
-                                    st.selected_idx = idx;
+                                    st.set_selected(idx);
                                     st.pending_power = None;
                                     st.status = None;
                                     launch = Some(idx);
                                 }
                                 Some(HitTarget::PinItem(idx)) => {
-                                    st.selected_idx = idx;
+                                    st.set_selected(idx);
                                     st.pending_power = None;
                                     st.toggle_pin_item(idx);
                                 }
@@ -4129,7 +4448,7 @@ unsafe extern "system" fn start_wndproc(
                                 }
                                 None => {
                                     if st.actions_open || st.pending_power.is_some() {
-                                        st.actions_open = false;
+                                        st.close_actions();
                                         st.pending_power = None;
                                         st.status = None;
                                         st.request_paint();
@@ -4189,7 +4508,7 @@ unsafe extern "system" fn start_wndproc(
                     START_STATE.with(|cell| {
                         if let Ok(mut b) = cell.try_borrow_mut() {
                             if let Some(st) = b.as_mut() {
-                                st.actions_open = false;
+                                st.close_actions();
                                 st.request_paint();
                             }
                         }
@@ -4211,7 +4530,7 @@ unsafe extern "system" fn start_wndproc(
                 if let Ok(mut b) = cell.try_borrow_mut() {
                     if let Some(st) = b.as_mut() {
                         if st.actions_open {
-                            st.actions_open = false;
+                            st.close_actions();
                             st.request_paint();
                             return;
                         }
@@ -4219,7 +4538,7 @@ unsafe extern "system" fn start_wndproc(
                         if let Some(HitTarget::PaletteItem(idx) | HitTarget::PinItem(idx)) =
                             st.hit_test(px / sc, py / sc)
                         {
-                            st.selected_idx = idx;
+                            st.set_selected(idx);
                             st.open_actions();
                             st.request_paint();
                         }
@@ -4251,7 +4570,7 @@ unsafe extern "system" fn start_wndproc(
                     if let Some(st) = b.as_mut() {
                         if vk == VK_ESCAPE.0 {
                             if st.actions_open {
-                                st.actions_open = false;
+                                st.close_actions();
                                 st.request_paint();
                             } else if st.pending_power.is_some() {
                                 st.pending_power = None;
@@ -4265,7 +4584,7 @@ unsafe extern "system" fn start_wndproc(
                                 close_now = true;
                             }
                         } else if st.actions_open && vk == VK_TAB.0 {
-                            st.actions_open = false;
+                            st.close_actions();
                             st.request_paint();
                         } else if vk == VK_TAB.0 {
                             st.open_actions();
@@ -4324,7 +4643,7 @@ unsafe extern "system" fn start_wndproc(
                             st.pending_power = None;
                             st.status = None;
                             if st.actions_open {
-                                st.actions_open = false;
+                                st.close_actions();
                                 st.request_paint();
                             } else if !st.query.is_empty() {
                                 let ctrl_down =
@@ -4452,7 +4771,7 @@ unsafe extern "system" fn start_wndproc(
                     START_STATE.with(|cell| {
                         if let Ok(mut b) = cell.try_borrow_mut() {
                             if let Some(st) = b.as_mut() {
-                                st.actions_open = false;
+                                st.close_actions();
                                 st.request_paint();
                             }
                         }
@@ -4680,7 +4999,7 @@ fn ensure_initialized(
             DWRITE_WORD_WRAPPING_NO_WRAP
         );
 
-        let (all_apps, pinned_count) = scan_start_apps(pinned);
+        let (all_apps, pinned_count) = pinned_seed_entries(pinned);
         let warmup_paths: Vec<String> = all_apps.iter().map(|a| a.path.clone()).collect();
         let usage = load_usage();
         let username = std::env::var("USERNAME").unwrap_or_else(|_| "Usuario".to_string());
@@ -4730,7 +5049,11 @@ fn ensure_initialized(
                 actions_open: false,
                 actions: Vec::new(),
                 action_selected: 0,
+                actions_anim_w: 0.0,
+                sel_anim_y: None,
+                target_dip_h: init_dip_h,
                 anim_start: Instant::now(),
+                last_anim_tick: Instant::now(),
                 anim_running: false,
                 target_x: 0,
                 target_y: 0,
@@ -4752,7 +5075,10 @@ fn ensure_initialized(
                 last_deactivated: None,
             });
         });
-        spawn_icon_warmer(hwnd, warmup_paths);
+        if !warmup_paths.is_empty() {
+            spawn_icon_warmer(hwnd, warmup_paths);
+        }
+        spawn_apps_scan(hwnd, pinned.to_vec());
     }
 }
 
@@ -4922,11 +5248,15 @@ pub fn toggle(
                         GetSystemMetrics(SM_CYSCREEN),
                     )
                 };
+            let theme_changed =
+                st.material != material || st.dark != dark || st.glass_opacity != glass_opacity;
             st.material = material;
             st.accent = accent;
             st.glass_opacity = glass_opacity;
             st.dark = dark;
-            backdrop::apply_backdrop(st.hwnd, material, BarMode::Floating, dark, glass_opacity);
+            if theme_changed {
+                backdrop::apply_backdrop(st.hwnd, material, BarMode::Floating, dark, glass_opacity);
+            }
 
             st.query.clear();
             st.hovered = None;
@@ -4938,20 +5268,10 @@ pub fn toggle(
             st.pending_power = None;
             st.status = None;
             st.actions_open = false;
+            st.actions_anim_w = 0.0;
             if !pinned_list_equal(&st.pinned, pinned) {
-                let (apps, pinned_cnt) = scan_start_apps(pinned);
                 st.pinned = pinned.to_vec();
-                st.all_apps = apps;
-                st.pinned_count = pinned_cnt;
-                let missing: Vec<String> = st
-                    .all_apps
-                    .iter()
-                    .filter(|a| !st.bitmaps.contains_key(&a.path))
-                    .map(|a| a.path.clone())
-                    .collect();
-                if !missing.is_empty() {
-                    spawn_icon_warmer(st.hwnd, missing);
-                }
+                spawn_apps_scan(st.hwnd, pinned.to_vec());
             }
             st.rebuild_items();
 
@@ -4961,24 +5281,33 @@ pub fn toggle(
             st.dip_w = st.dip_w.clamp(MIN_MENU_W, max_dip_w);
             st.preferred_dip_h = st.preferred_dip_h.clamp(MIN_MENU_H, max_dip_h);
             st.dip_h = st.compute_auto_dip_h(max_dip_h);
+            st.target_dip_h = st.dip_h;
             let px_w = (st.dip_w * scale).round() as i32;
             let px_h = (st.dip_h * scale).round() as i32;
+            let new_px_w = px_w.max(1) as u32;
+            let new_px_h = px_h.max(1) as u32;
+            let dpi_changed =
+                (st.dpi - dpi).abs() > 0.1 || (st.ui_scale - ui_scale).abs() > 0.01;
+            let size_changed = dpi_changed || st.px_w != new_px_w || st.px_h != new_px_h;
             st.dpi = dpi;
             st.ui_scale = ui_scale;
-            st.px_w = px_w.max(1) as u32;
-            st.px_h = px_h.max(1) as u32;
-            // Always restore swapchain from 1x1 hidden size
-            st.rt.SetDpi(dpi * ui_scale, dpi * ui_scale);
-            let _ = st.rt.Resize(&D2D_SIZE_U {
-                width: st.px_w,
-                height: st.px_h,
-            });
+            st.px_w = new_px_w;
+            st.px_h = new_px_h;
+            if dpi_changed {
+                st.rt.SetDpi(dpi * ui_scale, dpi * ui_scale);
+            }
+            if size_changed {
+                let _ = st.rt.Resize(&D2D_SIZE_U {
+                    width: st.px_w,
+                    height: st.px_h,
+                });
+            }
 
             // Independent centered overlay (Command Palette style), NOT anchored
             // to the bar: the anchor point only selects which monitor to center on.
             let anim_on = crate::system_info::animations_enabled();
             let slide_px = if anim_on {
-                (10.0 * scale).round() as i32
+                (26.0 * scale).round() as i32
             } else {
                 0
             };
@@ -5027,6 +5356,8 @@ pub fn toggle(
             st.target_y = y;
             st.slide_px = slide_px;
             st.anim_start = Instant::now();
+            st.last_anim_tick = Instant::now();
+            st.sel_anim_y = st.selected_row_target_y();
             st.opening = true;
             st.anim_running = slide_px > 0;
 

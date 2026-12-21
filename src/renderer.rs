@@ -19,6 +19,7 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 
+use crate::anim;
 use crate::config::{BackdropMaterial, BarMode, Config};
 use crate::icons::{extract_icon_from_path, IconRgba};
 use crate::layout::{ComputedLayout, ElementKind};
@@ -35,6 +36,11 @@ pub struct BarAnimState {
     pub hover_h: f32,
     pub hover_alpha: f32,
     pub hover_initialized: bool,
+    pub active_ind_x: f32,
+    pub active_ind_y: f32,
+    pub active_ind_w: f32,
+    pub active_ind_alpha: f32,
+    pub active_ind_init: bool,
     pub start_lift: f32,
     pub app_lifts: HashMap<String, f32>,
 }
@@ -49,8 +55,8 @@ impl BarAnimState {
         hovered: Option<ElementKind>,
     ) -> bool {
         let dt = dt.clamp(0.001, 0.05);
-        let speed = 1.0 - (-20.0 * dt).exp();
-        let fade_speed = 1.0 - (-16.0 * dt).exp();
+        let speed = 1.0 - (-14.0 * dt).exp();
+        let fade_speed = 1.0 - (-12.0 * dt).exp();
         let mut active = false;
 
         let hovered_item = hovered.and_then(|k| {
@@ -96,6 +102,42 @@ impl BarAnimState {
             } else {
                 self.hover_alpha = 0.0;
             }
+        }
+
+        // Smooth sliding active app accent pill
+        let active_item = layout.items.iter().find_map(|it| match it.kind {
+            ElementKind::App(idx) => apps
+                .get(idx)
+                .filter(|a| a.is_active && !a.all_hwnds.is_empty())
+                .map(|a| (it, a.all_hwnds.len())),
+            _ => None,
+        });
+        if let Some((it, win_count)) = active_item {
+            let tw = if win_count > 1 { 15.0_f32 } else { 12.0_f32 };
+            let tx = it.x + (it.width - tw) * 0.5;
+            let ty = it.y + it.height - 3.0;
+            if !self.active_ind_init || self.active_ind_alpha < 0.02 {
+                self.active_ind_x = tx;
+                self.active_ind_y = ty;
+                self.active_ind_w = tw;
+                self.active_ind_alpha = 1.0;
+                self.active_ind_init = true;
+            } else {
+                if anim::step_toward(&mut self.active_ind_x, tx, 13.0, dt, 0.15) {
+                    active = true;
+                }
+                if anim::step_toward(&mut self.active_ind_y, ty, 13.0, dt, 0.15) {
+                    active = true;
+                }
+                if anim::step_toward(&mut self.active_ind_w, tw, 13.0, dt, 0.15) {
+                    active = true;
+                }
+                if anim::step_toward(&mut self.active_ind_alpha, 1.0, 12.0, dt, 0.008) {
+                    active = true;
+                }
+            }
+        } else if anim::step_toward(&mut self.active_ind_alpha, 0.0, 12.0, dt, 0.008) {
+            active = true;
         }
 
         // Start icon micro-lift
@@ -574,20 +616,6 @@ impl Renderer {
                             if win_count > 0 {
                                 let ind_y = item.y + item.height - 3.0;
                                 if app.is_active {
-                                    // Crisp Windows 11 / macOS active pill + subtle secondary stack bar when multi-window
-                                    let ind_w = if win_count > 1 { 15.0_f32 } else { 12.0_f32 };
-                                    let ind_x = item.x + (item.width - ind_w) * 0.5;
-                                    let ind_rr = D2D1_ROUNDED_RECT {
-                                        rect: D2D_RECT_F {
-                                            left: ind_x,
-                                            top: ind_y,
-                                            right: ind_x + ind_w,
-                                            bottom: ind_y + 2.5,
-                                        },
-                                        radiusX: 1.25,
-                                        radiusY: 1.25,
-                                    };
-                                    self.rt.FillRoundedRectangle(&ind_rr, &accent_brush);
                                     if win_count > 1 {
                                         // Subtle stacked right edge line (Windows 11 multi-window cue)
                                         let stack_r = D2D_RECT_F {
@@ -769,6 +797,28 @@ impl Renderer {
                         );
                     }
                 }
+            }
+
+            // Smooth sliding active app indicator (Windows 11 / macOS style)
+            if anim.active_ind_alpha > 0.01 {
+                let ind_col = rgba(
+                    pal.accent.r,
+                    pal.accent.g,
+                    pal.accent.b,
+                    pal.accent.a * anim.active_ind_alpha,
+                );
+                self.brushes.accent.SetColor(&ind_col);
+                let ind_rr = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: anim.active_ind_x,
+                        top: anim.active_ind_y,
+                        right: anim.active_ind_x + anim.active_ind_w,
+                        bottom: anim.active_ind_y + 2.5,
+                    },
+                    radiusX: 1.25,
+                    radiusY: 1.25,
+                };
+                self.rt.FillRoundedRectangle(&ind_rr, &accent_brush);
             }
 
             let res = self.rt.EndDraw(None, None);

@@ -5,6 +5,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use windows::core::w;
+use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
@@ -43,6 +44,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_PAINT, WM_RBUTTONDOWN, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
+use crate::anim;
 use crate::backdrop;
 use crate::config::{AccentPreset, BackdropMaterial, BarMode};
 use crate::qs_backend::{self, BtDevice, PowerPlan, WifiNetwork};
@@ -50,9 +52,7 @@ use crate::system_info::{
     self, BatteryState, NetworkState, SystemSnapshot, VolumeState,
 };
 use crate::taskbar_native;
-use crate::theme::{
-    apply_ellipsis_trimming, palette, rgba, RADIUS_MD, RADIUS_SM, SPACE_SM,
-};
+use crate::theme::{apply_ellipsis_trimming, palette, rgba, RADIUS_SM};
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_DPICHANGED: u32 = 0x02E0;
@@ -61,18 +61,22 @@ const WM_WIFI_READY: u32 = 0x8000 + 82;
 const WM_WIFI_CONNECT_DONE: u32 = 0x8000 + 83;
 const WM_BT_READY: u32 = 0x8000 + 84;
 const WM_POWER_READY: u32 = 0x8000 + 85;
-const QS_W: f32 = 340.0;
-const QS_H: f32 = 412.0;
+const WM_RADIOS_READY: u32 = 0x8000 + 86;
+const WM_BT_ACTION_DONE: u32 = 0x8000 + 87;
+const QS_W: f32 = 380.0;
+const QS_H: f32 = 426.0;
 const TIMER_QS_ANIM: usize = 31;
-const PAD: f32 = 14.0;
-const CARD_GAP: f32 = 10.0;
+const PAD: f32 = 16.0;
 const FOOTER_H: f32 = 44.0;
 
 static PENDING_WIFI: Mutex<Option<Vec<WifiNetwork>>> = Mutex::new(None);
 static PENDING_WIFI_STATUS: Mutex<Option<(String, bool, Option<String>)>> = Mutex::new(None);
-static PENDING_BT: Mutex<Option<Vec<BtDevice>>> = Mutex::new(None);
+static PENDING_BT: Mutex<Option<(Vec<BtDevice>, bool)>> = Mutex::new(None);
+static PENDING_BT_STATUS: Mutex<Option<(String, bool)>> = Mutex::new(None);
 static PENDING_POWER: Mutex<Option<Vec<PowerPlan>>> = Mutex::new(None);
+static PENDING_RADIOS: Mutex<Option<(bool, bool, bool)>> = Mutex::new(None);
 static WIFI_SCAN_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static BT_SCAN_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum QsPage {
@@ -80,8 +84,10 @@ enum QsPage {
     Wifi,
     Bluetooth,
     Power,
+    PowerMenu,
     Airplane,
     Accessibility,
+    #[allow(dead_code)]
     NightLight,
     Audio,
 }
@@ -93,6 +99,7 @@ impl QsPage {
             Self::Wifi => "Wi-Fi",
             Self::Bluetooth => "Bluetooth",
             Self::Power => "Ahorro de energía",
+            Self::PowerMenu => "Encendido",
             Self::Airplane => "Modo avión",
             Self::Accessibility => "Accesibilidad",
             Self::NightLight => "Luz nocturna",
@@ -106,6 +113,7 @@ impl QsPage {
             Self::Wifi => "ms-settings:network-wifi",
             Self::Bluetooth => "ms-settings:bluetooth",
             Self::Power => "ms-settings:batterysaver",
+            Self::PowerMenu => "ms-settings:powersleep",
             Self::Airplane => "ms-settings:network-airplanemode",
             Self::Accessibility => "ms-settings:easeofaccess",
             Self::NightLight => "ms-settings:nightlight",
@@ -118,6 +126,7 @@ impl QsPage {
             Self::Wifi => "Más opciones de Wi-Fi",
             Self::Bluetooth => "Más opciones de Bluetooth",
             Self::Power => "Más opciones de energía",
+            Self::PowerMenu => "Más opciones de inicio/apagado",
             Self::Airplane => "Abrir configuración de Modo avión",
             Self::Accessibility => "Más opciones de accesibilidad",
             Self::NightLight => "Abrir configuración de Luz nocturna",
@@ -132,13 +141,15 @@ enum QsHit {
     MediaPrev,
     MediaPlayPause,
     MediaNext,
-    Tile(usize),
+    TileToggle(usize),
+    TileExpand(usize),
     MuteBtn,
     SoundSettings,
     DisplayRow,
     BatteryBtn,
     TinyBarSettings,
     WinSettings,
+    PowerMenuBtn,
     BackBtn,
     RefreshBtn,
     WifiItem(usize),
@@ -147,7 +158,10 @@ enum QsHit {
     WifiPwToggleShow,
     WifiPwConnect,
     WifiPwCancel,
+    BtPair(usize),
+    BtRemove(usize),
     PowerItem(usize),
+    PowerMenuItem(u8),
     AccessItem(usize),
     SubpageOpenSettings,
     AudioToggleMute,
@@ -159,6 +173,11 @@ enum QsAction {
     MediaPlayPause,
     MediaNext,
     ToggleMute,
+    ToggleWifiRadio,
+    ToggleBluetoothRadio,
+    TogglePowerSaver,
+    ToggleNightLight,
+    ToggleAirplaneMode,
     OpenPage(QsPage),
     RefreshPage,
     ClickWifi(usize),
@@ -167,7 +186,10 @@ enum QsAction {
     TogglePwShow,
     SubmitWifiPassword,
     CancelWifiPassword,
+    PairBt(usize),
+    RemoveBt(usize),
     SelectPowerPlan(usize),
+    RunPowerMenu(u8),
     RunAccessItem(usize),
     OpenUri(&'static str),
     OpenTinyBarSettings,
@@ -180,38 +202,6 @@ const ACCESS_ITEMS: [(&str, &str, &str, &str); 6] = [
     ("\u{E7F0}", "Subtítulos en directo", "Transcriptor automático de audio", "LiveCaptions.exe"),
     ("\u{E790}", "Filtros de color", "Daltonismo y alto contraste visual", "ms-settings:easeofaccess-colorfilter"),
     ("\u{E706}", "Temas de contraste", "Ajustar contraste alto del sistema", "ms-settings:easeofaccess-highcontrast"),
-];
-
-struct TileDef {
-    glyph: &'static str,
-    label: &'static str,
-}
-
-const TILES: [TileDef; 6] = [
-    TileDef {
-        glyph: "\u{E701}", // Wifi / Network
-        label: "Red",
-    },
-    TileDef {
-        glyph: "\u{E702}", // Bluetooth
-        label: "Bluetooth",
-    },
-    TileDef {
-        glyph: "\u{E83F}", // Battery / Energy Saver
-        label: "Ahorro",
-    },
-    TileDef {
-        glyph: "\u{E709}", // Airplane
-        label: "Modo avión",
-    },
-    TileDef {
-        glyph: "\u{E776}", // Accessibility
-        label: "Accesibilidad",
-    },
-    TileDef {
-        glyph: "\u{E708}", // Night light / Quiet hours
-        label: "Luz nocturna",
-    },
 ];
 
 struct QsState {
@@ -237,6 +227,12 @@ struct QsState {
     opening: bool,
     programmatic_hide: bool,
     anim_start: Instant,
+    last_anim_tick: Instant,
+    anim_running: bool,
+    page_anim_x: f32,
+    tile_anim: [f32; 6],
+    vol_anim: f32,
+    bright_anim: f32,
     last_deactivated: Option<Instant>,
     target_x: i32,
     target_y: i32,
@@ -260,6 +256,7 @@ struct QsState {
     page: QsPage,
     scroll_idx: usize,
     wifi_loading: bool,
+    wifi_radio_on: bool,
     wifi_ssid: Option<String>,
     wifi_networks: Vec<WifiNetwork>,
     wifi_pw_target: Option<String>,
@@ -267,9 +264,19 @@ struct QsState {
     wifi_pw_show: bool,
     wifi_status: Option<String>,
     bt_loading: bool,
+    bt_radio_on: bool,
     bt_devices: Vec<BtDevice>,
+    bt_count: usize,
+    bt_connected: usize,
+    bt_status: Option<String>,
     power_loading: bool,
     power_plans: Vec<PowerPlan>,
+    power_plan_name: String,
+    power_saver_on: bool,
+    pending_power: Option<u8>,
+    night_light_on: bool,
+    airplane_on: bool,
+    access_states: [bool; 6],
 }
 
 thread_local! {
@@ -281,6 +288,30 @@ impl QsState {
         (self.dpi / 96.0).max(1.0)
     }
 
+    fn start_anim(&mut self) {
+        if !system_info::animations_enabled() {
+            return;
+        }
+        self.last_anim_tick = Instant::now();
+        if !self.anim_running {
+            self.anim_running = true;
+            unsafe {
+                let _ = SetTimer(self.hwnd, TIMER_QS_ANIM, 16, None);
+            }
+        }
+    }
+
+    fn tile_targets(&self) -> [f32; 6] {
+        [
+            if self.wifi_radio_on || self.net == NetworkState::Connected { 1.0 } else { 0.0 },
+            if self.bt_radio_on { 1.0 } else { 0.0 },
+            if self.power_saver_on { 1.0 } else { 0.0 },
+            if self.night_light_on { 1.0 } else { 0.0 },
+            if self.airplane_on { 1.0 } else { 0.0 },
+            if self.access_states.iter().any(|&b| b) { 1.0 } else { 0.0 },
+        ]
+    }
+
     fn hit_to_action(&self, hit: QsHit) -> (QsAction, Option<(HWND, u32)>) {
         let mut owner_info = None;
         let action = match hit {
@@ -288,17 +319,23 @@ impl QsState {
             QsHit::MediaPlayPause => QsAction::MediaPlayPause,
             QsHit::MediaNext => QsAction::MediaNext,
             QsHit::MuteBtn | QsHit::AudioToggleMute => QsAction::ToggleMute,
-            QsHit::Tile(0) => QsAction::OpenPage(QsPage::Wifi),
-            QsHit::Tile(1) => QsAction::OpenPage(QsPage::Bluetooth),
-            QsHit::Tile(2) => QsAction::OpenPage(QsPage::Power),
-            QsHit::Tile(3) => QsAction::OpenPage(QsPage::Airplane),
-            QsHit::Tile(4) => QsAction::OpenPage(QsPage::Accessibility),
-            QsHit::Tile(5) => QsAction::OpenPage(QsPage::NightLight),
-            QsHit::Tile(_) => QsAction::None,
+            QsHit::TileToggle(0) => QsAction::ToggleWifiRadio,
+            QsHit::TileExpand(0) => QsAction::OpenPage(QsPage::Wifi),
+            QsHit::TileToggle(1) => QsAction::ToggleBluetoothRadio,
+            QsHit::TileExpand(1) => QsAction::OpenPage(QsPage::Bluetooth),
+            QsHit::TileToggle(2) => QsAction::TogglePowerSaver,
+            QsHit::TileExpand(2) => QsAction::OpenPage(QsPage::Power),
+            QsHit::TileToggle(3) | QsHit::TileExpand(3) => QsAction::ToggleNightLight,
+            QsHit::TileToggle(4) | QsHit::TileExpand(4) => QsAction::ToggleAirplaneMode,
+            QsHit::TileToggle(5) | QsHit::TileExpand(5) => {
+                QsAction::OpenPage(QsPage::Accessibility)
+            }
+            QsHit::TileToggle(_) | QsHit::TileExpand(_) => QsAction::None,
             QsHit::SoundSettings => QsAction::OpenPage(QsPage::Audio),
             QsHit::DisplayRow => QsAction::OpenUri("ms-settings:display"),
             QsHit::BatteryBtn => QsAction::OpenPage(QsPage::Power),
             QsHit::WinSettings => QsAction::OpenUri("ms-settings:"),
+            QsHit::PowerMenuBtn => QsAction::OpenPage(QsPage::PowerMenu),
             QsHit::TinyBarSettings => {
                 owner_info = Some((self.owner_hwnd, self.open_settings_msg));
                 QsAction::OpenTinyBarSettings
@@ -311,7 +348,10 @@ impl QsState {
             QsHit::WifiPwToggleShow => QsAction::TogglePwShow,
             QsHit::WifiPwConnect => QsAction::SubmitWifiPassword,
             QsHit::WifiPwCancel => QsAction::CancelWifiPassword,
+            QsHit::BtPair(i) => QsAction::PairBt(i),
+            QsHit::BtRemove(i) => QsAction::RemoveBt(i),
             QsHit::PowerItem(i) => QsAction::SelectPowerPlan(i),
+            QsHit::PowerMenuItem(i) => QsAction::RunPowerMenu(i),
             QsHit::AccessItem(i) => QsAction::RunAccessItem(i),
             QsHit::SubpageOpenSettings => QsAction::OpenUri(self.page.settings_uri()),
         };
@@ -434,63 +474,129 @@ impl QsState {
 
             let inner_w = w - PAD * 2.0;
             let mut y = PAD;
+            if self.page_anim_x.abs() > 0.1 {
+                self.rt
+                    .SetTransform(&Matrix3x2::translation(self.page_anim_x, 0.0));
+            }
 
             if self.page != QsPage::Main {
-                let header_h = 38.0_f32;
+                let header_h = 42.0_f32;
                 let back_r = D2D_RECT_F {
-                    left: PAD - 2.0,
+                    left: PAD,
                     top: y,
-                    right: PAD + 30.0,
+                    right: PAD + 32.0,
                     bottom: y + 32.0,
                 };
                 self.zones.push((back_r, QsHit::BackBtn));
-                if self.hovered == Some(QsHit::BackBtn) {
-                    let brr = D2D1_ROUNDED_RECT {
-                        rect: back_r,
-                        radiusX: 7.0,
-                        radiusY: 7.0,
-                    };
-                    self.rt.FillRoundedRectangle(&brr, &hover_b);
-                }
+                let brr = D2D1_ROUNDED_RECT {
+                    rect: back_r,
+                    radiusX: 16.0,
+                    radiusY: 16.0,
+                };
+                self.rt.FillRoundedRectangle(
+                    &brr,
+                    if self.hovered == Some(QsHit::BackBtn) { &hover_b } else { &card_b },
+                );
+                self.rt.DrawRoundedRectangle(&brr, &border_b, 1.0, None);
                 draw_text(&self.rt, &self.icon_fmt, "\u{E72B}", back_r, &fg_b);
+
+                let title_right = if matches!(self.page, QsPage::Wifi | QsPage::Bluetooth) {
+                    w - PAD - 88.0
+                } else {
+                    w - PAD - 40.0
+                };
                 draw_text(
                     &self.rt,
                     &self.title_fmt,
                     self.page.title(),
                     D2D_RECT_F {
-                        left: PAD + 36.0,
+                        left: PAD + 42.0,
                         top: y,
-                        right: w - PAD - 36.0,
+                        right: title_right,
                         bottom: y + 32.0,
                     },
                     &fg_b,
                 );
+
+                if matches!(self.page, QsPage::Wifi | QsPage::Bluetooth) {
+                    let is_wifi = self.page == QsPage::Wifi;
+                    let on = if is_wifi { self.wifi_radio_on } else { self.bt_radio_on };
+                    let sw_hit = QsHit::TileToggle(if is_wifi { 0 } else { 1 });
+                    let sw_w = 44.0_f32;
+                    let sw_h = 24.0_f32;
+                    let sw_x = w - PAD - 32.0 - 8.0 - sw_w;
+                    let sw_y = y + 4.0;
+                    let sw_r = D2D_RECT_F {
+                        left: sw_x,
+                        top: sw_y,
+                        right: sw_x + sw_w,
+                        bottom: sw_y + sw_h,
+                    };
+                    self.zones.push((sw_r, sw_hit));
+                    let sw_rr = D2D1_ROUNDED_RECT {
+                        rect: sw_r,
+                        radiusX: 12.0,
+                        radiusY: 12.0,
+                    };
+                    if on {
+                        self.rt.FillRoundedRectangle(&sw_rr, &accent_b);
+                    } else {
+                        self.rt.FillRoundedRectangle(
+                            &sw_rr,
+                            if self.hovered == Some(sw_hit) { &hover_b } else { &card_b },
+                        );
+                        self.rt.DrawRoundedRectangle(&sw_rr, &border_b, 1.0, None);
+                    }
+                    let knob_col = if on {
+                        rgba(1.0, 1.0, 1.0, 0.98)
+                    } else if dark {
+                        rgba(0.92, 0.94, 0.97, 0.92)
+                    } else {
+                        rgba(0.22, 0.24, 0.28, 0.85)
+                    };
+                    let knob_cx = if on {
+                        sw_x + sw_w - 12.0
+                    } else {
+                        sw_x + 12.0
+                    };
+                    if let Ok(kb) = self.rt.CreateSolidColorBrush(&knob_col, None) {
+                        self.rt.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: D2D_POINT_2F { x: knob_cx, y: sw_y + sw_h * 0.5 },
+                                radiusX: 8.5,
+                                radiusY: 8.5,
+                            },
+                            &kb,
+                        );
+                    }
+                }
+
                 if matches!(self.page, QsPage::Wifi | QsPage::Bluetooth | QsPage::Power) {
                     let ref_r = D2D_RECT_F {
-                        left: w - PAD - 30.0,
+                        left: w - PAD - 32.0,
                         top: y,
-                        right: w - PAD + 2.0,
+                        right: w - PAD,
                         bottom: y + 32.0,
                     };
                     self.zones.push((ref_r, QsHit::RefreshBtn));
-                    if self.hovered == Some(QsHit::RefreshBtn) {
-                        let rrr = D2D1_ROUNDED_RECT {
-                            rect: ref_r,
-                            radiusX: 7.0,
-                            radiusY: 7.0,
-                        };
-                        self.rt.FillRoundedRectangle(&rrr, &hover_b);
-                    }
+                    let rrr = D2D1_ROUNDED_RECT {
+                        rect: ref_r,
+                        radiusX: 16.0,
+                        radiusY: 16.0,
+                    };
+                    self.rt.FillRoundedRectangle(
+                        &rrr,
+                        if self.hovered == Some(QsHit::RefreshBtn) { &hover_b } else { &card_b },
+                    );
+                    self.rt.DrawRoundedRectangle(&rrr, &border_b, 1.0, None);
+                    let refreshing = (self.page == QsPage::Wifi && self.wifi_loading)
+                        || (self.page == QsPage::Bluetooth && self.bt_loading);
                     draw_text(
                         &self.rt,
                         &self.icon_fmt,
                         "\u{E72C}",
                         ref_r,
-                        if self.page == QsPage::Wifi && self.wifi_loading {
-                            &accent_b
-                        } else {
-                            &fg_b
-                        },
+                        if refreshing { &accent_b } else { &fg_b },
                     );
                 }
                 y += header_h;
@@ -499,7 +605,8 @@ impl QsState {
                 let has_wifi_status = self.page == QsPage::Wifi
                     && self.wifi_pw_target.is_none()
                     && self.wifi_status.is_some();
-                let list_bottom = if has_wifi_status {
+                let has_bt_status = self.page == QsPage::Bluetooth && self.bt_status.is_some();
+                let list_bottom = if has_wifi_status || has_bt_status {
                     h - FOOTER_H - 60.0
                 } else {
                     h - FOOTER_H - 42.0
@@ -511,12 +618,12 @@ impl QsState {
                             let card_rr = D2D1_ROUNDED_RECT {
                                 rect: D2D_RECT_F {
                                     left: PAD,
-                                    top: list_top + 4.0,
+                                    top: list_top + 6.0,
                                     right: w - PAD,
-                                    bottom: list_top + 186.0,
+                                    bottom: list_top + 194.0,
                                 },
-                                radiusX: RADIUS_MD,
-                                radiusY: RADIUS_MD,
+                                radiusX: 14.0,
+                                radiusY: 14.0,
                             };
                             self.rt.FillRoundedRectangle(&card_rr, &card_b);
                             self.rt.DrawRoundedRectangle(&card_rr, &border_b, 1.0, None);
@@ -526,10 +633,10 @@ impl QsState {
                                 &self.title_fmt,
                                 &heading,
                                 D2D_RECT_F {
-                                    left: PAD + 14.0,
-                                    top: list_top + 16.0,
-                                    right: w - PAD - 14.0,
-                                    bottom: list_top + 38.0,
+                                    left: PAD + 16.0,
+                                    top: list_top + 18.0,
+                                    right: w - PAD - 16.0,
+                                    bottom: list_top + 40.0,
                                 },
                                 &fg_b,
                             );
@@ -538,23 +645,23 @@ impl QsState {
                                 &self.sub_fmt,
                                 "Escribe la clave de seguridad de la red",
                                 D2D_RECT_F {
-                                    left: PAD + 14.0,
-                                    top: list_top + 40.0,
-                                    right: w - PAD - 14.0,
-                                    bottom: list_top + 58.0,
+                                    left: PAD + 16.0,
+                                    top: list_top + 42.0,
+                                    right: w - PAD - 16.0,
+                                    bottom: list_top + 60.0,
                                 },
                                 &muted_b,
                             );
                             let input_r = D2D_RECT_F {
-                                left: PAD + 14.0,
-                                top: list_top + 68.0,
-                                right: w - PAD - 14.0,
-                                bottom: list_top + 104.0,
+                                left: PAD + 16.0,
+                                top: list_top + 70.0,
+                                right: w - PAD - 16.0,
+                                bottom: list_top + 108.0,
                             };
                             let input_rr = D2D1_ROUNDED_RECT {
                                 rect: input_r,
-                                radiusX: 7.0,
-                                radiusY: 7.0,
+                                radiusX: 10.0,
+                                radiusY: 10.0,
                             };
                             self.rt.FillRoundedRectangle(&input_rr, &footer_b);
                             self.rt.DrawRoundedRectangle(&input_rr, &accent_b, 1.4, None);
@@ -573,20 +680,26 @@ impl QsState {
                                 &self.list_title_fmt,
                                 display,
                                 D2D_RECT_F {
-                                    left: input_r.left + 10.0,
+                                    left: input_r.left + 12.0,
                                     top: input_r.top,
-                                    right: input_r.right - 36.0,
+                                    right: input_r.right - 38.0,
                                     bottom: input_r.bottom,
                                 },
                                 if self.wifi_pw_text.is_empty() { &muted_b } else { &fg_b },
                             );
                             let eye_r = D2D_RECT_F {
                                 left: input_r.right - 34.0,
-                                top: input_r.top + 2.0,
-                                right: input_r.right - 2.0,
-                                bottom: input_r.bottom - 2.0,
+                                top: input_r.top + 4.0,
+                                right: input_r.right - 4.0,
+                                bottom: input_r.bottom - 4.0,
                             };
                             self.zones.push((eye_r, QsHit::WifiPwToggleShow));
+                            if self.hovered == Some(QsHit::WifiPwToggleShow) {
+                                self.rt.FillRoundedRectangle(
+                                    &D2D1_ROUNDED_RECT { rect: eye_r, radiusX: 14.0, radiusY: 14.0 },
+                                    &hover_b,
+                                );
+                            }
                             draw_text(
                                 &self.rt,
                                 &self.icon_fmt,
@@ -594,30 +707,30 @@ impl QsState {
                                 eye_r,
                                 &muted_b,
                             );
-                            let btn_y = list_top + 122.0;
-                            let btn_w = (inner_w - 28.0 - 8.0) * 0.5;
+                            let btn_y = list_top + 126.0;
+                            let btn_w = (inner_w - 32.0 - 10.0) * 0.5;
                             let cancel_r = D2D_RECT_F {
-                                left: PAD + 14.0,
+                                left: PAD + 16.0,
                                 top: btn_y,
-                                right: PAD + 14.0 + btn_w,
+                                right: PAD + 16.0 + btn_w,
                                 bottom: btn_y + 34.0,
                             };
                             let ok_r = D2D_RECT_F {
-                                left: cancel_r.right + 8.0,
+                                left: cancel_r.right + 10.0,
                                 top: btn_y,
-                                right: w - PAD - 14.0,
+                                right: w - PAD - 16.0,
                                 bottom: btn_y + 34.0,
                             };
                             self.zones.push((cancel_r, QsHit::WifiPwCancel));
                             self.zones.push((ok_r, QsHit::WifiPwConnect));
-                            let c_rr = D2D1_ROUNDED_RECT { rect: cancel_r, radiusX: 7.0, radiusY: 7.0 };
+                            let c_rr = D2D1_ROUNDED_RECT { rect: cancel_r, radiusX: 17.0, radiusY: 17.0 };
                             self.rt.FillRoundedRectangle(
                                 &c_rr,
-                                if self.hovered == Some(QsHit::WifiPwCancel) { &hover_b } else { &card_b },
+                                if self.hovered == Some(QsHit::WifiPwCancel) { &hover_b } else { &footer_b },
                             );
                             self.rt.DrawRoundedRectangle(&c_rr, &border_b, 1.0, None);
                             draw_text(&self.rt, &self.btn_fmt, "Cancelar", cancel_r, &fg_b);
-                            let o_rr = D2D1_ROUNDED_RECT { rect: ok_r, radiusX: 7.0, radiusY: 7.0 };
+                            let o_rr = D2D1_ROUNDED_RECT { rect: ok_r, radiusX: 17.0, radiusY: 17.0 };
                             self.rt.FillRoundedRectangle(&o_rr, &accent_b);
                             draw_text(&self.rt, &self.btn_fmt, "Conectar", ok_r, &accent_fg_b);
                             if let Some(ref st_msg) = self.wifi_status {
@@ -626,10 +739,10 @@ impl QsState {
                                     &self.sub_fmt,
                                     st_msg,
                                     D2D_RECT_F {
-                                        left: PAD + 14.0,
-                                        top: btn_y + 40.0,
-                                        right: w - PAD - 14.0,
-                                        bottom: btn_y + 58.0,
+                                        left: PAD + 16.0,
+                                        top: btn_y + 42.0,
+                                        right: w - PAD - 16.0,
+                                        bottom: btn_y + 60.0,
                                     },
                                     &muted_b,
                                 );
@@ -648,10 +761,15 @@ impl QsState {
                                 &muted_b,
                             );
                         } else if self.wifi_networks.is_empty() {
+                            let empty_msg = if !self.wifi_radio_on {
+                                "Wi-Fi apagado. Activa el interruptor para buscar redes."
+                            } else {
+                                "No se encontraron redes Wi-Fi cercanas."
+                            };
                             draw_text(
                                 &self.rt,
                                 &self.sub_fmt,
-                                "No se encontraron redes Wi-Fi cercanas.",
+                                empty_msg,
                                 D2D_RECT_F {
                                     left: PAD,
                                     top: list_top + 24.0,
@@ -661,7 +779,7 @@ impl QsState {
                                 &muted_b,
                             );
                         } else {
-                            let row_h = 46.0_f32;
+                            let row_h = 52.0_f32;
                             let max_vis = ((list_bottom - list_top) / row_h).floor().max(1.0) as usize;
                             let start = self.scroll_idx.min(self.wifi_networks.len().saturating_sub(max_vis));
                             let mut ry = list_top;
@@ -674,16 +792,38 @@ impl QsState {
                                 };
                                 let hit = QsHit::WifiItem(offset);
                                 self.zones.push((rr, hit));
-                                let rrr = D2D1_ROUNDED_RECT { rect: rr, radiusX: 8.0, radiusY: 8.0 };
+                                let card_radius = if net.connected { 14.0 } else { 12.0 };
+                                let rrr = D2D1_ROUNDED_RECT {
+                                    rect: rr,
+                                    radiusX: card_radius,
+                                    radiusY: card_radius,
+                                };
+                                let is_hov = self.hovered == Some(hit);
                                 self.rt.FillRoundedRectangle(
                                     &rrr,
-                                    if net.connected || self.hovered == Some(hit) { &hover_b } else { &card_b },
+                                    if net.connected || is_hov { &hover_b } else { &card_b },
                                 );
-                                self.rt.DrawRoundedRectangle(
-                                    &rrr,
-                                    if net.connected { &accent_b } else { &border_b },
-                                    1.0,
-                                    None,
+                                if net.connected {
+                                    self.rt.DrawRoundedRectangle(&rrr, &accent_b, 1.2, None);
+                                } else if is_hov {
+                                    self.rt.DrawRoundedRectangle(&rrr, &border_b, 1.0, None);
+                                }
+
+                                // Left GNOME circular icon badge (34x34)
+                                let badge_r = D2D_RECT_F {
+                                    left: rr.left + 10.0,
+                                    top: rr.top + 7.0,
+                                    right: rr.left + 44.0,
+                                    bottom: rr.top + 41.0,
+                                };
+                                let badge_rr = D2D1_ROUNDED_RECT {
+                                    rect: badge_r,
+                                    radiusX: 17.0,
+                                    radiusY: 17.0,
+                                };
+                                self.rt.FillRoundedRectangle(
+                                    &badge_rr,
+                                    if net.connected { &accent_b } else { &footer_b },
                                 );
                                 let sig_glyph = if net.signal >= 70 {
                                     "\u{E701}"
@@ -696,24 +836,26 @@ impl QsState {
                                     &self.rt,
                                     &self.icon_fmt,
                                     sig_glyph,
-                                    D2D_RECT_F { left: rr.left + 8.0, right: rr.left + 32.0, ..rr },
-                                    if net.connected { &accent_b } else { &fg_b },
+                                    badge_r,
+                                    if net.connected { &accent_fg_b } else { &fg_b },
                                 );
+
+                                let text_right = if net.connected {
+                                    rr.right - 104.0
+                                } else if net.saved {
+                                    rr.right - 74.0
+                                } else {
+                                    rr.right - 36.0
+                                };
                                 draw_text(
                                     &self.rt,
                                     &self.list_title_fmt,
                                     &net.ssid,
                                     D2D_RECT_F {
-                                        left: rr.left + 36.0,
-                                        top: rr.top + 3.0,
-                                        right: if net.connected {
-                                            rr.right - 92.0
-                                        } else if net.saved {
-                                            rr.right - 68.0
-                                        } else {
-                                            rr.right - 34.0
-                                        },
-                                        bottom: rr.top + 23.0,
+                                        left: rr.left + 54.0,
+                                        top: rr.top + 5.0,
+                                        right: text_right,
+                                        bottom: rr.top + 25.0,
                                     },
                                     &fg_b,
                                 );
@@ -731,28 +873,22 @@ impl QsState {
                                     &self.sub_fmt,
                                     &sub,
                                     D2D_RECT_F {
-                                        left: rr.left + 36.0,
-                                        top: rr.top + 22.0,
-                                        right: if net.connected {
-                                            rr.right - 92.0
-                                        } else if net.saved {
-                                            rr.right - 68.0
-                                        } else {
-                                            rr.right - 34.0
-                                        },
-                                        bottom: rr.bottom - 2.0,
+                                        left: rr.left + 54.0,
+                                        top: rr.top + 24.0,
+                                        right: text_right,
+                                        bottom: rr.bottom - 5.0,
                                     },
                                     &muted_b,
                                 );
                                 if net.connected {
                                     let dr = D2D_RECT_F {
-                                        left: rr.right - 88.0,
-                                        top: rr.top + 8.0,
+                                        left: rr.right - 96.0,
+                                        top: rr.top + 11.0,
                                         right: rr.right - 8.0,
-                                        bottom: rr.bottom - 8.0,
+                                        bottom: rr.top + 37.0,
                                     };
                                     self.zones.push((dr, QsHit::WifiDisconnect));
-                                    let drr = D2D1_ROUNDED_RECT { rect: dr, radiusX: 6.0, radiusY: 6.0 };
+                                    let drr = D2D1_ROUNDED_RECT { rect: dr, radiusX: 13.0, radiusY: 13.0 };
                                     self.rt.FillRoundedRectangle(
                                         &drr,
                                         if self.hovered == Some(QsHit::WifiDisconnect) { &hover_b } else { &footer_b },
@@ -761,14 +897,14 @@ impl QsState {
                                     draw_text(&self.rt, &self.btn_fmt, "Desconectar", dr, &fg_b);
                                 } else if net.saved {
                                     let fr = D2D_RECT_F {
-                                        left: rr.right - 64.0,
-                                        top: rr.top + 8.0,
+                                        left: rr.right - 68.0,
+                                        top: rr.top + 12.0,
                                         right: rr.right - 8.0,
-                                        bottom: rr.bottom - 8.0,
+                                        bottom: rr.top + 36.0,
                                     };
                                     let fhit = QsHit::WifiForget(offset);
                                     self.zones.push((fr, fhit));
-                                    let frr = D2D1_ROUNDED_RECT { rect: fr, radiusX: 6.0, radiusY: 6.0 };
+                                    let frr = D2D1_ROUNDED_RECT { rect: fr, radiusX: 12.0, radiusY: 12.0 };
                                     self.rt.FillRoundedRectangle(
                                         &frr,
                                         if self.hovered == Some(fhit) { &hover_b } else { &footer_b },
@@ -780,7 +916,7 @@ impl QsState {
                                         &self.rt,
                                         &self.icon_fmt,
                                         "\u{E72E}",
-                                        D2D_RECT_F { left: rr.right - 30.0, right: rr.right - 8.0, ..rr },
+                                        D2D_RECT_F { left: rr.right - 32.0, right: rr.right - 10.0, ..rr },
                                         &muted_b,
                                     );
                                 }
@@ -829,67 +965,163 @@ impl QsState {
                             draw_text(
                                 &self.rt,
                                 &self.sub_fmt,
-                                "Buscando dispositivos Bluetooth…",
+                                "Buscando dispositivos Bluetooth cercanos…",
                                 D2D_RECT_F { left: PAD, top: list_top + 24.0, right: w - PAD, bottom: list_top + 52.0 },
                                 &muted_b,
                             );
                         } else if self.bt_devices.is_empty() {
+                            let empty_msg = if !self.bt_radio_on {
+                                "Bluetooth apagado. Activa el interruptor para buscar dispositivos."
+                            } else {
+                                "No se detectaron dispositivos Bluetooth cercanos."
+                            };
                             draw_text(
                                 &self.rt,
                                 &self.sub_fmt,
-                                "No se detectaron dispositivos Bluetooth emparejados.",
+                                empty_msg,
                                 D2D_RECT_F { left: PAD, top: list_top + 24.0, right: w - PAD, bottom: list_top + 52.0 },
                                 &muted_b,
                             );
                         } else {
-                            let row_h = 46.0_f32;
+                            let row_h = 52.0_f32;
                             let max_vis = ((list_bottom - list_top) / row_h).floor().max(1.0) as usize;
                             let start = self.scroll_idx.min(self.bt_devices.len().saturating_sub(max_vis));
                             let mut ry = list_top;
-                            for dev in self.bt_devices.iter().skip(start).take(max_vis) {
+                            for (offset, dev) in self.bt_devices.iter().enumerate().skip(start).take(max_vis) {
                                 let rr = D2D_RECT_F {
                                     left: PAD,
                                     top: ry,
                                     right: w - PAD,
                                     bottom: ry + row_h - 4.0,
                                 };
-                                let rrr = D2D1_ROUNDED_RECT { rect: rr, radiusX: 8.0, radiusY: 8.0 };
-                                self.rt.FillRoundedRectangle(&rrr, &card_b);
-                                self.rt.DrawRoundedRectangle(
+                                let row_hit = if !dev.authenticated {
+                                    Some(QsHit::BtPair(offset))
+                                } else {
+                                    None
+                                };
+                                if let Some(h) = row_hit {
+                                    self.zones.push((rr, h));
+                                }
+                                let card_radius = if dev.connected { 14.0 } else { 12.0 };
+                                let rrr = D2D1_ROUNDED_RECT {
+                                    rect: rr,
+                                    radiusX: card_radius,
+                                    radiusY: card_radius,
+                                };
+                                let is_hov = row_hit.is_some_and(|h| self.hovered == Some(h));
+                                self.rt.FillRoundedRectangle(
                                     &rrr,
-                                    if dev.connected { &accent_b } else { &border_b },
-                                    1.0,
-                                    None,
+                                    if dev.connected || is_hov { &hover_b } else { &card_b },
+                                );
+                                if dev.connected {
+                                    self.rt.DrawRoundedRectangle(&rrr, &accent_b, 1.2, None);
+                                } else if is_hov {
+                                    self.rt.DrawRoundedRectangle(&rrr, &border_b, 1.0, None);
+                                }
+
+                                // Left GNOME circular Bluetooth badge (34x34)
+                                let badge_r = D2D_RECT_F {
+                                    left: rr.left + 10.0,
+                                    top: rr.top + 7.0,
+                                    right: rr.left + 44.0,
+                                    bottom: rr.top + 41.0,
+                                };
+                                let badge_rr = D2D1_ROUNDED_RECT {
+                                    rect: badge_r,
+                                    radiusX: 17.0,
+                                    radiusY: 17.0,
+                                };
+                                self.rt.FillRoundedRectangle(
+                                    &badge_rr,
+                                    if dev.connected { &accent_b } else { &footer_b },
                                 );
                                 draw_text(
                                     &self.rt,
                                     &self.icon_fmt,
                                     "\u{E702}",
-                                    D2D_RECT_F { left: rr.left + 8.0, right: rr.left + 32.0, ..rr },
-                                    if dev.connected { &accent_b } else { &muted_b },
+                                    badge_r,
+                                    if dev.connected { &accent_fg_b } else { &fg_b },
                                 );
+
+                                let btn_reserve = if dev.authenticated { 74.0 } else { 92.0 };
                                 draw_text(
                                     &self.rt,
                                     &self.list_title_fmt,
                                     &dev.name,
-                                    D2D_RECT_F { left: rr.left + 36.0, top: rr.top + 3.0, right: rr.right - 12.0, bottom: rr.top + 23.0 },
+                                    D2D_RECT_F {
+                                        left: rr.left + 54.0,
+                                        top: rr.top + 5.0,
+                                        right: rr.right - btn_reserve,
+                                        bottom: rr.top + 25.0,
+                                    },
                                     &fg_b,
                                 );
+                                let sub = if dev.connected {
+                                    "Conectado"
+                                } else if dev.authenticated {
+                                    "Emparejado"
+                                } else {
+                                    "Disponible · Toca para emparejar"
+                                };
                                 draw_text(
                                     &self.rt,
                                     &self.sub_fmt,
-                                    if dev.connected { "Conectado" } else { "Emparejado" },
-                                    D2D_RECT_F { left: rr.left + 36.0, top: rr.top + 22.0, right: rr.right - 12.0, bottom: rr.bottom - 2.0 },
+                                    sub,
+                                    D2D_RECT_F {
+                                        left: rr.left + 54.0,
+                                        top: rr.top + 24.0,
+                                        right: rr.right - btn_reserve,
+                                        bottom: rr.bottom - 5.0,
+                                    },
                                     &muted_b,
                                 );
+
+                                if !dev.authenticated {
+                                    let pr = D2D_RECT_F {
+                                        left: rr.right - 84.0,
+                                        top: rr.top + 11.0,
+                                        right: rr.right - 8.0,
+                                        bottom: rr.top + 37.0,
+                                    };
+                                    let phit = QsHit::BtPair(offset);
+                                    self.zones.push((pr, phit));
+                                    let prr = D2D1_ROUNDED_RECT { rect: pr, radiusX: 13.0, radiusY: 13.0 };
+                                    self.rt.FillRoundedRectangle(
+                                        &prr,
+                                        if self.hovered == Some(phit) { &accent_b } else { &footer_b },
+                                    );
+                                    self.rt.DrawRoundedRectangle(&prr, &border_b, 1.0, None);
+                                    draw_text(
+                                        &self.rt,
+                                        &self.btn_fmt,
+                                        "Emparejar",
+                                        pr,
+                                        if self.hovered == Some(phit) { &accent_fg_b } else { &fg_b },
+                                    );
+                                } else {
+                                    let rm_r = D2D_RECT_F {
+                                        left: rr.right - 66.0,
+                                        top: rr.top + 12.0,
+                                        right: rr.right - 8.0,
+                                        bottom: rr.top + 36.0,
+                                    };
+                                    let rhit = QsHit::BtRemove(offset);
+                                    self.zones.push((rm_r, rhit));
+                                    let rm_rr = D2D1_ROUNDED_RECT { rect: rm_r, radiusX: 12.0, radiusY: 12.0 };
+                                    self.rt.FillRoundedRectangle(
+                                        &rm_rr,
+                                        if self.hovered == Some(rhit) { &hover_b } else { &footer_b },
+                                    );
+                                    self.rt.DrawRoundedRectangle(&rm_rr, &border_b, 1.0, None);
+                                    draw_text(&self.rt, &self.btn_fmt, "Quitar", rm_r, &muted_b);
+                                }
                                 ry += row_h;
                             }
-                            // Thin scrollbar indicator when more networks sit below/above viewport
-                            if self.wifi_networks.len() > max_vis {
-                                let total = self.wifi_networks.len() as f32;
+                            if self.bt_devices.len() > max_vis {
+                                let total = self.bt_devices.len() as f32;
                                 let track_h = (list_bottom - list_top - 4.0).max(20.0);
                                 let thumb_h = (track_h * (max_vis as f32 / total)).clamp(18.0, track_h);
-                                let max_scroll = self.wifi_networks.len().saturating_sub(max_vis).max(1) as f32;
+                                let max_scroll = self.bt_devices.len().saturating_sub(max_vis).max(1) as f32;
                                 let ratio = start as f32 / max_scroll;
                                 let ty = list_top + ratio * (track_h - thumb_h);
                                 let sb_rr = D2D1_ROUNDED_RECT {
@@ -904,6 +1136,20 @@ impl QsState {
                                 };
                                 self.rt.FillRoundedRectangle(&sb_rr, &track_b);
                             }
+                        }
+                        if let Some(ref st_msg) = self.bt_status {
+                            draw_text(
+                                &self.rt,
+                                &self.sub_fmt,
+                                st_msg,
+                                D2D_RECT_F {
+                                    left: PAD + 2.0,
+                                    top: list_bottom + 2.0,
+                                    right: w - PAD - 2.0,
+                                    bottom: h - FOOTER_H - 38.0,
+                                },
+                                &muted_b,
+                            );
                         }
                     }
                     QsPage::Power => {
@@ -1005,18 +1251,24 @@ impl QsState {
                             };
                             let hit = QsHit::AccessItem(idx);
                             self.zones.push((rr, hit));
+                            let active_tool = self.access_states.get(idx).copied().unwrap_or(false);
                             let rrr = D2D1_ROUNDED_RECT { rect: rr, radiusX: 8.0, radiusY: 8.0 };
                             self.rt.FillRoundedRectangle(
                                 &rrr,
                                 if self.hovered == Some(hit) { &hover_b } else { &card_b },
                             );
-                            self.rt.DrawRoundedRectangle(&rrr, &border_b, 1.0, None);
+                            self.rt.DrawRoundedRectangle(
+                                &rrr,
+                                if active_tool { &accent_b } else { &border_b },
+                                1.0,
+                                None,
+                            );
                             draw_text(
                                 &self.rt,
                                 &self.icon_fmt,
                                 glyph,
                                 D2D_RECT_F { left: rr.left + 8.0, right: rr.left + 32.0, ..rr },
-                                &fg_b,
+                                if active_tool { &accent_b } else { &fg_b },
                             );
                             draw_text(
                                 &self.rt,
@@ -1025,12 +1277,17 @@ impl QsState {
                                 D2D_RECT_F { left: rr.left + 36.0, top: rr.top + 2.0, right: rr.right - 12.0, bottom: rr.top + 21.0 },
                                 &fg_b,
                             );
+                            let sub_lbl = if active_tool {
+                                format!("Activo · {sub}")
+                            } else {
+                                sub.to_string()
+                            };
                             draw_text(
                                 &self.rt,
                                 &self.sub_fmt,
-                                sub,
+                                &sub_lbl,
                                 D2D_RECT_F { left: rr.left + 36.0, top: rr.top + 20.0, right: rr.right - 12.0, bottom: rr.bottom - 2.0 },
-                                &muted_b,
+                                if active_tool { &accent_b } else { &muted_b },
                             );
                             ry += row_h;
                         }
@@ -1071,6 +1328,113 @@ impl QsState {
                             D2D_RECT_F { left: rr.left + 44.0, top: rr.top + 30.0, right: rr.right - 12.0, bottom: rr.bottom - 8.0 },
                             &muted_b,
                         );
+                    }
+                    QsPage::PowerMenu => {
+                        let options: [(u8, &str, &str, &str, &str); 3] = [
+                            (
+                                0,
+                                "\u{E708}",
+                                "Suspender",
+                                "Poner el equipo en suspensión",
+                                "Poner el equipo en suspensión",
+                            ),
+                            (
+                                1,
+                                "\u{E777}",
+                                "Reiniciar",
+                                "Cerrar apps y reiniciar Windows",
+                                "Pulsa de nuevo para confirmar reinicio",
+                            ),
+                            (
+                                2,
+                                "\u{E7E8}",
+                                "Apagar",
+                                "Apagar el equipo de forma segura",
+                                "Pulsa de nuevo para confirmar apagado",
+                            ),
+                        ];
+                        let row_h = 62.0_f32;
+                        let mut ry = list_top + 8.0;
+                        for (idx, glyph, title, sub_idle, sub_confirm) in options {
+                            let rr = D2D_RECT_F {
+                                left: PAD,
+                                top: ry,
+                                right: w - PAD,
+                                bottom: ry + row_h - 8.0,
+                            };
+                            let hit = QsHit::PowerMenuItem(idx);
+                            self.zones.push((rr, hit));
+                            let rrr = D2D1_ROUNDED_RECT { rect: rr, radiusX: 14.0, radiusY: 14.0 };
+                            let pending = self.pending_power == Some(idx);
+                            let is_hov = self.hovered == Some(hit);
+                            let card_col_b = if pending && idx == 2 {
+                                self.rt.CreateSolidColorBrush(&pal.danger_hover, None).ok()
+                            } else {
+                                None
+                            };
+                            if let Some(ref db) = card_col_b {
+                                self.rt.FillRoundedRectangle(&rrr, db);
+                            } else {
+                                self.rt.FillRoundedRectangle(
+                                    &rrr,
+                                    if is_hov || pending { &hover_b } else { &card_b },
+                                );
+                            }
+                            self.rt.DrawRoundedRectangle(
+                                &rrr,
+                                if pending { &accent_b } else { &border_b },
+                                if pending { 1.3 } else { 1.0 },
+                                None,
+                            );
+
+                            let badge_r = D2D_RECT_F {
+                                left: rr.left + 10.0,
+                                top: rr.top + 9.0,
+                                right: rr.left + 46.0,
+                                bottom: rr.top + 45.0,
+                            };
+                            let badge_rr = D2D1_ROUNDED_RECT {
+                                rect: badge_r,
+                                radiusX: 18.0,
+                                radiusY: 18.0,
+                            };
+                            self.rt.FillRoundedRectangle(
+                                &badge_rr,
+                                if pending { &accent_b } else { &footer_b },
+                            );
+                            draw_text(
+                                &self.rt,
+                                &self.icon_fmt,
+                                glyph,
+                                badge_r,
+                                if pending { &accent_fg_b } else { &fg_b },
+                            );
+                            draw_text(
+                                &self.rt,
+                                &self.list_title_fmt,
+                                title,
+                                D2D_RECT_F {
+                                    left: rr.left + 58.0,
+                                    top: rr.top + 7.0,
+                                    right: rr.right - 14.0,
+                                    bottom: rr.top + 27.0,
+                                },
+                                &fg_b,
+                            );
+                            draw_text(
+                                &self.rt,
+                                &self.sub_fmt,
+                                if pending { sub_confirm } else { sub_idle },
+                                D2D_RECT_F {
+                                    left: rr.left + 58.0,
+                                    top: rr.top + 27.0,
+                                    right: rr.right - 14.0,
+                                    bottom: rr.bottom - 7.0,
+                                },
+                                if pending { &accent_b } else { &muted_b },
+                            );
+                            ry += row_h;
+                        }
                     }
                     QsPage::Airplane | QsPage::NightLight => {
                         let desc = if self.page == QsPage::Airplane {
@@ -1114,251 +1478,130 @@ impl QsState {
                     &accent_b,
                 );
             } else {
-            // ─── 1. Media Control Card (Arke/Liquid Glass sibling of screenshot) ───
-            let media_h = 104.0;
-            let media_rr = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: PAD,
-                    top: y,
-                    right: w - PAD,
-                    bottom: y + media_h,
-                },
-                radiusX: RADIUS_MD,
-                radiusY: RADIUS_MD,
-            };
-            self.rt.FillRoundedRectangle(&media_rr, &card_b);
-            self.rt
-                .DrawRoundedRectangle(&media_rr, &border_b, 1.0, None);
-
-            // Media badge icon (accent squircle) + title
-            let badge_rr = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: PAD + 14.0,
-                    top: y + 14.0,
-                    right: PAD + 50.0,
-                    bottom: y + 50.0,
-                },
-                radiusX: 10.0,
-                radiusY: 10.0,
-            };
-            self.rt.FillRoundedRectangle(&badge_rr, &accent_b);
-            draw_text(
-                &self.rt,
-                &self.icon_lg_fmt,
-                "\u{E8D6}", // Audio / Music note
-                badge_rr.rect,
-                &accent_fg_b,
-            );
-            draw_text(
-                &self.rt,
-                &self.title_fmt,
-                "Control multimedia",
-                D2D_RECT_F {
-                    left: PAD + 62.0,
-                    top: y + 14.0,
-                    right: w - PAD - 12.0,
-                    bottom: y + 34.0,
-                },
-                &fg_b,
-            );
-            let media_sub = if self.vol.muted || self.vol.percent == 0 {
-                "Salida silenciada · teclas globales"
+            // ─── GNOME Quick Settings Main Page ───
+            // 1. Top Header: Battery pill on left + circular Settings buttons on right
+            let hdr_y = 14.0_f32;
+            let hdr_h = 32.0_f32;
+            let bat_w = if self.battery.is_some_and(|b| b.charging) {
+                138.0_f32
+            } else if self.battery.is_some() {
+                86.0_f32
             } else {
-                "Reproducir, pausar o cambiar pista"
+                92.0_f32
             };
-            draw_text(
-                &self.rt,
-                &self.sub_fmt,
-                media_sub,
-                D2D_RECT_F {
-                    left: PAD + 62.0,
-                    top: y + 34.0,
-                    right: w - PAD - 12.0,
-                    bottom: y + 50.0,
-                },
-                &muted_b,
+            let bat_r = D2D_RECT_F {
+                left: PAD,
+                top: hdr_y + 1.0,
+                right: PAD + bat_w,
+                bottom: hdr_y + 31.0,
+            };
+            self.zones.push((bat_r, QsHit::BatteryBtn));
+            let bat_rr = D2D1_ROUNDED_RECT {
+                rect: bat_r,
+                radiusX: 15.0,
+                radiusY: 15.0,
+            };
+            self.rt.FillRoundedRectangle(
+                &bat_rr,
+                if self.hovered == Some(QsHit::BatteryBtn) { &hover_b } else { &card_b },
             );
-
-            // Transport buttons row: Prev · Play/Pause · Next
-            let btn_w = 54.0_f32;
-            let btn_h = 34.0_f32;
-            let btn_gap = 12.0_f32;
-            let total_bw = btn_w * 3.0 + btn_gap * 2.0;
-            let bx0 = (w - total_bw) * 0.5;
-            let by0 = y + 60.0;
-            let btns = [
-                ("\u{E892}", QsHit::MediaPrev, false),      // Previous
-                ("\u{E768}", QsHit::MediaPlayPause, true),  // Play/Pause
-                ("\u{E893}", QsHit::MediaNext, false),      // Next
-            ];
-            for (i, (glyph, hit, primary)) in btns.iter().enumerate() {
-                let bx = bx0 + i as f32 * (btn_w + btn_gap);
-                let br = D2D_RECT_F {
-                    left: bx,
-                    top: by0,
-                    right: bx + btn_w,
-                    bottom: by0 + btn_h,
+            self.rt.DrawRoundedRectangle(&bat_rr, &border_b, 1.0, None);
+            if let Some(bat) = self.battery {
+                let bglyph = if bat.charging {
+                    "\u{E945}"
+                } else if bat.percent >= 80 {
+                    "\u{E83F}"
+                } else if bat.percent >= 50 {
+                    "\u{E856}"
+                } else if bat.percent >= 20 {
+                    "\u{E853}"
+                } else {
+                    "\u{E850}"
                 };
-                self.zones.push((br, *hit));
-                let is_hov = self.hovered == Some(*hit);
-                let brr = D2D1_ROUNDED_RECT {
-                    rect: br,
-                    radiusX: RADIUS_SM,
-                    radiusY: RADIUS_SM,
-                };
-                if *primary {
-                    self.rt
-                        .FillRoundedRectangle(&brr, if is_hov { &accent_b } else { &hover_b });
-                    self.rt
-                        .DrawRoundedRectangle(&brr, if is_hov { &accent_b } else { &border_b }, 1.0, None);
-                } else if is_hov {
-                    self.rt.FillRoundedRectangle(&brr, &hover_b);
-                }
                 draw_text(
                     &self.rt,
                     &self.icon_fmt,
-                    glyph,
-                    br,
-                    if *primary && is_hov { &accent_fg_b } else { &fg_b },
+                    bglyph,
+                    D2D_RECT_F { left: bat_r.left + 8.0, right: bat_r.left + 28.0, ..bat_r },
+                    if bat.charging { &accent_b } else { &fg_b },
                 );
-            }
-            y += media_h + CARD_GAP;
-
-            // ─── 2. Quick Toggles 3×2 Grid ───
-            let col_gap = SPACE_SM;
-            let tile_w = (inner_w - col_gap * 2.0) / 3.0;
-            let pill_h = 42.0_f32;
-            let tile_step_y = 66.0_f32;
-
-            for (idx, def) in TILES.iter().enumerate() {
-                let col = idx % 3;
-                let row = idx / 3;
-                let tx = PAD + col as f32 * (tile_w + col_gap);
-                let ty = y + row as f32 * tile_step_y;
-                let pill_r = D2D_RECT_F {
-                    left: tx,
-                    top: ty,
-                    right: tx + tile_w,
-                    bottom: ty + pill_h,
-                };
-                let full_r = D2D_RECT_F {
-                    left: tx,
-                    top: ty,
-                    right: tx + tile_w,
-                    bottom: ty + pill_h + 20.0,
-                };
-                let hit = QsHit::Tile(idx);
-                self.zones.push((full_r, hit));
-                let is_hov = self.hovered == Some(hit);
-                let is_active = idx == 0 && self.net == NetworkState::Connected;
-
-                let prr = D2D1_ROUNDED_RECT {
-                    rect: pill_r,
-                    radiusX: RADIUS_SM + 2.0,
-                    radiusY: RADIUS_SM + 2.0,
-                };
-                self.rt.FillRoundedRectangle(
-                    &prr,
-                    if is_active {
-                        &accent_b
-                    } else if is_hov {
-                        &hover_b
-                    } else {
-                        &card_b
-                    },
-                );
-                self.rt.DrawRoundedRectangle(
-                    &prr,
-                    if is_active { &accent_b } else { &border_b },
-                    1.0,
-                    None,
-                );
-                let glyph = if idx == 0 && self.net == NetworkState::Disconnected {
-                    "\u{E701}"
+                let blbl = if bat.charging {
+                    format!("{}% · Cargando", bat.percent)
                 } else {
-                    def.glyph
+                    format!("{}%", bat.percent)
                 };
                 draw_text(
                     &self.rt,
-                    &self.icon_lg_fmt,
-                    glyph,
-                    pill_r,
-                    if is_active {
-                        &accent_fg_b
-                    } else if idx == 0 {
-                        &muted_b
-                    } else {
-                        &fg_b
-                    },
+                    &self.sub_fmt,
+                    &blbl,
+                    D2D_RECT_F { left: bat_r.left + 30.0, right: bat_r.right - 8.0, ..bat_r },
+                    &fg_b,
                 );
-                if idx == 0 && self.net == NetworkState::Disconnected {
-                    let cx = (pill_r.left + pill_r.right) * 0.5;
-                    let cy = (pill_r.top + pill_r.bottom) * 0.5;
-                    self.rt.DrawLine(
-                        D2D_POINT_2F { x: cx - 7.0, y: cy + 6.0 },
-                        D2D_POINT_2F { x: cx + 7.0, y: cy - 6.0 },
-                        &muted_b,
-                        1.5,
-                        None,
-                    );
-                }
-
-                let lbl_text = if idx == 0 {
-                    if self.net == NetworkState::Connected {
-                        self.wifi_ssid.as_deref().unwrap_or("Conectado")
-                    } else {
-                        "Sin red"
-                    }
-                } else {
-                    def.label
-                };
+            } else {
                 draw_text(
                     &self.rt,
-                    &self.tile_lbl_fmt,
-                    lbl_text,
-                    D2D_RECT_F {
-                        left: tx - 2.0,
-                        top: ty + pill_h + 2.0,
-                        right: tx + tile_w + 2.0,
-                        bottom: ty + pill_h + 20.0,
-                    },
+                    &self.icon_fmt,
+                    "\u{E83F}",
+                    D2D_RECT_F { left: bat_r.left + 8.0, right: bat_r.left + 28.0, ..bat_r },
+                    &fg_b,
+                );
+                draw_text(
+                    &self.rt,
+                    &self.sub_fmt,
+                    "Energía",
+                    D2D_RECT_F { left: bat_r.left + 30.0, right: bat_r.right - 8.0, ..bat_r },
                     &fg_b,
                 );
             }
-            y += tile_step_y * 2.0 + 4.0;
 
-            // ─── 3. Volume Slider + Display Settings Row ───
-            let ctrl_h = 84.0_f32;
-            let ctrl_rr = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: PAD,
-                    top: y,
-                    right: w - PAD,
-                    bottom: y + ctrl_h,
-                },
-                radiusX: RADIUS_MD,
-                radiusY: RADIUS_MD,
+            let pwr_r = D2D_RECT_F {
+                left: w - PAD - 32.0,
+                top: hdr_y,
+                right: w - PAD,
+                bottom: hdr_y + hdr_h,
             };
-            self.rt.FillRoundedRectangle(&ctrl_rr, &card_b);
-            self.rt
-                .DrawRoundedRectangle(&ctrl_rr, &border_b, 1.0, None);
+            let win_r = D2D_RECT_F {
+                left: pwr_r.left - 40.0,
+                top: hdr_y,
+                right: pwr_r.left - 8.0,
+                bottom: hdr_y + hdr_h,
+            };
+            let tb_r = D2D_RECT_F {
+                left: win_r.left - 40.0,
+                top: hdr_y,
+                right: win_r.left - 8.0,
+                bottom: hdr_y + hdr_h,
+            };
+            self.zones.push((tb_r, QsHit::TinyBarSettings));
+            self.zones.push((win_r, QsHit::WinSettings));
+            self.zones.push((pwr_r, QsHit::PowerMenuBtn));
+            for (rect, hit, glyph) in [
+                (tb_r, QsHit::TinyBarSettings, "\u{E713}"),
+                (win_r, QsHit::WinSettings, "\u{E770}"),
+                (pwr_r, QsHit::PowerMenuBtn, "\u{E7E8}"),
+            ] {
+                let rr = D2D1_ROUNDED_RECT { rect, radiusX: 16.0, radiusY: 16.0 };
+                self.rt.FillRoundedRectangle(
+                    &rr,
+                    if self.hovered == Some(hit) { &hover_b } else { &card_b },
+                );
+                self.rt.DrawRoundedRectangle(&rr, &border_b, 1.0, None);
+                draw_text(&self.rt, &self.icon_fmt, glyph, rect, &fg_b);
+            }
+
+            // ─── 2. Top Sliders (Volume + Brightness) ───
+            y = hdr_y + hdr_h + 12.0;
+            let track_left = PAD + 40.0;
+            let track_right = w - PAD - 82.0;
+            let track_h = 5.0_f32;
 
             // Volume row
-            let vr_top = y + 6.0;
-            let vr_bot = y + 44.0;
-            let mute_r = D2D_RECT_F {
-                left: PAD + 6.0,
-                top: vr_top,
-                right: PAD + 38.0,
-                bottom: vr_bot,
-            };
+            let vr_top = y;
+            let vr_bot = y + 34.0;
+            let mute_r = D2D_RECT_F { left: PAD, top: vr_top, right: PAD + 32.0, bottom: vr_bot };
             self.zones.push((mute_r, QsHit::MuteBtn));
             if self.hovered == Some(QsHit::MuteBtn) {
-                let mrr = D2D1_ROUNDED_RECT {
-                    rect: mute_r,
-                    radiusX: 7.0,
-                    radiusY: 7.0,
-                };
+                let mrr = D2D1_ROUNDED_RECT { rect: mute_r, radiusX: 8.0, radiusY: 8.0 };
                 self.rt.FillRoundedRectangle(&mrr, &hover_b);
             }
             let vol_glyph = if self.vol.muted || self.vol.percent == 0 {
@@ -1373,26 +1616,19 @@ impl QsState {
             draw_text(&self.rt, &self.icon_fmt, vol_glyph, mute_r, &fg_b);
 
             let snd_btn_r = D2D_RECT_F {
-                left: w - PAD - 36.0,
+                left: w - PAD - 32.0,
                 top: vr_top,
-                right: w - PAD - 6.0,
+                right: w - PAD,
                 bottom: vr_bot,
             };
             self.zones.push((snd_btn_r, QsHit::SoundSettings));
             if self.hovered == Some(QsHit::SoundSettings) {
-                let srr = D2D1_ROUNDED_RECT {
-                    rect: snd_btn_r,
-                    radiusX: 7.0,
-                    radiusY: 7.0,
-                };
+                let srr = D2D1_ROUNDED_RECT { rect: snd_btn_r, radiusX: 8.0, radiusY: 8.0 };
                 self.rt.FillRoundedRectangle(&srr, &hover_b);
             }
             draw_text(&self.rt, &self.icon_fmt, "\u{E7F3}", snd_btn_r, &muted_b);
 
-            let track_left = PAD + 46.0;
-            let track_right = w - PAD - 84.0;
             let track_cy = (vr_top + vr_bot) * 0.5;
-            let track_h = 5.0_f32;
             self.vol_track = Some(D2D_RECT_F {
                 left: track_left,
                 top: vr_top,
@@ -1413,7 +1649,7 @@ impl QsState {
             let frac = if self.vol.muted {
                 0.0
             } else {
-                (self.vol.percent.min(100) as f32) / 100.0
+                (self.vol_anim.clamp(0.0, 100.0)) / 100.0
             };
             let thumb_x = track_left + frac * (track_right - track_left);
             if thumb_x > track_left + 1.0 {
@@ -1431,22 +1667,13 @@ impl QsState {
             }
             let tr = if self.dragging_vol { 8.5 } else { 7.5 };
             self.rt.FillEllipse(
-                &D2D1_ELLIPSE {
-                    point: D2D_POINT_2F { x: thumb_x, y: track_cy },
-                    radiusX: tr,
-                    radiusY: tr,
-                },
+                &D2D1_ELLIPSE { point: D2D_POINT_2F { x: thumb_x, y: track_cy }, radiusX: tr, radiusY: tr },
                 &accent_b,
             );
             self.rt.FillEllipse(
-                &D2D1_ELLIPSE {
-                    point: D2D_POINT_2F { x: thumb_x, y: track_cy },
-                    radiusX: tr - 2.5,
-                    radiusY: tr - 2.5,
-                },
-                &accent_fg_b,
+                &D2D1_ELLIPSE { point: D2D_POINT_2F { x: thumb_x, y: track_cy }, radiusX: tr - 2.5, radiusY: tr - 2.5 },
+                &fg_b,
             );
-
             let pct_lbl = if self.vol.muted {
                 "Sil.".to_string()
             } else {
@@ -1459,44 +1686,25 @@ impl QsState {
                 D2D_RECT_F {
                     left: track_right + 6.0,
                     top: vr_top,
-                    right: w - PAD - 42.0,
+                    right: w - PAD - 38.0,
                     bottom: vr_bot,
                 },
                 &muted_b,
             );
 
-            // Divider inside control card
-            let div_y = y + 48.0;
-            self.rt.DrawLine(
-                D2D_POINT_2F { x: PAD + 12.0, y: div_y },
-                D2D_POINT_2F { x: w - PAD - 12.0, y: div_y },
-                &border_b,
-                1.0,
-                None,
-            );
-
-            // Brightness slider row (matches Volume slider 1:1; chevron opens ms-settings:display)
-            let br_top = div_y + 4.0;
-            let br_bot = y + ctrl_h - 6.0;
-            let br_icon_r = D2D_RECT_F {
-                left: PAD + 6.0,
-                top: br_top,
-                right: PAD + 38.0,
-                bottom: br_bot,
-            };
+            // Brightness row
+            let br_top = vr_bot + 4.0;
+            let br_bot = br_top + 34.0;
+            let br_icon_r = D2D_RECT_F { left: PAD, top: br_top, right: PAD + 32.0, bottom: br_bot };
             let br_open_r = D2D_RECT_F {
-                left: w - PAD - 36.0,
+                left: w - PAD - 32.0,
                 top: br_top,
-                right: w - PAD - 6.0,
+                right: w - PAD,
                 bottom: br_bot,
             };
             self.zones.push((br_open_r, QsHit::DisplayRow));
             if self.hovered == Some(QsHit::DisplayRow) {
-                let drr = D2D1_ROUNDED_RECT {
-                    rect: br_open_r,
-                    radiusX: 7.0,
-                    radiusY: 7.0,
-                };
+                let drr = D2D1_ROUNDED_RECT { rect: br_open_r, radiusX: 8.0, radiusY: 8.0 };
                 self.rt.FillRoundedRectangle(&drr, &hover_b);
             }
             draw_text(
@@ -1510,12 +1718,7 @@ impl QsState {
 
             let b_cy = (br_top + br_bot) * 0.5;
             self.bright_track = if self.brightness_supported {
-                Some(D2D_RECT_F {
-                    left: track_left,
-                    top: br_top,
-                    right: track_right,
-                    bottom: br_bot,
-                })
+                Some(D2D_RECT_F { left: track_left, top: br_top, right: track_right, bottom: br_bot })
             } else {
                 None
             };
@@ -1531,7 +1734,7 @@ impl QsState {
             };
             self.rt.FillRoundedRectangle(&b_bg, &track_b);
             if self.brightness_supported {
-                let b_frac = (self.brightness.min(100) as f32) / 100.0;
+                let b_frac = (self.bright_anim.clamp(0.0, 100.0)) / 100.0;
                 let b_thumb_x = track_left + b_frac * (track_right - track_left);
                 if b_thumb_x > track_left + 1.0 {
                     let b_fill = D2D1_ROUNDED_RECT {
@@ -1548,26 +1751,12 @@ impl QsState {
                 }
                 let b_tr = if self.dragging_bright { 8.5 } else { 7.5 };
                 self.rt.FillEllipse(
-                    &D2D1_ELLIPSE {
-                        point: D2D_POINT_2F {
-                            x: b_thumb_x,
-                            y: b_cy,
-                        },
-                        radiusX: b_tr,
-                        radiusY: b_tr,
-                    },
+                    &D2D1_ELLIPSE { point: D2D_POINT_2F { x: b_thumb_x, y: b_cy }, radiusX: b_tr, radiusY: b_tr },
                     &accent_b,
                 );
                 self.rt.FillEllipse(
-                    &D2D1_ELLIPSE {
-                        point: D2D_POINT_2F {
-                            x: b_thumb_x,
-                            y: b_cy,
-                        },
-                        radiusX: b_tr - 2.5,
-                        radiusY: b_tr - 2.5,
-                    },
-                    &accent_fg_b,
+                    &D2D1_ELLIPSE { point: D2D_POINT_2F { x: b_thumb_x, y: b_cy }, radiusX: b_tr - 2.5, radiusY: b_tr - 2.5 },
+                    &fg_b,
                 );
             }
             let b_pct_lbl = if self.brightness_supported {
@@ -1582,14 +1771,198 @@ impl QsState {
                 D2D_RECT_F {
                     left: track_right + 6.0,
                     top: br_top,
-                    right: w - PAD - 42.0,
+                    right: w - PAD - 38.0,
                     bottom: br_bot,
                 },
                 &muted_b,
             );
+
+            // ─── 3. GNOME 2×3 Pill Toggles Grid ───
+            y = br_bot + 14.0;
+            let col_gap = 10.0_f32;
+            let row_gap = 10.0_f32;
+            let pill_w = (inner_w - col_gap) * 0.5;
+            let pill_h = 54.0_f32;
+            let wifi_sub = if self.wifi_radio_on {
+                self.wifi_ssid.as_deref().unwrap_or("Activado").to_string()
+            } else {
+                "Desactivado".to_string()
+            };
+            let bt_sub = if !self.bt_radio_on {
+                "Desactivado".to_string()
+            } else if self.bt_connected > 0 {
+                format!("{} conectado(s)", self.bt_connected)
+            } else if self.bt_count > 0 {
+                format!("{} emparejados", self.bt_count)
+            } else {
+                "Activado".to_string()
+            };
+            let nl_sub = if self.night_light_on { "Activada" } else { "Desactivada" };
+            let air_sub = if self.airplane_on { "Activado" } else { "Desactivado" };
+            let acc_active_cnt = self.access_states.iter().filter(|&&b| b).count();
+            let acc_sub = if acc_active_cnt > 0 {
+                format!("{acc_active_cnt} activa(s)")
+            } else {
+                "Herramientas".to_string()
+            };
+
+            let gnome_tiles: [(&str, &str, &str, bool, bool); 6] = [
+                ("\u{E701}", "Wi-Fi", &wifi_sub, self.wifi_radio_on || self.net == NetworkState::Connected, true),
+                ("\u{E702}", "Bluetooth", &bt_sub, self.bt_radio_on, true),
+                ("\u{E83F}", "Ahorro", &self.power_plan_name, self.power_saver_on, true),
+                ("\u{E708}", "Luz nocturna", nl_sub, self.night_light_on, false),
+                ("\u{E709}", "Modo avión", air_sub, self.airplane_on, false),
+                ("\u{E776}", "Accesibilidad", &acc_sub, acc_active_cnt > 0, true),
+            ];
+
+            for (idx, (glyph, title, sub, _active, has_expand)) in gnome_tiles.iter().enumerate() {
+                let col = idx % 2;
+                let row = idx / 2;
+                let tx = PAD + col as f32 * (pill_w + col_gap);
+                let ty = y + row as f32 * (pill_h + row_gap);
+                let pill_r = D2D_RECT_F {
+                    left: tx,
+                    top: ty,
+                    right: tx + pill_w,
+                    bottom: ty + pill_h,
+                };
+                let prr = D2D1_ROUNDED_RECT {
+                    rect: pill_r,
+                    radiusX: pill_h * 0.5,
+                    radiusY: pill_h * 0.5,
+                };
+
+                let hov_toggle = self.hovered == Some(QsHit::TileToggle(idx));
+                let hov_expand = self.hovered == Some(QsHit::TileExpand(idx));
+                let t_act = self.tile_anim[idx].clamp(0.0, 1.0);
+                let base_bg = if hov_toggle || hov_expand {
+                    pal.hover_bg
+                } else {
+                    pal.card_bg
+                };
+                let pill_fill = anim::lerp_color(base_bg, pal.accent, t_act);
+                let pill_border = anim::lerp_color(pal.border, pal.accent, t_act);
+                let text_main = anim::lerp_color(pal.fg, pal.accent_fg, t_act);
+                let text_sub = anim::lerp_color(pal.muted, pal.accent_fg, t_act);
+                let (
+                    Ok(pill_fill_b),
+                    Ok(pill_border_b),
+                    Ok(main_b),
+                    Ok(sub_b),
+                ) = (
+                    self.rt.CreateSolidColorBrush(&pill_fill, None),
+                    self.rt.CreateSolidColorBrush(&pill_border, None),
+                    self.rt.CreateSolidColorBrush(&text_main, None),
+                    self.rt.CreateSolidColorBrush(&text_sub, None),
+                ) else {
+                    continue;
+                };
+
+                self.rt.FillRoundedRectangle(&prr, &pill_fill_b);
+                self.rt.DrawRoundedRectangle(&prr, &pill_border_b, 1.0, None);
+
+                let text_right = if *has_expand {
+                    let split_x = pill_r.right - 30.0;
+                    self.zones.push((
+                        D2D_RECT_F { right: split_x, ..pill_r },
+                        QsHit::TileToggle(idx),
+                    ));
+                    let exp_r = D2D_RECT_F { left: split_x, ..pill_r };
+                    self.zones.push((exp_r, QsHit::TileExpand(idx)));
+                    self.rt.DrawLine(
+                        D2D_POINT_2F { x: split_x, y: ty + 14.0 },
+                        D2D_POINT_2F { x: split_x, y: ty + pill_h - 14.0 },
+                        &pill_border_b,
+                        1.0,
+                        None,
+                    );
+                    draw_text(
+                        &self.rt,
+                        &self.icon_fmt,
+                        "\u{E76C}",
+                        D2D_RECT_F { left: split_x + 2.0, right: pill_r.right - 4.0, ..pill_r },
+                        &main_b,
+                    );
+                    split_x - 4.0
+                } else {
+                    self.zones.push((pill_r, QsHit::TileToggle(idx)));
+                    pill_r.right - 12.0
+                };
+
+                draw_text(
+                    &self.rt,
+                    &self.icon_fmt,
+                    glyph,
+                    D2D_RECT_F { left: tx + 10.0, top: ty, right: tx + 36.0, bottom: ty + pill_h },
+                    &main_b,
+                );
+                draw_text(
+                    &self.rt,
+                    &self.title_fmt,
+                    title,
+                    D2D_RECT_F { left: tx + 38.0, top: ty + 9.0, right: text_right, bottom: ty + 27.0 },
+                    &main_b,
+                );
+                draw_text(
+                    &self.rt,
+                    &self.tile_lbl_fmt,
+                    sub,
+                    D2D_RECT_F { left: tx + 38.0, top: ty + 27.0, right: text_right, bottom: ty + 45.0 },
+                    &sub_b,
+                );
             }
 
-            // ─── 4. Footer (Battery pill + TinyBar Settings + Windows Settings) ───
+            // ─── 4. Compact Bottom Media Card ───
+            y += pill_h * 3.0 + row_gap * 2.0 + 16.0;
+            let media_h = 60.0_f32;
+            let media_rr = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F { left: PAD, top: y, right: w - PAD, bottom: y + media_h },
+                radiusX: 16.0,
+                radiusY: 16.0,
+            };
+            self.rt.FillRoundedRectangle(&media_rr, &card_b);
+            self.rt.DrawRoundedRectangle(&media_rr, &border_b, 1.0, None);
+
+            let badge_rr = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F { left: PAD + 12.0, top: y + 12.0, right: PAD + 48.0, bottom: y + 48.0 },
+                radiusX: 9.0,
+                radiusY: 9.0,
+            };
+            self.rt.FillRoundedRectangle(&badge_rr, &accent_b);
+            draw_text(&self.rt, &self.icon_lg_fmt, "\u{E8D6}", badge_rr.rect, &accent_fg_b);
+            draw_text(
+                &self.rt,
+                &self.title_fmt,
+                "Control multimedia",
+                D2D_RECT_F { left: PAD + 58.0, top: y, right: w - PAD - 120.0, bottom: y + media_h },
+                &fg_b,
+            );
+
+            let m_btn_sz = 32.0_f32;
+            let m_gap = 4.0_f32;
+            let m_x0 = w - PAD - 10.0 - (m_btn_sz * 3.0 + m_gap * 2.0);
+            let m_y0 = y + (media_h - m_btn_sz) * 0.5;
+            for (i, (glyph, hit)) in [
+                ("\u{E892}", QsHit::MediaPrev),
+                ("\u{E768}", QsHit::MediaPlayPause),
+                ("\u{E893}", QsHit::MediaNext),
+            ]
+            .iter()
+            .enumerate()
+            {
+                let bx = m_x0 + i as f32 * (m_btn_sz + m_gap);
+                let br = D2D_RECT_F { left: bx, top: m_y0, right: bx + m_btn_sz, bottom: m_y0 + m_btn_sz };
+                self.zones.push((br, *hit));
+                if self.hovered == Some(*hit) {
+                    let brr = D2D1_ROUNDED_RECT { rect: br, radiusX: 8.0, radiusY: 8.0 };
+                    self.rt.FillRoundedRectangle(&brr, &hover_b);
+                }
+                draw_text(&self.rt, &self.icon_fmt, glyph, br, &fg_b);
+            }
+            }
+
+            // ─── Subpage Footer (Main has Battery + Settings in top header) ───
+            if self.page != QsPage::Main {
             let footer_y = h - FOOTER_H;
             self.rt.FillRectangle(
                 &D2D_RECT_F {
@@ -1691,6 +2064,11 @@ impl QsState {
                     self.rt.FillRoundedRectangle(&rr, &hover_b);
                 }
                 draw_text(&self.rt, &self.icon_fmt, glyph, rect, &muted_b);
+            }
+            }
+
+            if self.page_anim_x.abs() > 0.1 {
+                self.rt.SetTransform(&Matrix3x2::identity());
             }
 
             if let Some(fi) = self.focus_idx {
@@ -1815,6 +2193,8 @@ unsafe fn hide_qs_window(hwnd: HWND, record_deactivate: bool) {
                 st.hovered = None;
                 st.pressed = None;
                 st.focus_idx = None;
+                st.anim_running = false;
+                st.page_anim_x = 0.0;
                 st.tracking_mouse = false;
                 qs_backend::zeroize_string(&mut st.wifi_pw_text);
                 st.wifi_pw_target = None;
@@ -1876,6 +2256,11 @@ unsafe extern "system" fn qs_wndproc(
                             st.brightness_supported = true;
                             if !st.dragging_bright {
                                 st.brightness = pct;
+                                if !IsWindowVisible(st.hwnd).as_bool() {
+                                    st.bright_anim = pct as f32;
+                                } else if changed {
+                                    st.start_anim();
+                                }
                             }
                             if changed && IsWindowVisible(st.hwnd).as_bool() {
                                 st.request_paint();
@@ -1924,19 +2309,86 @@ unsafe extern "system" fn qs_wndproc(
         }
         WM_TIMER => {
             if wparam.0 == TIMER_QS_ANIM {
-                let mut pos_cmd: Option<(HWND, i32, i32, bool)> = None;
+                let mut pos_cmd: Option<(HWND, i32, i32)> = None;
+                let mut stop_timer = false;
                 QS_STATE.with(|cell| {
-                    if let Ok(b) = cell.try_borrow() {
-                        if let Some(st) = b.as_ref() {
-                            let elapsed = st.anim_start.elapsed().as_secs_f32();
-                            let t = (elapsed / 0.135).clamp(0.0, 1.0);
-                            let eased = 1.0 - (1.0 - t).powi(3);
-                            let dy = ((1.0 - eased) * st.slide_px as f32).round() as i32;
-                            pos_cmd = Some((st.hwnd, st.target_x, st.target_y + dy, t >= 1.0));
+                    if let Ok(mut b) = cell.try_borrow_mut() {
+                        if let Some(st) = b.as_mut() {
+                            let now = Instant::now();
+                            let dt = now.duration_since(st.last_anim_tick).as_secs_f32();
+                            st.last_anim_tick = now;
+
+                            // 1. Window entrance slide-up
+                            let mut any_moving = false;
+                            if st.slide_px > 0 {
+                                let elapsed = st.anim_start.elapsed().as_secs_f32();
+                                let t = (elapsed / 0.250).clamp(0.0, 1.0);
+                                let eased = anim::ease_out_cubic(t);
+                                let dy = ((1.0 - eased) * st.slide_px as f32).round() as i32;
+                                pos_cmd = Some((st.hwnd, st.target_x, st.target_y + dy));
+                                if t < 1.0 {
+                                    any_moving = true;
+                                } else {
+                                    st.slide_px = 0;
+                                }
+                            }
+
+                            // 2. Subpage horizontal transition
+                            let mut need_repaint = false;
+                            if anim::step_toward(&mut st.page_anim_x, 0.0, 13.0, dt, 0.35) {
+                                any_moving = true;
+                                need_repaint = true;
+                            } else if st.page_anim_x != 0.0 {
+                                st.page_anim_x = 0.0;
+                                need_repaint = true;
+                            }
+
+                            // 3. GNOME pill active color transitions
+                            let targets = st.tile_targets();
+                            for (i, &tgt) in targets.iter().enumerate() {
+                                let prev = st.tile_anim[i];
+                                if anim::step_toward(&mut st.tile_anim[i], tgt, 11.0, dt, 0.015) {
+                                    any_moving = true;
+                                    need_repaint = true;
+                                } else if (st.tile_anim[i] - prev).abs() > 0.001 {
+                                    need_repaint = true;
+                                }
+                            }
+
+                            // 4. Sliders smooth follow (1:1 instant while dragging)
+                            let v_tgt = if st.vol.muted { 0.0 } else { st.vol.percent as f32 };
+                            let v_prev = st.vol_anim;
+                            if st.dragging_vol {
+                                st.vol_anim = v_tgt;
+                            } else if anim::step_toward(&mut st.vol_anim, v_tgt, 14.0, dt, 0.25) {
+                                any_moving = true;
+                                need_repaint = true;
+                            } else if (st.vol_anim - v_prev).abs() > 0.05 {
+                                need_repaint = true;
+                            }
+
+                            let b_tgt = st.brightness as f32;
+                            let b_prev = st.bright_anim;
+                            if st.dragging_bright {
+                                st.bright_anim = b_tgt;
+                            } else if anim::step_toward(&mut st.bright_anim, b_tgt, 14.0, dt, 0.25) {
+                                any_moving = true;
+                                need_repaint = true;
+                            } else if (st.bright_anim - b_prev).abs() > 0.05 {
+                                need_repaint = true;
+                            }
+
+                            if need_repaint {
+                                st.request_paint();
+                            }
+                            if !any_moving {
+                                st.anim_running = false;
+                                stop_timer = true;
+                            }
                         }
                     }
                 });
-                if let Some((h, x, y, done)) = pos_cmd {
+                if let Some((h, x, y)) = pos_cmd {
                     let _ = SetWindowPos(
                         h,
                         HWND_TOPMOST,
@@ -1946,9 +2398,9 @@ unsafe extern "system" fn qs_wndproc(
                         0,
                         SWP_NOACTIVATE | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE,
                     );
-                    if done {
-                        let _ = KillTimer(h, TIMER_QS_ANIM);
-                    }
+                }
+                if stop_timer {
+                    let _ = KillTimer(hwnd, TIMER_QS_ANIM);
                 }
             }
             return LRESULT(0);
@@ -2020,6 +2472,9 @@ unsafe extern "system" fn qs_wndproc(
                                 st.scroll_idx = 0;
                                 st.hovered = None;
                                 st.focus_idx = None;
+                                st.pending_power = None;
+                                st.page_anim_x = if system_info::animations_enabled() { -72.0 } else { 0.0 };
+                                st.start_anim();
                                 st.request_paint();
                                 return true;
                             }
@@ -2109,6 +2564,7 @@ unsafe extern "system" fn qs_wndproc(
                                         st.vol.muted = false;
                                     }
                                     kb_vol = Some(p);
+                                    st.start_anim();
                                     st.request_paint();
                                     return true;
                                 }
@@ -2116,6 +2572,7 @@ unsafe extern "system" fn qs_wndproc(
                                     let p = (st.brightness as i16 + delta).clamp(0, 100) as u8;
                                     st.brightness = p;
                                     kb_bright = Some(p);
+                                    st.start_anim();
                                     st.request_paint();
                                     return true;
                                 }
@@ -2265,12 +2722,56 @@ unsafe extern "system" fn qs_wndproc(
         }
         WM_BT_READY => {
             if let Ok(mut g) = PENDING_BT.lock() {
-                if let Some(devs) = g.take() {
+                if let Some((devs, still_loading)) = g.take() {
                     QS_STATE.with(|cell| {
                         if let Ok(mut b) = cell.try_borrow_mut() {
                             if let Some(st) = b.as_mut() {
-                                st.bt_loading = false;
+                                st.bt_loading = still_loading;
+                                st.bt_count = devs.iter().filter(|d| d.authenticated).count();
+                                st.bt_connected = devs.iter().filter(|d| d.connected).count();
                                 st.bt_devices = devs;
+                                st.request_paint();
+                            }
+                        }
+                    });
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_BT_ACTION_DONE => {
+            if let Ok(mut g) = PENDING_BT_STATUS.lock() {
+                if let Some((msg, ok)) = g.take() {
+                    QS_STATE.with(|cell| {
+                        if let Ok(mut b) = cell.try_borrow_mut() {
+                            if let Some(st) = b.as_mut() {
+                                st.bt_status = Some(msg);
+                                if ok {
+                                    st.bt_loading = true;
+                                }
+                                st.request_paint();
+                            }
+                        }
+                    });
+                    if ok {
+                        spawn_bt_discover(hwnd);
+                    }
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_RADIOS_READY => {
+            if let Ok(mut g) = PENDING_RADIOS.lock() {
+                if let Some((w_on, b_on, a_on)) = g.take() {
+                    QS_STATE.with(|cell| {
+                        if let Ok(mut b) = cell.try_borrow_mut() {
+                            if let Some(st) = b.as_mut() {
+                                st.wifi_radio_on = w_on;
+                                st.bt_radio_on = b_on;
+                                st.airplane_on = a_on;
+                                if !w_on {
+                                    st.wifi_ssid = None;
+                                }
+                                st.start_anim();
                                 st.request_paint();
                             }
                         }
@@ -2286,7 +2787,11 @@ unsafe extern "system" fn qs_wndproc(
                         if let Ok(mut b) = cell.try_borrow_mut() {
                             if let Some(st) = b.as_mut() {
                                 st.power_loading = false;
+                                let (name, saver) = qs_backend::active_power_plan_info();
+                                st.power_plan_name = name;
+                                st.power_saver_on = saver;
                                 st.power_plans = plans;
+                                st.start_anim();
                                 st.request_paint();
                             }
                         }
@@ -2336,6 +2841,7 @@ unsafe extern "system" fn qs_wndproc(
                                 let pct = (frac * 100.0).round() as u8;
                                 if pct != st.brightness {
                                     st.brightness = pct;
+                                    st.bright_anim = pct as f32;
                                     set_bright = Some(pct);
                                     st.request_paint();
                                 }
@@ -2415,6 +2921,7 @@ unsafe extern "system" fn qs_wndproc(
                                     if pct > 0 {
                                         st.vol.muted = false;
                                     }
+                                    st.vol_anim = pct as f32;
                                     set_vol = Some(pct);
                                     st.request_paint();
                                 }
@@ -2434,6 +2941,7 @@ unsafe extern "system" fn qs_wndproc(
                                         ((dx - r.left) / (r.right - r.left)).clamp(0.0, 1.0);
                                     let pct = (frac * 100.0).round() as u8;
                                     st.brightness = pct;
+                                    st.bright_anim = pct as f32;
                                     set_bright = Some(pct);
                                     st.request_paint();
                                 }
@@ -2525,34 +3033,184 @@ unsafe fn dispatch_qs_action(
                         if let Ok(mut b) = cell.try_borrow_mut() {
                             if let Some(st) = b.as_mut() {
                                 st.vol = vol;
+                                st.start_anim();
                                 st.request_paint();
                             }
                         }
                     });
                 }
+                QsAction::ToggleWifiRadio => {
+                    let target = QS_STATE.with(|cell| {
+                        cell.try_borrow_mut().ok().and_then(|mut b| {
+                            b.as_mut().map(|st| {
+                                let next = !st.wifi_radio_on;
+                                st.wifi_radio_on = next;
+                                if !next {
+                                    st.wifi_ssid = None;
+                                }
+                                st.start_anim();
+                                st.request_paint();
+                                next
+                            })
+                        })
+                    });
+                    if let Some(enable) = target {
+                        let raw = hwnd.0 as isize;
+                        std::thread::spawn(move || {
+                            let _ = qs_backend::set_wifi_radio(enable);
+                            if enable {
+                                std::thread::sleep(Duration::from_millis(600));
+                            }
+                            let nets = qs_backend::scan_wifi_networks_cached();
+                            if let Ok(mut g) = PENDING_WIFI.lock() {
+                                *g = Some(nets);
+                            }
+                            unsafe {
+                                let _ = PostMessageW(
+                                    HWND(raw as *mut std::ffi::c_void),
+                                    WM_WIFI_READY,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
+                        });
+                    }
+                }
+                QsAction::ToggleBluetoothRadio => {
+                    let target = QS_STATE.with(|cell| {
+                        cell.try_borrow_mut().ok().and_then(|mut b| {
+                            b.as_mut().map(|st| {
+                                let next = !st.bt_radio_on;
+                                st.bt_radio_on = next;
+                                st.start_anim();
+                                st.request_paint();
+                                next
+                            })
+                        })
+                    });
+                    if let Some(enable) = target {
+                        let raw = hwnd.0 as isize;
+                        std::thread::spawn(move || {
+                            let _ = qs_backend::set_bluetooth_radio(enable);
+                            let radios = qs_backend::get_radio_states();
+                            if let Ok(mut g) = PENDING_RADIOS.lock() {
+                                *g = Some(radios);
+                            }
+                            let devs = qs_backend::scan_bt_devices();
+                            if let Ok(mut g) = PENDING_BT.lock() {
+                                *g = Some((devs, enable));
+                            }
+                            unsafe {
+                                let h = HWND(raw as *mut std::ffi::c_void);
+                                let _ = PostMessageW(h, WM_RADIOS_READY, WPARAM(0), LPARAM(0));
+                                let _ = PostMessageW(h, WM_BT_READY, WPARAM(0), LPARAM(0));
+                            }
+                            if enable {
+                                spawn_bt_discover(HWND(raw as *mut std::ffi::c_void));
+                            }
+                        });
+                    }
+                }
+                QsAction::ToggleAirplaneMode => {
+                    let target = QS_STATE.with(|cell| {
+                        cell.try_borrow_mut().ok().and_then(|mut b| {
+                            b.as_mut().map(|st| {
+                                let next = !st.airplane_on;
+                                st.airplane_on = next;
+                                st.wifi_radio_on = !next;
+                                st.bt_radio_on = !next;
+                                if next {
+                                    st.wifi_ssid = None;
+                                }
+                                st.start_anim();
+                                st.request_paint();
+                                next
+                            })
+                        })
+                    });
+                    if let Some(enable) = target {
+                        let raw = hwnd.0 as isize;
+                        std::thread::spawn(move || {
+                            let ok = qs_backend::set_airplane_radios(enable).is_ok();
+                            if !ok {
+                                system_info::open_uri("ms-settings:network-airplanemode");
+                            }
+                            let radios = qs_backend::get_radio_states();
+                            if let Ok(mut g) = PENDING_RADIOS.lock() {
+                                *g = Some(radios);
+                            }
+                            unsafe {
+                                let _ = PostMessageW(
+                                    HWND(raw as *mut std::ffi::c_void),
+                                    WM_RADIOS_READY,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
+                        });
+                    }
+                }
+                QsAction::TogglePowerSaver => {
+                    let _ = qs_backend::toggle_power_saver();
+                    let (name, saver) = qs_backend::active_power_plan_info();
+                    QS_STATE.with(|cell| {
+                        if let Ok(mut b) = cell.try_borrow_mut() {
+                            if let Some(st) = b.as_mut() {
+                                st.power_plan_name = name;
+                                st.power_saver_on = saver;
+                                st.start_anim();
+                                st.request_paint();
+                            }
+                        }
+                    });
+                }
+                QsAction::ToggleNightLight => {
+                    if let Ok(next) = qs_backend::toggle_night_light() {
+                        QS_STATE.with(|cell| {
+                            if let Ok(mut b) = cell.try_borrow_mut() {
+                                if let Some(st) = b.as_mut() {
+                                    st.night_light_on = next;
+                                    st.start_anim();
+                                    st.request_paint();
+                                }
+                            }
+                        });
+                    }
+                }
                 QsAction::OpenPage(page) => {
                     QS_STATE.with(|cell| {
                         if let Ok(mut b) = cell.try_borrow_mut() {
                             if let Some(st) = b.as_mut() {
+                                st.page_anim_x = if !system_info::animations_enabled() {
+                                    0.0
+                                } else if page == QsPage::Main {
+                                    -72.0
+                                } else {
+                                    72.0
+                                };
                                 st.page = page;
                                 st.scroll_idx = 0;
                                 st.hovered = None;
+                                st.focus_idx = None;
                                 st.wifi_pw_target = None;
                                 qs_backend::zeroize_string(&mut st.wifi_pw_text);
                                 st.wifi_status = None;
+                                st.bt_status = None;
+                                st.pending_power = None;
                                 match page {
                                     QsPage::Wifi => st.wifi_loading = true,
                                     QsPage::Bluetooth => st.bt_loading = true,
                                     QsPage::Power => st.power_loading = true,
                                     _ => {}
                                 }
+                                st.start_anim();
                                 st.request_paint();
                             }
                         }
                     });
                     match page {
                         QsPage::Wifi => spawn_wifi_scan(hwnd),
-                        QsPage::Bluetooth => spawn_bt_scan(hwnd),
+                        QsPage::Bluetooth => spawn_bt_discover(hwnd),
                         QsPage::Power => spawn_power_scan(hwnd),
                         _ => {}
                     }
@@ -2567,7 +3225,10 @@ unsafe fn dispatch_qs_action(
                         };
                         match st.page {
                             QsPage::Wifi => st.wifi_loading = true,
-                            QsPage::Bluetooth => st.bt_loading = true,
+                            QsPage::Bluetooth => {
+                                st.bt_loading = true;
+                                st.bt_status = Some("Buscando dispositivos cercanos…".to_string());
+                            }
                             QsPage::Power => st.power_loading = true,
                             _ => {}
                         }
@@ -2576,7 +3237,7 @@ unsafe fn dispatch_qs_action(
                     });
                     match page {
                         QsPage::Wifi => spawn_wifi_scan(hwnd),
-                        QsPage::Bluetooth => spawn_bt_scan(hwnd),
+                        QsPage::Bluetooth => spawn_bt_discover(hwnd),
                         QsPage::Power => spawn_power_scan(hwnd),
                         _ => {}
                     }
@@ -2686,6 +3347,70 @@ unsafe fn dispatch_qs_action(
                         }
                     });
                 }
+                QsAction::PairBt(idx) => {
+                    let target = QS_STATE.with(|cell| {
+                        let Ok(mut b) = cell.try_borrow_mut() else {
+                            return None;
+                        };
+                        let st = b.as_mut()?;
+                        let dev = st.bt_devices.get(idx)?.clone();
+                        st.bt_status = Some(format!("Emparejando con {}…", dev.name));
+                        st.request_paint();
+                        Some(dev)
+                    });
+                    if let Some(dev) = target {
+                        let raw = hwnd.0 as isize;
+                        std::thread::spawn(move || {
+                            let res = qs_backend::pair_bt_device(dev.address);
+                            if let Ok(mut g) = PENDING_BT_STATUS.lock() {
+                                *g = Some(match res {
+                                    Ok(()) => (format!("Emparejado con {}", dev.name), true),
+                                    Err(e) => (e, false),
+                                });
+                            }
+                            unsafe {
+                                let _ = PostMessageW(
+                                    HWND(raw as *mut std::ffi::c_void),
+                                    WM_BT_ACTION_DONE,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
+                        });
+                    }
+                }
+                QsAction::RemoveBt(idx) => {
+                    let target = QS_STATE.with(|cell| {
+                        let Ok(mut b) = cell.try_borrow_mut() else {
+                            return None;
+                        };
+                        let st = b.as_mut()?;
+                        let dev = st.bt_devices.get(idx)?.clone();
+                        st.bt_status = Some(format!("Quitando {}…", dev.name));
+                        st.request_paint();
+                        Some(dev)
+                    });
+                    if let Some(dev) = target {
+                        let raw = hwnd.0 as isize;
+                        std::thread::spawn(move || {
+                            let res = qs_backend::remove_bt_device(dev.address);
+                            if let Ok(mut g) = PENDING_BT_STATUS.lock() {
+                                *g = Some(match res {
+                                    Ok(()) => (format!("Dispositivo {} quitado", dev.name), true),
+                                    Err(e) => (e, false),
+                                });
+                            }
+                            unsafe {
+                                let _ = PostMessageW(
+                                    HWND(raw as *mut std::ffi::c_void),
+                                    WM_BT_ACTION_DONE,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
+                        });
+                    }
+                }
                 QsAction::SelectPowerPlan(idx) => {
                     let guid = QS_STATE.with(|cell| {
                         cell.try_borrow()
@@ -2709,6 +3434,39 @@ unsafe fn dispatch_qs_action(
                                 );
                             }
                         });
+                    }
+                }
+                QsAction::RunPowerMenu(idx) => {
+                    use std::os::windows::process::CommandExt;
+                    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                    if idx == 0 {
+                        hide();
+                        let _ = std::process::Command::new(system_info::system32_exe("rundll32.exe"))
+                            .args(["powrprof.dll,SetSuspendState", "0,1,0"])
+                            .creation_flags(CREATE_NO_WINDOW)
+                            .spawn();
+                    } else if matches!(idx, 1 | 2) {
+                        let confirmed = QS_STATE.with(|cell| {
+                            if let Ok(mut b) = cell.try_borrow_mut() {
+                                if let Some(st) = b.as_mut() {
+                                    if st.pending_power == Some(idx) {
+                                        st.pending_power = None;
+                                        return true;
+                                    }
+                                    st.pending_power = Some(idx);
+                                    st.request_paint();
+                                }
+                            }
+                            false
+                        });
+                        if confirmed {
+                            hide();
+                            let flag = if idx == 1 { "/r" } else { "/s" };
+                            let _ = std::process::Command::new(system_info::system32_exe("shutdown.exe"))
+                                .args([flag, "/t", "0"])
+                                .creation_flags(CREATE_NO_WINDOW)
+                                .spawn();
+                        }
                     }
                 }
                 QsAction::RunAccessItem(idx) => {
@@ -2864,9 +3622,9 @@ fn ensure_init(
             ),
             make_fmt(
                 w!("Segoe UI Variable Text"),
-                DWRITE_FONT_WEIGHT_MEDIUM,
+                DWRITE_FONT_WEIGHT_NORMAL,
                 11.0,
-                DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
             ),
             make_fmt(
                 w!("Segoe UI Variable Text"),
@@ -2928,6 +3686,12 @@ fn ensure_init(
                 opening: false,
                 programmatic_hide: false,
                 anim_start: Instant::now(),
+                last_anim_tick: Instant::now(),
+                anim_running: false,
+                page_anim_x: 0.0,
+                tile_anim: [0.0; 6],
+                vol_anim: 0.0,
+                bright_anim: 100.0,
                 last_deactivated: None,
                 target_x: 0,
                 target_y: 0,
@@ -2951,6 +3715,7 @@ fn ensure_init(
                 page: QsPage::Main,
                 scroll_idx: 0,
                 wifi_loading: false,
+                wifi_radio_on: true,
                 wifi_ssid: None,
                 wifi_networks: Vec::new(),
                 wifi_pw_target: None,
@@ -2958,9 +3723,19 @@ fn ensure_init(
                 wifi_pw_show: false,
                 wifi_status: None,
                 bt_loading: false,
+                bt_radio_on: false,
                 bt_devices: Vec::new(),
+                bt_count: 0,
+                bt_connected: 0,
+                bt_status: None,
                 power_loading: false,
                 power_plans: Vec::new(),
+                power_plan_name: "Equilibrado".to_string(),
+                power_saver_on: false,
+                pending_power: None,
+                night_light_on: false,
+                airplane_on: false,
+                access_states: [false; 6],
             });
         });
     }
@@ -3062,12 +3837,16 @@ fn start_wifi_connect(hwnd: HWND, ssid: String, mut password: Option<String>, cr
     });
 }
 
-fn spawn_bt_scan(hwnd: HWND) {
+fn spawn_bt_discover(hwnd: HWND) {
+    if BT_SCAN_IN_FLIGHT.swap(true, Ordering::AcqRel) {
+        return;
+    }
     let raw = hwnd.0 as isize;
     std::thread::spawn(move || {
-        let devs = qs_backend::scan_bt_devices();
+        let bt_on = qs_backend::get_radio_states().1;
+        let quick = qs_backend::scan_bt_devices();
         if let Ok(mut g) = PENDING_BT.lock() {
-            *g = Some(devs);
+            *g = Some((quick, bt_on));
         }
         unsafe {
             let _ = PostMessageW(
@@ -3077,6 +3856,21 @@ fn spawn_bt_scan(hwnd: HWND) {
                 LPARAM(0),
             );
         }
+        if bt_on {
+            let full = qs_backend::discover_bt_devices();
+            if let Ok(mut g) = PENDING_BT.lock() {
+                *g = Some((full, false));
+            }
+            unsafe {
+                let _ = PostMessageW(
+                    HWND(raw as *mut std::ffi::c_void),
+                    WM_BT_READY,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+        BT_SCAN_IN_FLIGHT.store(false, Ordering::Release);
     });
 }
 
@@ -3194,7 +3988,7 @@ pub fn toggle(
                         .clamp(mon.top + margin, (mon.bottom - px_h - margin).max(mon.top + margin));
                     let anim_on = crate::system_info::animations_enabled();
                     let slide_px = if anim_on {
-                        (12.0 * sc).round() as i32
+                        (28.0 * sc).round() as i32
                     } else {
                         0
                     };
@@ -3205,13 +3999,29 @@ pub fn toggle(
                     st.page = QsPage::Main;
                     st.scroll_idx = 0;
                     st.focus_idx = None;
-                    st.wifi_ssid = if sys.network == NetworkState::Connected {
+                    st.wifi_radio_on = qs_backend::is_wifi_radio_on();
+                    st.wifi_ssid = if st.wifi_radio_on && sys.network == NetworkState::Connected {
                         qs_backend::connected_wifi_ssid()
                     } else {
                         None
                     };
+                    let (p_name, p_saver) = qs_backend::active_power_plan_info();
+                    st.power_plan_name = p_name;
+                    st.power_saver_on = p_saver;
+                    st.night_light_on = qs_backend::is_night_light_on();
+                    st.access_states = qs_backend::accessibility_states();
+                    st.bt_count = st.bt_devices.iter().filter(|d| d.authenticated).count();
+                    st.bt_connected = st.bt_devices.iter().filter(|d| d.connected).count();
+                    st.bt_status = None;
+                    st.pending_power = None;
+                    st.page_anim_x = 0.0;
+                    st.tile_anim = st.tile_targets();
+                    st.vol_anim = if st.vol.muted { 0.0 } else { st.vol.percent as f32 };
+                    st.bright_anim = st.brightness as f32;
+                    st.last_anim_tick = Instant::now();
+                    st.anim_running = slide_px > 0;
                     st.wifi_pw_target = None;
-                    st.wifi_pw_text.clear();
+                    qs_backend::zeroize_string(&mut st.wifi_pw_text);
                     st.wifi_status = None;
                     st.anim_start = Instant::now();
                     st.opening = true;
@@ -3243,6 +4053,21 @@ pub fn toggle(
             if slide_px > 0 {
                 SetTimer(h, TIMER_QS_ANIM, 16, None);
             }
+            // Refresh WinRT radios + paired Bluetooth devices asynchronously so opening stays < 2ms
+            let raw = h.0 as isize;
+            std::thread::spawn(move || {
+                let radios = qs_backend::get_radio_states();
+                if let Ok(mut g) = PENDING_RADIOS.lock() {
+                    *g = Some(radios);
+                }
+                let devs = qs_backend::scan_bt_devices();
+                if let Ok(mut g) = PENDING_BT.lock() {
+                    *g = Some((devs, false));
+                }
+                let target = HWND(raw as *mut std::ffi::c_void);
+                let _ = PostMessageW(target, WM_RADIOS_READY, WPARAM(0), LPARAM(0));
+                let _ = PostMessageW(target, WM_BT_READY, WPARAM(0), LPARAM(0));
+            });
         }
     }
 }

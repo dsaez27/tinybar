@@ -68,7 +68,6 @@ pub enum MenuAction {
     CloseApp(Vec<HWND>),
     OpenTaskManager,
     ShowDesktop,
-    OpenWindowsTaskbarSettings,
     OpenSettings,
 }
 
@@ -230,12 +229,6 @@ fn build_menu_entries(app_target: Option<&AppItem>, desktop_shown: bool) -> Vec<
             glyph: "\u{E713}", // Settings
             label: "Configuración de la barra de tareas".to_string(),
             action: MenuAction::OpenSettings,
-            danger: false,
-        });
-        entries.push(MenuEntry::Item {
-            glyph: "\u{E770}", // System / Windows Settings
-            label: "Configuración de barra (Windows)…".to_string(),
-            action: MenuAction::OpenWindowsTaskbarSettings,
             danger: false,
         });
     }
@@ -1073,7 +1066,6 @@ mod tests {
         assert!(actions.contains(&&MenuAction::OpenTaskManager));
         assert!(actions.contains(&&MenuAction::ShowDesktop));
         assert!(actions.contains(&&MenuAction::OpenSettings));
-        assert!(actions.contains(&&MenuAction::OpenWindowsTaskbarSettings));
         // Config file and Quit live in Settings, not in the bar context menu.
         assert!(!entries.iter().any(|e| match e {
             MenuEntry::Item { label, .. } => {
@@ -1081,7 +1073,7 @@ mod tests {
             }
             MenuEntry::Separator => false,
         }));
-        assert!(compute_menu_height(&entries) > 120.0);
+        assert!(compute_menu_height(&entries) > 100.0);
 
         // Explorer-style dynamic label: switches to "Mostrar ventanas abiertas" when desktop is shown.
         let shown_entries = build_menu_entries(None, true);

@@ -2,26 +2,29 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
-use windows::core::w;
-use windows::Win32::Foundation::{BOOL, COLORREF, HWND, LPARAM, POINT, RECT};
+use windows::core::{w, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, BOOL, COLORREF, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Gdi::{
     CreateRectRgn, DeleteObject, GetMonitorInfoW, MonitorFromPoint, SetWindowRgn, HGDIOBJ, HRGN,
     MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
-use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId};
+use windows::Win32::System::Threading::{
+    AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId, OpenProcess,
+    QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, FindWindowExW, GetClassNameW, GetForegroundWindow,
     GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsWindow,
-    IsWindowVisible, IsZoomed, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, SystemParametersInfoW, GWL_EXSTYLE, GWL_STYLE, HWND_BOTTOM,
-    HWND_TOPMOST, LWA_ALPHA, SM_CXSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    SPIF_SENDCHANGE, SPI_GETWORKAREA, SPI_SETWORKAREA, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WS_CAPTION, WS_EX_LAYERED, WS_EX_TRANSPARENT,
-    WS_THICKFRAME,
+    IsWindowVisible, IsZoomed, PostMessageW, SetForegroundWindow, SetLayeredWindowAttributes,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, GWL_EXSTYLE, GWL_STYLE,
+    HWND_BOTTOM, HWND_TOPMOST, LWA_ALPHA, SM_CXSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SPIF_SENDCHANGE, SPI_GETWORKAREA, SPI_SETWORKAREA, SWP_HIDEWINDOW,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WA_INACTIVE, WM_ACTIVATE, WS_CAPTION, WS_EX_LAYERED,
+    WS_EX_TRANSPARENT, WS_THICKFRAME,
 };
 
 use crate::config::BarMode;
@@ -776,5 +779,56 @@ impl Drop for AppBarGuard {
     fn drop(&mut self) {
         self.unregister();
     }
+}
+
+/// Immediately hides `hwnd` if it belongs to `StartMenuExperienceHost.exe`
+/// or `SearchHost.exe` while TinyBar is replacing the native Windows taskbar.
+pub fn dismiss_native_start_menu_hwnd(hwnd: HWND) -> bool {
+    if !NATIVE_HIDDEN.load(Ordering::Acquire) || hwnd.0.is_null() {
+        return false;
+    }
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return false;
+        }
+        let Ok(proc_h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            proc_h,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(proc_h);
+        if !ok || len == 0 {
+            return false;
+        }
+        let exe = String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase();
+        if exe.ends_with("\\startmenuexperiencehost.exe") || exe.ends_with("\\searchhost.exe") {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            let _ = PostMessageW(hwnd, WM_ACTIVATE, WPARAM(WA_INACTIVE as usize), LPARAM(0));
+            return true;
+        }
+    }
+    false
+}
+
+/// Checks whether the current foreground window is the native Windows Start Menu
+/// (`StartMenuExperienceHost.exe`) and suppresses it when TinyBar replaces the native bar.
+pub fn dismiss_native_start_menu_if_open() -> bool {
+    if !NATIVE_HIDDEN.load(Ordering::Acquire) {
+        return false;
+    }
+    let fg = unsafe { GetForegroundWindow() };
+    dismiss_native_start_menu_hwnd(fg)
 }
 

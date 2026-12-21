@@ -67,10 +67,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
+use crate::anim;
 use crate::backdrop;
 use crate::config::{AccentPreset, BackdropMaterial, BarMode, Config};
 use crate::icons::extract_icon_from_path;
-use crate::system_info::open_uri;
 use crate::taskbar_native;
 use crate::theme::{palette, rgba};
 use crate::tooltip;
@@ -114,7 +114,6 @@ const ID_TRAY_MOVE_LAST: usize = 1004;
 const ID_TRAY_RESET_ORDER: usize = 1005;
 const ID_TRAY_CLOSE_WIN: usize = 1006;
 const ID_TRAY_KILL_PROC: usize = 1007;
-const ID_TRAY_WIN_SETTINGS: usize = 1008;
 const ID_TRAY_TOGGLE_PIN_BAR: usize = 1009;
 
 #[derive(Clone)]
@@ -881,6 +880,12 @@ struct TrayFlyoutState {
     dip_w: f32,
     dip_h: f32,
     anim_start: Instant,
+    last_anim_tick: Instant,
+    anim_running: bool,
+    hover_x: f32,
+    hover_y: f32,
+    hover_alpha: f32,
+    hover_init: bool,
     slide_px: i32,
     last_deactivated: Option<Instant>,
 }
@@ -1777,7 +1782,6 @@ enum TrayMenuAction {
     ResetOrder,
     CloseWindow,
     KillProcess,
-    WinTraySettings,
 }
 
 /// Hybrid Step 2 (fallback): TinyBar's own reliable context menu for a tray app.
@@ -1833,10 +1837,6 @@ fn show_tray_context_menu(
         let w_kill = wide_z("Finalizar proceso");
         let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_KILL_PROC, PCWSTR(w_kill.as_ptr()));
 
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let w_win = wide_z("Configuración de bandeja (Windows)…");
-        let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_WIN_SETTINGS, PCWSTR(w_win.as_ptr()));
-
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
         // Win32 KB135788: reliably acquire foreground before TrackPopupMenu and post WM_NULL after
@@ -1864,7 +1864,6 @@ fn show_tray_context_menu(
             ID_TRAY_RESET_ORDER => TrayMenuAction::ResetOrder,
             ID_TRAY_CLOSE_WIN => TrayMenuAction::CloseWindow,
             ID_TRAY_KILL_PROC => TrayMenuAction::KillProcess,
-            ID_TRAY_WIN_SETTINGS => TrayMenuAction::WinTraySettings,
             _ => TrayMenuAction::None,
         }
     }
@@ -1873,6 +1872,34 @@ fn show_tray_context_menu(
 impl TrayFlyoutState {
     fn scale(&self) -> f32 {
         (self.dpi / 96.0).max(1.0)
+    }
+
+    fn start_anim(&mut self) {
+        if !crate::system_info::animations_enabled() {
+            return;
+        }
+        self.last_anim_tick = Instant::now();
+        if !self.anim_running {
+            self.anim_running = true;
+            unsafe {
+                let _ = SetTimer(self.hwnd, TIMER_TRAY_ANIM, 16, None);
+            }
+        }
+    }
+
+    fn snap_hover(&mut self) {
+        if self.dragging_idx.is_none() {
+            if let Some(i) = self.hovered {
+                let r = self.cell_rect(i);
+                self.hover_x = r.left;
+                self.hover_y = r.top;
+                self.hover_alpha = 1.0;
+                self.hover_init = true;
+                return;
+            }
+        }
+        self.hover_alpha = 0.0;
+        self.hover_init = false;
     }
 
     fn cell_rect(&self, idx: usize) -> D2D_RECT_F {
@@ -2020,6 +2047,30 @@ impl TrayFlyoutState {
                 return;
             }
 
+            // Smooth sliding hover pill behind grid icons
+            if self.dragging_idx.is_none() && self.hover_alpha > 0.01 {
+                let hov_col = rgba(
+                    hover_bg.r,
+                    hover_bg.g,
+                    hover_bg.b,
+                    hover_bg.a * self.hover_alpha,
+                );
+                if let Ok(hov_b) = self.rt.CreateSolidColorBrush(&hov_col, None) {
+                    let cell_sz = CELL_SZ - 4.0;
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: self.hover_x,
+                            top: self.hover_y,
+                            right: self.hover_x + cell_sz,
+                            bottom: self.hover_y + cell_sz,
+                        },
+                        radiusX: 7.0,
+                        radiusY: 7.0,
+                    };
+                    self.rt.FillRoundedRectangle(&rr, &hov_b);
+                }
+            }
+
             // Icon grid
             for (i, entry) in self.entries.iter().enumerate() {
                 let r = self.cell_rect(i);
@@ -2038,14 +2089,6 @@ impl TrayFlyoutState {
                 }
 
                 let is_hov = self.dragging_idx.is_none() && self.hovered == Some(i);
-                if is_hov {
-                    let rr = D2D1_ROUNDED_RECT {
-                        rect: r,
-                        radiusX: 7.0,
-                        radiusY: 7.0,
-                    };
-                    self.rt.FillRoundedRectangle(&rr, &hover_brush);
-                }
 
                 let icon_sz = if is_hov { 19.0_f32 } else { 18.0_f32 };
                 let ix = r.left + ((r.right - r.left) - icon_sz) * 0.5;
@@ -2228,6 +2271,9 @@ unsafe fn hide_tray_window(hwnd: HWND, record_deactivate: bool) {
                 st.pressed_idx = None;
                 st.dragging_idx = None;
                 st.tracking_mouse = false;
+                st.anim_running = false;
+                st.hover_alpha = 0.0;
+                st.hover_init = false;
                 st.last_deactivated = if record_deactivate {
                     Some(Instant::now())
                 } else {
@@ -2340,29 +2386,108 @@ unsafe extern "system" fn tray_wndproc(
         }
         WM_TIMER => {
             if wparam.0 == TIMER_TRAY_ANIM {
-                let mut anim_pos: Option<(i32, i32, bool)> = None;
+                struct TrayAnimStep {
+                    wx: i32,
+                    cy: i32,
+                    pos_changed: bool,
+                    need_paint: bool,
+                    stop: bool,
+                }
+                let mut anim_step: Option<TrayAnimStep> = None;
                 TRAY_STATE.with(|cell| {
                     if let Ok(mut b) = cell.try_borrow_mut() {
                         if let Some(st) = b.as_mut() {
-                            let t = (st.anim_start.elapsed().as_secs_f32() / 0.125).clamp(0.0, 1.0);
-                            let eased = 1.0 - (1.0 - t).powi(3);
-                            let cur_y =
-                                st.win_y + ((1.0 - eased) * st.slide_px as f32).round() as i32;
-                            anim_pos = Some((st.win_x, cur_y, t >= 1.0));
+                            let dt = st.last_anim_tick.elapsed().as_secs_f32().clamp(0.001, 0.05);
+                            st.last_anim_tick = Instant::now();
+
+                            let mut still_running = false;
+                            let mut need_paint = false;
+
+                            // 1. Entrance slide (230 ms ease_out_cubic)
+                            let mut cur_y = st.win_y;
+                            let mut pos_changed = false;
+                            if st.slide_px > 0 {
+                                let t = (st.anim_start.elapsed().as_secs_f32() / 0.230)
+                                    .clamp(0.0, 1.0);
+                                let eased = anim::ease_out_cubic(t);
+                                cur_y = st.win_y
+                                    + ((1.0 - eased) * st.slide_px as f32).round() as i32;
+                                pos_changed = true;
+                                if t < 1.0 {
+                                    still_running = true;
+                                } else {
+                                    st.slide_px = 0;
+                                    cur_y = st.win_y;
+                                }
+                            }
+
+                            // 2. Smooth sliding cell hover highlight
+                            let prev_a = st.hover_alpha;
+                            let prev_x = st.hover_x;
+                            let prev_y = st.hover_y;
+                            let target_cell = if st.dragging_idx.is_none() {
+                                st.hovered.map(|i| st.cell_rect(i))
+                            } else {
+                                None
+                            };
+                            if let Some(r) = target_cell {
+                                if !st.hover_init || st.hover_alpha < 0.02 {
+                                    st.hover_x = r.left;
+                                    st.hover_y = r.top;
+                                    st.hover_init = true;
+                                } else {
+                                    if anim::step_toward(&mut st.hover_x, r.left, 14.0, dt, 0.15) {
+                                        still_running = true;
+                                    }
+                                    if anim::step_toward(&mut st.hover_y, r.top, 14.0, dt, 0.15) {
+                                        still_running = true;
+                                    }
+                                }
+                                if anim::step_toward(&mut st.hover_alpha, 1.0, 12.0, dt, 0.008) {
+                                    still_running = true;
+                                }
+                            } else if anim::step_toward(&mut st.hover_alpha, 0.0, 12.0, dt, 0.008) {
+                                still_running = true;
+                            } else if st.hover_alpha <= 0.0 {
+                                st.hover_init = false;
+                            }
+
+                            if (st.hover_alpha - prev_a).abs() > 0.001
+                                || (st.hover_x - prev_x).abs() > 0.01
+                                || (st.hover_y - prev_y).abs() > 0.01
+                            {
+                                need_paint = true;
+                            }
+
+                            if !still_running {
+                                st.anim_running = false;
+                            }
+                            anim_step = Some(TrayAnimStep {
+                                wx: st.win_x,
+                                cy: cur_y,
+                                pos_changed,
+                                need_paint,
+                                stop: !still_running,
+                            });
                         }
                     }
                 });
-                if let Some((wx, cy, done)) = anim_pos {
-                    let _ = SetWindowPos(
-                        hwnd,
-                        HWND_TOPMOST,
-                        wx,
-                        cy,
-                        0,
-                        0,
-                        SWP_NOSIZE | SWP_NOACTIVATE,
-                    );
-                    if done {
+                if let Some(step) = anim_step {
+                    if step.pos_changed {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            HWND_TOPMOST,
+                            step.wx,
+                            step.cy,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOACTIVATE,
+                        );
+                    }
+                    if step.need_paint {
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                    if step.stop {
                         let _ = KillTimer(hwnd, TIMER_TRAY_ANIM);
                     }
                 }
@@ -2436,6 +2561,11 @@ unsafe extern "system" fn tray_wndproc(
                             if st.hovered != Some(next) {
                                 st.hovered = Some(next);
                                 tip_update = Some(st.hover_tooltip_cmd());
+                                if crate::system_info::animations_enabled() {
+                                    st.start_anim();
+                                } else {
+                                    st.snap_hover();
+                                }
                                 st.request_paint();
                             }
                         }
@@ -2525,6 +2655,11 @@ unsafe extern "system" fn tray_wndproc(
                             } else {
                                 tip_leave = true;
                             }
+                            if crate::system_info::animations_enabled() {
+                                st.start_anim();
+                            } else {
+                                st.snap_hover();
+                            }
                             st.request_paint();
                         }
                     }
@@ -2547,6 +2682,11 @@ unsafe extern "system" fn tray_wndproc(
                         st.tracking_mouse = false;
                         if st.dragging_idx.is_none() && st.hovered.is_some() {
                             st.hovered = None;
+                            if crate::system_info::animations_enabled() {
+                                st.start_anim();
+                            } else {
+                                st.snap_hover();
+                            }
                             st.request_paint();
                         }
                     }
@@ -2838,10 +2978,6 @@ unsafe extern "system" fn tray_wndproc(
                         terminate_tray_entry(entry.pid);
                         hide_tray_window(hwnd, false);
                     }
-                    TrayMenuAction::WinTraySettings => {
-                        hide_tray_window(hwnd, false);
-                        open_uri("ms-settings:taskbar");
-                    }
                 }
             }
             return LRESULT(0);
@@ -2995,6 +3131,12 @@ fn ensure_initialized(material: BackdropMaterial, glass_opacity: u8, dark: bool)
                 dip_w: 180.0,
                 dip_h: 100.0,
                 anim_start: Instant::now(),
+                last_anim_tick: Instant::now(),
+                anim_running: false,
+                hover_x: 0.0,
+                hover_y: 0.0,
+                hover_alpha: 0.0,
+                hover_init: false,
                 slide_px: 10,
                 last_deactivated: None,
             });
@@ -3169,7 +3311,6 @@ pub fn open_pinned_tray_menu(
         TrayMenuAction::TogglePinBar => toggle_pin_tray_on_bar(&entry.exe_path, owner_hwnd, msg),
         TrayMenuAction::CloseWindow => close_tray_entry_windows(entry.pid),
         TrayMenuAction::KillProcess => terminate_tray_entry(entry.pid),
-        TrayMenuAction::WinTraySettings => open_uri("ms-settings:taskbar"),
         _ => {}
     }
 }
@@ -3291,7 +3432,7 @@ pub fn toggle_system_tray(
             let gap = (10.0 * scale).round() as i32;
             let anim_on = crate::system_info::animations_enabled();
             let slide_px = if anim_on {
-                (10.0 * scale).round() as i32
+                (24.0 * scale).round() as i32
             } else {
                 0
             };
@@ -3303,6 +3444,10 @@ pub fn toggle_system_tray(
             st.win_y = y;
             st.slide_px = slide_px;
             st.anim_start = Instant::now();
+            st.last_anim_tick = Instant::now();
+            st.anim_running = slide_px > 0;
+            st.hover_alpha = 0.0;
+            st.hover_init = false;
             st.opening = true;
 
             Some((st.hwnd, x, y + slide_px, px_w, px_h))
