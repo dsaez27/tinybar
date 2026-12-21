@@ -104,7 +104,6 @@ const WM_MOUSEACTIVATE: u32 = 0x0021;
 const MA_NOACTIVATE: isize = 3;
 const WM_DPICHANGED: u32 = 0x02E0;
 const WM_DWMCOLORIZATIONCOLORCHANGED: u32 = 0x0320;
-const WM_APPBAR_CALLBACK: u32 = WM_APP + 1;
 const WM_REFRESH_WINDOWS: u32 = WM_APP + 2;
 const WM_TOGGLE_START: u32 = WM_APP + 3;
 const WM_CONFIG_UPDATED: u32 = WM_APP + 4;
@@ -190,7 +189,7 @@ fn apply_hover_ui_cmd(hwnd: HWND, cmd: HoverUiCmd) {
                 let _ = KillTimer(hwnd, TIMER_PEEK_ID);
             }
             if !preview::is_cursor_inside() {
-                preview::hide();
+                preview::hide_soon();
             }
             peek::end();
         }
@@ -269,7 +268,6 @@ struct AppState {
     press_x_dip: f32,
     dragging_app: Option<usize>,
     active_monitor: RECT,
-    status_ticks: u32,
     anim: BarAnimState,
     anim_running: bool,
     last_anim_tick: Instant,
@@ -419,7 +417,6 @@ impl AppState {
             tray::ensure_proxy_topmost();
         }
         self.sync_fullscreen_visibility();
-        self.status_ticks = self.status_ticks.wrapping_add(1);
         let prev_pinned_len = self.pinned_tray.len();
         let prev_pinned_hash = Self::tray_signature_hash(&self.pinned_tray);
         let tray_cnt = if self.cfg.modules.system_tray {
@@ -868,10 +865,6 @@ impl AppState {
     fn handle_menu_action(&mut self, action: MenuAction) -> Option<DeferredMenuOp> {
         match action {
             MenuAction::None => return None,
-            MenuAction::ToggleCompactWidth => {
-                self.cfg.compact_width = !self.cfg.compact_width;
-                self.relayout_and_reposition();
-            }
             MenuAction::PinOrUnpinApp(icon_key) => {
                 if let Some(app) = self.apps.iter().find(|a| a.icon_key == icon_key).cloned() {
                     if app.is_pinned {
@@ -1727,7 +1720,7 @@ unsafe extern "system" fn wndproc(
             let _ = KillTimer(hwnd, TIMER_PEEK_ID);
             peek::end();
             if !preview::is_cursor_inside() {
-                preview::hide();
+                preview::hide_soon();
             }
             STATE.with(|cell| {
                 if let Ok(mut b) = cell.try_borrow_mut() {
@@ -2151,18 +2144,6 @@ unsafe extern "system" fn wndproc(
             flush_bar_win32();
             return LRESULT(0);
         }
-        WM_APPBAR_CALLBACK => {
-            STATE.with(|cell| {
-                if let Ok(mut b) = cell.try_borrow_mut() {
-                    if let Some(st) = b.as_mut() {
-                        st.relayout_and_reposition();
-                        st.request_paint();
-                    }
-                }
-            });
-            flush_bar_win32();
-            return LRESULT(0);
-        }
         WM_SETTINGCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED | WM_DISPLAYCHANGE => {
             theme::invalidate_accent_cache();
             STATE.with(|cell| {
@@ -2291,7 +2272,7 @@ fn main() {
             hide_native_taskbar();
         }
 
-        let appbar = AppBarGuard::new(hwnd, WM_APPBAR_CALLBACK);
+        let appbar = AppBarGuard::new(hwnd);
         let Ok(renderer) = Renderer::new(hwnd, init_w as u32, init_h as u32, dpi) else {
             restore_native_taskbar();
             let _ = DestroyWindow(hwnd);
@@ -2351,7 +2332,6 @@ fn main() {
                 right: GetSystemMetrics(SM_CXSCREEN),
                 bottom: GetSystemMetrics(SM_CYSCREEN),
             },
-            status_ticks: 0,
             anim: BarAnimState::default(),
             anim_running: false,
             last_anim_tick: Instant::now(),
@@ -2393,8 +2373,10 @@ fn main() {
         if taskbar_native::is_native_hidden() {
             restore_native_taskbar();
         }
+        STATE.with(|c| {
+            c.borrow_mut().take();
+        });
         CoUninitialize();
-        std::process::exit(0);
     }
 }
 

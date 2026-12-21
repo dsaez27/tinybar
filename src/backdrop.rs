@@ -54,14 +54,10 @@ pub fn popup_backdrop_params(
     material: BackdropMaterial,
     glass_opacity: u8,
 ) -> (BackdropMaterial, u8) {
-    match material {
-        BackdropMaterial::Glass => match current_blur_level() {
-            BlurLevel::None => (BackdropMaterial::Glass, glass_opacity),
-            BlurLevel::Soft => (BackdropMaterial::Glass, glass_opacity),
-            BlurLevel::Strong => (BackdropMaterial::Acrylic, glass_opacity),
-        },
-        BackdropMaterial::Acrylic => (BackdropMaterial::Acrylic, glass_opacity),
-        other => (other, glass_opacity),
+    if material == BackdropMaterial::Glass && current_blur_level() == BlurLevel::Strong {
+        (BackdropMaterial::Acrylic, glass_opacity)
+    } else {
+        (material, glass_opacity)
     }
 }
 
@@ -326,19 +322,6 @@ pub fn apply_frosted_window_backdrop(hwnd: HWND, dark: bool) {
             DWMWA_SYSTEMBACKDROP_TYPE,
             &backdrop_type as *const DWM_SYSTEMBACKDROP_TYPE as *const c_void,
             size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
-        );
-    }
-}
-
-#[allow(dead_code)]
-pub fn disable_rounding(hwnd: HWND) {
-    unsafe {
-        let pref = DWMWCP_DONOTROUND;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            &pref as *const DWM_WINDOW_CORNER_PREFERENCE as *const c_void,
-            size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
         );
     }
 }

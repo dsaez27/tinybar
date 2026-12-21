@@ -213,9 +213,10 @@ pub fn extract_icon_from_path(path: &str) -> Option<IconRgba> {
 }
 
 /// Extracts the highest-resolution icon available for a running window:
-/// prefers `WM_GETICON(ICON_BIG)` for generic host EXEs (UWP `ApplicationFrameHost.exe`,
-/// Java/Python/Electron hosts) or when it provides a crisp >=32px icon, otherwise uses
-/// the high-res 48x48 Shell icon from `exe_path`.
+/// for regular desktop apps with a known `exe_path`, extracts the high-res 48x48
+/// Shell icon first (avoiding a 50ms cross-process `WM_GETICON` stall); for generic
+/// host EXEs (UWP `ApplicationFrameHost.exe`, Java/Python hosts) or empty/failed
+/// `exe_path`, queries `WM_GETICON(ICON_BIG)` / class icon and falls back to `exe_path`.
 pub fn extract_icon_for_window(hwnd: Option<HWND>, exe_path: &str) -> Option<IconRgba> {
     let lower_exe = exe_path.to_lowercase();
     let is_generic_host = lower_exe.ends_with("\\applicationframehost.exe")
@@ -223,6 +224,12 @@ pub fn extract_icon_for_window(hwnd: Option<HWND>, exe_path: &str) -> Option<Ico
         || lower_exe.ends_with("\\java.exe")
         || lower_exe.ends_with("\\pythonw.exe")
         || lower_exe.ends_with("\\python.exe");
+
+    if !is_generic_host && !exe_path.is_empty() {
+        if let Some(icon) = extract_icon_from_path(exe_path) {
+            return Some(icon);
+        }
+    }
 
     let hwnd_icon = hwnd.and_then(|h| unsafe {
         let mut hicon = HICON::default();
@@ -260,30 +267,15 @@ pub fn extract_icon_for_window(hwnd: Option<HWND>, exe_path: &str) -> Option<Ico
         }
     });
 
-    if is_generic_host {
-        if let Some(icon) = hwnd_icon {
-            return Some(icon);
-        }
-    } else if let Some(ref icon) = hwnd_icon {
-        if icon.width >= 32 && icon.height >= 32 {
-            // Prefer Shell 48x48 exe icon for regular desktop apps if available,
-            // unless exe_path is empty.
-            if !exe_path.is_empty() {
-                if let Some(shell_icon) = extract_icon_from_path(exe_path) {
-                    return Some(shell_icon);
-                }
-            }
-            return hwnd_icon;
-        }
+    if hwnd_icon.is_some() {
+        return hwnd_icon;
     }
 
-    if !exe_path.is_empty() {
-        if let Some(icon) = extract_icon_from_path(exe_path) {
-            return Some(icon);
-        }
+    if is_generic_host && !exe_path.is_empty() {
+        return extract_icon_from_path(exe_path);
     }
 
-    hwnd_icon
+    None
 }
 
 /// Converts an HICON into clean premultiplied BGRA pixels, properly handling both

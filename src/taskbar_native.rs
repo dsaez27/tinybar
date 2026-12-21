@@ -638,7 +638,7 @@ pub struct AppBarGuard {
 }
 
 impl AppBarGuard {
-    pub fn new(hwnd: HWND, _callback_msg: u32) -> Self {
+    pub fn new(hwnd: HWND) -> Self {
         Self {
             hwnd,
             last_reserve_h: -1,
@@ -794,6 +794,10 @@ impl Drop for AppBarGuard {
     }
 }
 
+fn utf16_eq_ascii(slice: &[u16], ascii: &str) -> bool {
+    slice.len() == ascii.len() && slice.iter().zip(ascii.bytes()).all(|(&u, b)| u == b as u16)
+}
+
 /// Immediately hides `hwnd` if it belongs to `StartMenuExperienceHost.exe`
 /// or `SearchHost.exe` while TinyBar is replacing the native Windows taskbar.
 pub fn dismiss_native_start_menu_hwnd(hwnd: HWND) -> bool {
@@ -802,6 +806,18 @@ pub fn dismiss_native_start_menu_hwnd(hwnd: HWND) -> bool {
     }
     unsafe {
         if !IsWindowVisible(hwnd).as_bool() {
+            return false;
+        }
+        let mut cls = [0u16; 64];
+        let clen = GetClassNameW(hwnd, &mut cls);
+        if clen <= 0 {
+            return false;
+        }
+        let clen = (clen as usize).min(cls.len());
+        if !(utf16_eq_ascii(&cls[..clen], "Windows.UI.Core.CoreWindow")
+            || utf16_eq_ascii(&cls[..clen], "XamlExplorerHostIslandWindow")
+            || utf16_eq_ascii(&cls[..clen], "ApplicationFrameWindow"))
+        {
             return false;
         }
         let mut pid = 0u32;

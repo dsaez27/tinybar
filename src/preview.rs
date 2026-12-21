@@ -780,6 +780,28 @@ pub fn show_windows(
     }
 }
 
+/// Arms a short grace timer (220 ms) before hiding the preview so the user can
+/// move the cursor smoothly across the gap from a taskbar icon into the thumbnail.
+pub fn hide_soon() {
+    let target: Option<HWND> = PREVIEW_STATE.with(|cell| {
+        if let Ok(b) = cell.try_borrow() {
+            if let Some(st) = b.as_ref() {
+                unsafe {
+                    if IsWindowVisible(st.hwnd).as_bool() {
+                        return Some(st.hwnd);
+                    }
+                }
+            }
+        }
+        None
+    });
+    if let Some(hwnd) = target {
+        unsafe {
+            SetTimer(hwnd, TIMER_PREVIEW_LEAVE, 220, None);
+        }
+    }
+}
+
 pub fn hide() {
     let mut hide_hwnd: Option<HWND> = None;
     PREVIEW_STATE.with(|cell| {
@@ -804,18 +826,6 @@ pub fn hide() {
         unsafe {
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
-        PREVIEW_STATE.with(|cell| {
-            if let Ok(mut b) = cell.try_borrow_mut() {
-                if let Some(st) = b.as_mut() {
-                    unsafe {
-                        let _ = st.rt.Resize(&D2D_SIZE_U {
-                            width: 1,
-                            height: 1,
-                        });
-                    }
-                }
-            }
-        });
     }
 }
 

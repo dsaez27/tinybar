@@ -16,7 +16,8 @@ use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, EOAC_NONE, RPC_C_AUTHN_LEVEL_CALL,
     RPC_C_IMP_LEVEL_IMPERSONATE,
 };
-use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+use windows::Win32::System::Power::{GetSystemPowerStatus, SetSuspendState, SYSTEM_POWER_STATUS};
+use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemDirectoryW};
 use windows::Win32::System::Wmi::{
     IWbemClassObject, IWbemLocator, IWbemServices, WbemLocator, WBEM_FLAG_FORWARD_ONLY,
@@ -24,16 +25,15 @@ use windows::Win32::System::Wmi::{
 };
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_A,
-    VK_D, VK_LWIN, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_N,
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_D,
+    VK_LWIN, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_N,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetTopWindow, GetWindow,
     GetWindowLongW, GetWindowRect, IsIconic, IsWindowVisible, PostMessageW, SystemParametersInfoW,
-    GWL_EXSTYLE, GW_HWNDNEXT, SC_TASKLIST, SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST,
-    SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_SYSCOMMAND, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    GWL_EXSTYLE, GW_HWNDNEXT, SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST, SW_SHOW,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -95,19 +95,6 @@ fn send_key_combo(keys: &[VIRTUAL_KEY]) {
     }
 }
 
-/// Opens the native Windows 11 Start Menu reliably via Shell_TrayWnd SC_TASKLIST
-/// (with VK_LWIN fallback).
-#[allow(dead_code)]
-pub fn open_start_menu() {
-    unsafe {
-        if let Some(tray) = crate::taskbar_native::find_explorer_tray_hwnd() {
-            let _ = PostMessageW(tray, WM_SYSCOMMAND, WPARAM(SC_TASKLIST as usize), LPARAM(0));
-            return;
-        }
-    }
-    send_key_combo(&[VK_LWIN]);
-}
-
 /// Opens the native Windows 11 Calendar & Notification Center (Win + N).
 pub fn open_calendar_center() {
     send_key_combo(&[VK_LWIN, VK_N]);
@@ -126,10 +113,33 @@ pub fn media_next() {
     send_key_combo(&[VK_MEDIA_NEXT_TRACK]);
 }
 
-/// Opens the native Windows 11 Quick Settings flyout (Win + A).
-#[allow(dead_code)]
-pub fn open_quick_settings() {
-    send_key_combo(&[VK_LWIN, VK_A]);
+pub fn lock_workstation() {
+    unsafe {
+        let _ = LockWorkStation();
+    }
+}
+
+pub fn sleep_system() {
+    unsafe {
+        let _ = SetSuspendState(false, false, false);
+    }
+}
+
+fn run_shutdown_cmd(arg: &str) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let _ = std::process::Command::new(system32_exe("shutdown.exe"))
+        .args([arg, "/t", "0"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
+}
+
+pub fn restart_system() {
+    run_shutdown_cmd("/r");
+}
+
+pub fn shutdown_system() {
+    run_shutdown_cmd("/s");
 }
 
 /// Locates the top-level desktop host window (`Progman` or the `WorkerW` that owns

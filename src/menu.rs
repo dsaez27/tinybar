@@ -25,19 +25,19 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{InvalidateRect, UpdateWindow, ValidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_RETURN,
-    VK_UP,
+    GetAsyncKeyState, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_DOWN, VK_END, VK_ESCAPE,
+    VK_HOME, VK_LBUTTON, VK_LWIN, VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_RETURN, VK_RWIN, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GetCursorPos, GetMessageW, GetWindowRect, IsWindow, IsWindowVisible, LoadCursorW, PostMessageW,
-    RegisterClassExW, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
-    UnhookWindowsHookEx, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, MSG, MSLLHOOKSTRUCT,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOW, WA_INACTIVE,
-    WH_MOUSE_LL, WM_ACTIVATE, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_NCACTIVATE, WM_NCLBUTTONDOWN, WM_NCRBUTTONDOWN,
-    WM_NULL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    RegisterClassExW, SetWindowPos, SetWindowsHookExW, ShowWindow, SystemParametersInfoW,
+    TranslateMessage, UnhookWindowsHookEx, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, MSG,
+    MSLLHOOKSTRUCT, SPI_GETACTIVEWINDOWTRACKING, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_SHOWWINDOW, SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WA_INACTIVE, WH_MOUSE_LL,
+    WM_ACTIVATE, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_NCACTIVATE, WM_NCLBUTTONDOWN, WM_NCRBUTTONDOWN, WM_NULL,
+    WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::backdrop;
@@ -59,8 +59,6 @@ static ACTIVE_MENU_HWND: AtomicIsize = AtomicIsize::new(0);
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum MenuAction {
     None,
-    #[allow(dead_code)]
-    ToggleCompactWidth,
     LaunchNewWindow(String),
     RunAsAdmin(String),
     OpenFileLocation(String),
@@ -595,15 +593,39 @@ unsafe extern "system" fn menu_wndproc(
         }
         WM_ACTIVATE => {
             if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
-                let should_close = MENU_STATE.with(|cell| {
+                let is_opening = MENU_STATE.with(|cell| {
                     cell.try_borrow()
                         .ok()
-                        .and_then(|b| b.as_ref().map(|s| !s.opening))
-                        .unwrap_or(true)
+                        .and_then(|b| b.as_ref().map(|s| s.opening))
+                        .unwrap_or(false)
                 });
-                if should_close {
-                    finish_menu(hwnd);
+                if is_opening {
+                    return LRESULT(0);
                 }
+                // Respect Windows ActiveWindowTracking (focus-follows-mouse): ignore hover-only
+                // deactivation when neither a mouse button nor a switcher key is held; real outside
+                // clicks are caught by `menu_mouse_hook_proc` (WH_MOUSE_LL).
+                let mut tracking_on: i32 = 0;
+                let hover_tracking = SystemParametersInfoW(
+                    SPI_GETACTIVEWINDOWTRACKING,
+                    0,
+                    Some(&mut tracking_on as *mut i32 as *mut c_void),
+                    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+                )
+                .is_ok()
+                    && tracking_on != 0;
+                if hover_tracking {
+                    let btn_down = (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0
+                        || (GetAsyncKeyState(VK_RBUTTON.0 as i32) as u16 & 0x8000) != 0
+                        || (GetAsyncKeyState(VK_MBUTTON.0 as i32) as u16 & 0x8000) != 0;
+                    let switcher_down = (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0
+                        || (GetAsyncKeyState(VK_LWIN.0 as i32) as u16 & 0x8000) != 0
+                        || (GetAsyncKeyState(VK_RWIN.0 as i32) as u16 & 0x8000) != 0;
+                    if !btn_down && !switcher_down {
+                        return LRESULT(0);
+                    }
+                }
+                finish_menu(hwnd);
             }
             return LRESULT(0);
         }

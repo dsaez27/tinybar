@@ -29,7 +29,10 @@ use windows::Win32::Graphics::DirectWrite::{
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{InvalidateRect, ValidateRect};
-use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+    COINIT_APARTMENTTHREADED,
+};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::ProcessStatus::EnumProcesses;
@@ -77,7 +80,12 @@ use crate::tooltip;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_DPICHANGED: u32 = 0x02E0;
+const WM_TRAY_READY: u32 = 0x8000 + 78;
 const NIN_SELECT: u32 = 0x0400; // WM_USER + 0
+
+static CACHED_TRAY_ENTRIES: Mutex<Vec<TrayEntry>> = Mutex::new(Vec::new());
+static PENDING_TRAY_ENTRIES: Mutex<Option<Vec<TrayEntry>>> = Mutex::new(None);
+static TRAY_SCAN_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 const TIMER_TRAY_ANIM: usize = 11;
 const TIMER_PROXY_SYNC: usize = 21;
 const TRAY_COLS: usize = 4;
@@ -1874,6 +1882,59 @@ impl TrayFlyoutState {
         (self.dpi / 96.0).max(1.0)
     }
 
+    /// Recomputes grid columns, DIP size, pixel size and resizes the Direct2D target only when needed.
+    /// Returns `(dpi_changed, size_changed)`.
+    fn sync_grid_geometry(&mut self, dpi: f32) -> (bool, bool) {
+        let count = self.entries.len();
+        let grid_cols = if count > 24 {
+            6
+        } else if count > 16 {
+            5
+        } else {
+            TRAY_COLS
+        };
+        self.cols = grid_cols;
+        let cols = if count == 0 { 1 } else { count.min(grid_cols) };
+        let rows = if count == 0 {
+            1
+        } else {
+            count.div_ceil(grid_cols)
+        };
+        let dip_w = if count == 0 {
+            210.0
+        } else {
+            cols as f32 * CELL_SZ + PAD * 2.0
+        };
+        let dip_h = if count == 0 {
+            52.0
+        } else {
+            rows as f32 * CELL_SZ + PAD * 2.0
+        };
+        let scale = dpi / 96.0;
+        let px_w = (dip_w * scale).round().max(1.0) as u32;
+        let px_h = (dip_h * scale).round().max(1.0) as u32;
+        let dpi_changed = (self.dpi - dpi).abs() > 0.1;
+        let size_changed = dpi_changed || self.px_w != px_w || self.px_h != px_h;
+
+        self.dpi = dpi;
+        self.dip_w = dip_w;
+        self.dip_h = dip_h;
+        self.px_w = px_w;
+        self.px_h = px_h;
+        unsafe {
+            if dpi_changed {
+                self.rt.SetDpi(dpi, dpi);
+            }
+            if size_changed {
+                let _ = self.rt.Resize(&D2D_SIZE_U {
+                    width: px_w,
+                    height: px_h,
+                });
+            }
+        }
+        (dpi_changed, size_changed)
+    }
+
     fn start_anim(&mut self) {
         if !crate::system_info::animations_enabled() {
             return;
@@ -2279,10 +2340,6 @@ unsafe fn hide_tray_window(hwnd: HWND, record_deactivate: bool) {
                 } else {
                     None
                 };
-                let _ = st.rt.Resize(&D2D_SIZE_U {
-                    width: 1,
-                    height: 1,
-                });
             }
         }
     });
@@ -2367,6 +2424,57 @@ unsafe extern "system" fn tray_wndproc(
             if let Some((x, y, w, h)) = pos_cmd {
                 let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
                 let _ = InvalidateRect(hwnd, None, false);
+            }
+            return LRESULT(0);
+        }
+        WM_TRAY_READY => {
+            if let Ok(mut g) = PENDING_TRAY_ENTRIES.lock() {
+                if let Some(entries) = g.take() {
+                    let mut resize_op: Option<(i32, i32, i32, i32)> = None;
+                    TRAY_STATE.with(|cell| {
+                        if let Ok(mut b) = cell.try_borrow_mut() {
+                            if let Some(st) = b.as_mut() {
+                                if !IsWindowVisible(st.hwnd).as_bool() || st.dragging_idx.is_some()
+                                {
+                                    return;
+                                }
+                                let unchanged = st.entries.len() == entries.len()
+                                    && st
+                                        .entries
+                                        .iter()
+                                        .zip(entries.iter())
+                                        .all(|(a, b)| a.exe_path == b.exe_path && a.pid == b.pid && a.name == b.name);
+                                if unchanged {
+                                    return;
+                                }
+                                let old_w = st.px_w as i32;
+                                let old_h = st.px_h as i32;
+                                st.entries = entries;
+                                let active_paths: HashSet<&str> =
+                                    st.entries.iter().map(|e| e.exe_path.as_str()).collect();
+                                st.bitmaps
+                                    .retain(|k, _| active_paths.contains(k.as_str()));
+                                st.hovered = st.hovered.filter(|&i| i < st.entries.len());
+                                let (_, size_changed) = st.sync_grid_geometry(st.dpi);
+                                if size_changed {
+                                    // Keep bottom-center anchored cleanly above the tray chevron
+                                    st.win_x += (old_w - st.px_w as i32) / 2;
+                                    st.win_y += old_h - st.px_h as i32;
+                                    resize_op = Some((
+                                        st.win_x,
+                                        st.win_y,
+                                        st.px_w as i32,
+                                        st.px_h as i32,
+                                    ));
+                                }
+                                st.request_paint();
+                            }
+                        }
+                    });
+                    if let Some((x, y, w, h)) = resize_op {
+                        let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+                    }
+                }
             }
             return LRESULT(0);
         }
@@ -3245,24 +3353,49 @@ pub fn collect_pinned_and_unpinned_count(
 ) -> (Vec<TrayEntry>, usize) {
     let mut all = collect_tray_entries_raw();
     sort_tray_entries(&mut all, tray_order);
+    if let Ok(mut g) = CACHED_TRAY_ENTRIES.lock() {
+        *g = all.clone();
+    }
     split_pinned_tray_entries(&all, pinned_tray)
 }
 
-#[allow(dead_code)]
-/// Returns the count of currently active unpinned background tray apps (used to auto-hide `^` when 0).
-pub fn count_active_tray_apps() -> usize {
-    let cfg = Config::load();
-    collect_pinned_and_unpinned_count(&cfg.pinned_tray, &cfg.tray_order).1
-}
-
-#[allow(dead_code)]
-/// Returns active tray apps that the user pinned directly onto the main taskbar.
-pub fn collect_pinned_tray_entries(pinned_tray: &[String]) -> Vec<TrayEntry> {
-    if pinned_tray.is_empty() {
-        return Vec::new();
+fn spawn_tray_refresh(hwnd: HWND) {
+    if TRAY_SCAN_IN_FLIGHT.swap(true, Ordering::AcqRel) {
+        return;
     }
-    let cfg = Config::load();
-    collect_pinned_and_unpinned_count(pinned_tray, &cfg.tray_order).0
+    let raw = hwnd.0 as isize;
+    std::thread::spawn(move || unsafe {
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let all = collect_tray_entries();
+        if let Ok(mut g) = CACHED_TRAY_ENTRIES.lock() {
+            *g = all.clone();
+        }
+        let pinned_lower: Vec<String> = Config::load()
+            .pinned_tray
+            .into_iter()
+            .map(|p| p.to_lowercase())
+            .collect();
+        let filtered: Vec<TrayEntry> = all
+            .into_iter()
+            .filter(|e| {
+                let el = e.exe_path.to_lowercase();
+                !pinned_lower.iter().any(|p| p == &el)
+            })
+            .collect();
+        if let Ok(mut g) = PENDING_TRAY_ENTRIES.lock() {
+            *g = Some(filtered);
+        }
+        let _ = PostMessageW(
+            HWND(raw as *mut std::ffi::c_void),
+            WM_TRAY_READY,
+            WPARAM(0),
+            LPARAM(0),
+        );
+        if hr.is_ok() {
+            CoUninitialize();
+        }
+        TRAY_SCAN_IN_FLIGHT.store(false, Ordering::Release);
+    });
 }
 
 pub fn activate_tray_entry_pub(owner_hwnd: HWND, entry: &TrayEntry, icon_rect: Option<RECT>) {
@@ -3357,13 +3490,18 @@ pub fn toggle_system_tray(
                 .into_iter()
                 .map(|p| p.to_lowercase())
                 .collect();
-            st.entries = collect_tray_entries()
-                .into_iter()
-                .filter(|e| {
-                    let el = e.exe_path.to_lowercase();
-                    !pinned_lower.iter().any(|p| p == &el)
-                })
-                .collect();
+            if let Ok(cached) = CACHED_TRAY_ENTRIES.lock() {
+                if !cached.is_empty() {
+                    st.entries = cached
+                        .iter()
+                        .filter(|e| {
+                            let el = e.exe_path.to_lowercase();
+                            !pinned_lower.iter().any(|p| p == &el)
+                        })
+                        .cloned()
+                        .collect();
+                }
+            }
             // Prune stale bitmaps for apps that exited
             let active_paths: HashSet<&str> =
                 st.entries.iter().map(|e| e.exe_path.as_str()).collect();
@@ -3374,59 +3512,22 @@ pub fn toggle_system_tray(
             st.dragging_idx = None;
             st.tracking_mouse = false;
             st.menu_open = false;
+            let theme_changed =
+                st.material != material || st.dark != dark || st.glass_opacity != glass_opacity;
             st.material = material;
             st.accent = accent;
             st.glass_opacity = glass_opacity;
             st.dark = dark;
 
-            let count = st.entries.len();
-            let grid_cols = if count > 24 {
-                6
-            } else if count > 16 {
-                5
-            } else {
-                TRAY_COLS
-            };
-            st.cols = grid_cols;
-            let cols = if count == 0 {
-                1
-            } else {
-                count.min(grid_cols)
-            };
-            let rows = if count == 0 {
-                1
-            } else {
-                count.div_ceil(grid_cols)
-            };
-
-            let dip_w = if count == 0 {
-                210.0
-            } else {
-                cols as f32 * CELL_SZ + PAD * 2.0
-            };
-            let dip_h = if count == 0 {
-                52.0
-            } else {
-                rows as f32 * CELL_SZ + PAD * 2.0
-            };
-
             let dpi = taskbar_native::monitor_dpi_at(anchor_x, bar_top_y);
             let scale = dpi / 96.0;
-            let px_w = (dip_w * scale).round() as i32;
-            let px_h = (dip_h * scale).round() as i32;
+            st.sync_grid_geometry(dpi);
+            let px_w = st.px_w as i32;
+            let px_h = st.px_h as i32;
 
-            st.dpi = dpi;
-            st.dip_w = dip_w;
-            st.dip_h = dip_h;
-            st.px_w = px_w.max(1) as u32;
-            st.px_h = px_h.max(1) as u32;
-            st.rt.SetDpi(dpi, dpi);
-            let _ = st.rt.Resize(&D2D_SIZE_U {
-                width: px_w as u32,
-                height: px_h as u32,
-            });
-
-            backdrop::apply_backdrop(st.hwnd, material, BarMode::Floating, dark, glass_opacity);
+            if theme_changed {
+                backdrop::apply_backdrop(st.hwnd, material, BarMode::Floating, dark, glass_opacity);
+            }
 
             let mon = taskbar_native::monitor_rect_at(anchor_x, bar_top_y);
             let gap = (10.0 * scale).round() as i32;
@@ -3477,6 +3578,7 @@ pub fn toggle_system_tray(
                 SetTimer(hwnd, TIMER_TRAY_ANIM, 16, None);
             }
             let _ = InvalidateRect(hwnd, None, false);
+            spawn_tray_refresh(hwnd);
         }
     }
 }

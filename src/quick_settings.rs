@@ -85,10 +85,7 @@ enum QsPage {
     Bluetooth,
     Power,
     PowerMenu,
-    Airplane,
     Accessibility,
-    #[allow(dead_code)]
-    NightLight,
     Audio,
 }
 
@@ -100,9 +97,7 @@ impl QsPage {
             Self::Bluetooth => "Bluetooth",
             Self::Power => "Ahorro de energía",
             Self::PowerMenu => "Encendido",
-            Self::Airplane => "Modo avión",
             Self::Accessibility => "Accesibilidad",
-            Self::NightLight => "Luz nocturna",
             Self::Audio => "Salida de sonido",
         }
     }
@@ -114,9 +109,7 @@ impl QsPage {
             Self::Bluetooth => "ms-settings:bluetooth",
             Self::Power => "ms-settings:batterysaver",
             Self::PowerMenu => "ms-settings:powersleep",
-            Self::Airplane => "ms-settings:network-airplanemode",
             Self::Accessibility => "ms-settings:easeofaccess",
-            Self::NightLight => "ms-settings:nightlight",
             Self::Audio => "ms-settings:sound",
         }
     }
@@ -127,9 +120,7 @@ impl QsPage {
             Self::Bluetooth => "Más opciones de Bluetooth",
             Self::Power => "Más opciones de energía",
             Self::PowerMenu => "Más opciones de inicio/apagado",
-            Self::Airplane => "Abrir configuración de Modo avión",
             Self::Accessibility => "Más opciones de accesibilidad",
-            Self::NightLight => "Abrir configuración de Luz nocturna",
             Self::Audio => "Más opciones de sonido",
             Self::Main => "",
         }
@@ -273,7 +264,6 @@ struct QsState {
     power_plans: Vec<PowerPlan>,
     power_plan_name: String,
     power_saver_on: bool,
-    pending_power: Option<u8>,
     night_light_on: bool,
     airplane_on: bool,
     access_states: [bool; 6],
@@ -1330,12 +1320,11 @@ impl QsState {
                         );
                     }
                     QsPage::PowerMenu => {
-                        let options: [(u8, &str, &str, &str, &str); 3] = [
+                        let options: [(u8, &str, &str, &str); 3] = [
                             (
                                 0,
                                 "\u{E708}",
                                 "Suspender",
-                                "Poner el equipo en suspensión",
                                 "Poner el equipo en suspensión",
                             ),
                             (
@@ -1343,19 +1332,17 @@ impl QsState {
                                 "\u{E777}",
                                 "Reiniciar",
                                 "Cerrar apps y reiniciar Windows",
-                                "Pulsa de nuevo para confirmar reinicio",
                             ),
                             (
                                 2,
                                 "\u{E7E8}",
                                 "Apagar",
                                 "Apagar el equipo de forma segura",
-                                "Pulsa de nuevo para confirmar apagado",
                             ),
                         ];
                         let row_h = 62.0_f32;
                         let mut ry = list_top + 8.0;
-                        for (idx, glyph, title, sub_idle, sub_confirm) in options {
+                        for (idx, glyph, title, sub_idle) in options {
                             let rr = D2D_RECT_F {
                                 left: PAD,
                                 top: ry,
@@ -1365,9 +1352,8 @@ impl QsState {
                             let hit = QsHit::PowerMenuItem(idx);
                             self.zones.push((rr, hit));
                             let rrr = D2D1_ROUNDED_RECT { rect: rr, radiusX: 14.0, radiusY: 14.0 };
-                            let pending = self.pending_power == Some(idx);
                             let is_hov = self.hovered == Some(hit);
-                            let card_col_b = if pending && idx == 2 {
+                            let card_col_b = if is_hov && idx == 2 {
                                 self.rt.CreateSolidColorBrush(&pal.danger_hover, None).ok()
                             } else {
                                 None
@@ -1377,15 +1363,10 @@ impl QsState {
                             } else {
                                 self.rt.FillRoundedRectangle(
                                     &rrr,
-                                    if is_hov || pending { &hover_b } else { &card_b },
+                                    if is_hov { &hover_b } else { &card_b },
                                 );
                             }
-                            self.rt.DrawRoundedRectangle(
-                                &rrr,
-                                if pending { &accent_b } else { &border_b },
-                                if pending { 1.3 } else { 1.0 },
-                                None,
-                            );
+                            self.rt.DrawRoundedRectangle(&rrr, &border_b, 1.0, None);
 
                             let badge_r = D2D_RECT_F {
                                 left: rr.left + 10.0,
@@ -1398,17 +1379,8 @@ impl QsState {
                                 radiusX: 18.0,
                                 radiusY: 18.0,
                             };
-                            self.rt.FillRoundedRectangle(
-                                &badge_rr,
-                                if pending { &accent_b } else { &footer_b },
-                            );
-                            draw_text(
-                                &self.rt,
-                                &self.icon_fmt,
-                                glyph,
-                                badge_r,
-                                if pending { &accent_fg_b } else { &fg_b },
-                            );
+                            self.rt.FillRoundedRectangle(&badge_rr, &footer_b);
+                            draw_text(&self.rt, &self.icon_fmt, glyph, badge_r, &fg_b);
                             draw_text(
                                 &self.rt,
                                 &self.list_title_fmt,
@@ -1424,36 +1396,17 @@ impl QsState {
                             draw_text(
                                 &self.rt,
                                 &self.sub_fmt,
-                                if pending { sub_confirm } else { sub_idle },
+                                sub_idle,
                                 D2D_RECT_F {
                                     left: rr.left + 58.0,
                                     top: rr.top + 27.0,
                                     right: rr.right - 14.0,
                                     bottom: rr.bottom - 7.0,
                                 },
-                                if pending { &accent_b } else { &muted_b },
+                                &muted_b,
                             );
                             ry += row_h;
                         }
-                    }
-                    QsPage::Airplane | QsPage::NightLight => {
-                        let desc = if self.page == QsPage::Airplane {
-                            "Desactiva Wi-Fi, Bluetooth y datos móviles. Windows protege el estado de Modo avión en Configuración."
-                        } else {
-                            "Reduce la luz azul de la pantalla por la noche para descansar la vista."
-                        };
-                        draw_text(
-                            &self.rt,
-                            &self.sub_fmt,
-                            desc,
-                            D2D_RECT_F {
-                                left: PAD + 2.0,
-                                top: list_top + 14.0,
-                                right: w - PAD - 2.0,
-                                bottom: list_top + 78.0,
-                            },
-                            &muted_b,
-                        );
                     }
                     QsPage::Main => {}
                 }
@@ -2472,7 +2425,6 @@ unsafe extern "system" fn qs_wndproc(
                                 st.scroll_idx = 0;
                                 st.hovered = None;
                                 st.focus_idx = None;
-                                st.pending_power = None;
                                 st.page_anim_x = if system_info::animations_enabled() { -72.0 } else { 0.0 };
                                 st.start_anim();
                                 st.request_paint();
@@ -3196,7 +3148,6 @@ unsafe fn dispatch_qs_action(
                                 qs_backend::zeroize_string(&mut st.wifi_pw_text);
                                 st.wifi_status = None;
                                 st.bt_status = None;
-                                st.pending_power = None;
                                 match page {
                                     QsPage::Wifi => st.wifi_loading = true,
                                     QsPage::Bluetooth => st.bt_loading = true,
@@ -3437,36 +3388,12 @@ unsafe fn dispatch_qs_action(
                     }
                 }
                 QsAction::RunPowerMenu(idx) => {
-                    use std::os::windows::process::CommandExt;
-                    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                    if idx == 0 {
-                        hide();
-                        let _ = std::process::Command::new(system_info::system32_exe("rundll32.exe"))
-                            .args(["powrprof.dll,SetSuspendState", "0,1,0"])
-                            .creation_flags(CREATE_NO_WINDOW)
-                            .spawn();
-                    } else if matches!(idx, 1 | 2) {
-                        let confirmed = QS_STATE.with(|cell| {
-                            if let Ok(mut b) = cell.try_borrow_mut() {
-                                if let Some(st) = b.as_mut() {
-                                    if st.pending_power == Some(idx) {
-                                        st.pending_power = None;
-                                        return true;
-                                    }
-                                    st.pending_power = Some(idx);
-                                    st.request_paint();
-                                }
-                            }
-                            false
-                        });
-                        if confirmed {
-                            hide();
-                            let flag = if idx == 1 { "/r" } else { "/s" };
-                            let _ = std::process::Command::new(system_info::system32_exe("shutdown.exe"))
-                                .args([flag, "/t", "0"])
-                                .creation_flags(CREATE_NO_WINDOW)
-                                .spawn();
-                        }
+                    hide();
+                    match idx {
+                        0 => crate::system_info::sleep_system(),
+                        1 => crate::system_info::restart_system(),
+                        2 => crate::system_info::shutdown_system(),
+                        _ => {}
                     }
                 }
                 QsAction::RunAccessItem(idx) => {
@@ -3732,7 +3659,6 @@ fn ensure_init(
                 power_plans: Vec::new(),
                 power_plan_name: "Equilibrado".to_string(),
                 power_saver_on: false,
-                pending_power: None,
                 night_light_on: false,
                 airplane_on: false,
                 access_states: [false; 6],
@@ -4013,7 +3939,6 @@ pub fn toggle(
                     st.bt_count = st.bt_devices.iter().filter(|d| d.authenticated).count();
                     st.bt_connected = st.bt_devices.iter().filter(|d| d.connected).count();
                     st.bt_status = None;
-                    st.pending_power = None;
                     st.page_anim_x = 0.0;
                     st.tile_anim = st.tile_targets();
                     st.vol_anim = if st.vol.muted { 0.0 } else { st.vol.percent as f32 };

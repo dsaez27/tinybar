@@ -832,7 +832,7 @@ impl Renderer {
         if let Some(bmp) = self.bitmap_cache.get(&app.icon_key) {
             return Some(bmp.clone());
         }
-        let rgba = get_or_extract_icon(&mut self.icon_pixels, app)?.clone();
+        let rgba = get_or_extract_icon(&mut self.icon_pixels, app)?;
         let bmp = rgba.to_d2d_bitmap(&self.rt)?;
         self.bitmap_cache.insert(app.icon_key.clone(), bmp.clone());
         Some(bmp)
@@ -846,9 +846,27 @@ unsafe fn draw_text(
     rect: D2D_RECT_F,
     brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
 ) {
-    let wide: Vec<u16> = text.encode_utf16().collect();
+    let mut buf = [0u16; 64];
+    let mut len = 0usize;
+    let mut overflow = false;
+    for u in text.encode_utf16() {
+        if len < buf.len() {
+            buf[len] = u;
+            len += 1;
+        } else {
+            overflow = true;
+            break;
+        }
+    }
+    let wide_storage;
+    let wide: &[u16] = if overflow {
+        wide_storage = text.encode_utf16().collect::<Vec<u16>>();
+        &wide_storage
+    } else {
+        &buf[..len]
+    };
     rt.DrawText(
-        &wide,
+        wide,
         fmt,
         &rect,
         brush,

@@ -40,8 +40,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::backdrop;
 use crate::config::{
-    is_startup_enabled, set_startup_enabled, AccentPreset, BackdropMaterial, BarMode, BlurLevel,
-    Config, PalettePosition,
+    is_shell_replacement_enabled, is_startup_enabled, set_shell_replacement_enabled,
+    set_startup_enabled, AccentPreset, BackdropMaterial, BarMode, BlurLevel, Config,
+    PalettePosition,
 };
 use crate::system_info::open_uri;
 use crate::taskbar_native;
@@ -97,11 +98,13 @@ enum Action {
     CloseWin,
     SelectTab(Tab),
     ToggleStartup,
+    ToggleShellReplacement,
     ToggleReplaceTaskbar,
     ToggleClock24h,
     ToggleDesktopPeek,
     OpenConfigFile,
     ResetDefaults,
+    RestoreExplorer,
     QuitApp,
     ToggleDropdown(DropdownId),
     SetMaterial(BackdropMaterial),
@@ -134,6 +137,7 @@ struct SettingsState {
     cfg: Config,
     dark: bool,
     startup: bool,
+    shell_replace: bool,
     tab: Tab,
     scroll_y: f32,
     target_scroll_y: f32,
@@ -169,6 +173,7 @@ struct SettingsState {
 enum DeferredSettingsOp {
     Hide(HWND),
     OpenUri(String),
+    RestoreExplorer,
     Quit(HWND),
 }
 
@@ -319,6 +324,12 @@ impl SettingsState {
                 self.request_paint();
                 return None;
             }
+            Action::ToggleShellReplacement => {
+                self.shell_replace = !self.shell_replace;
+                set_shell_replacement_enabled(self.shell_replace);
+                self.request_paint();
+                return None;
+            }
             Action::ToggleReplaceTaskbar => {
                 self.cfg.replace_native_taskbar = !self.cfg.replace_native_taskbar;
             }
@@ -349,6 +360,15 @@ impl SettingsState {
                 self.notify_owner_raw();
                 self.request_paint();
                 return None;
+            }
+            Action::RestoreExplorer => {
+                self.shell_replace = false;
+                set_shell_replacement_enabled(false);
+                self.cfg.replace_native_taskbar = false;
+                let _ = self.cfg.save();
+                self.notify_owner_raw();
+                self.request_paint();
+                return Some(DeferredSettingsOp::RestoreExplorer);
             }
             Action::QuitApp => {
                 if !self.confirm_quit {
@@ -743,6 +763,13 @@ impl SettingsState {
                             Action::ToggleStartup,
                         ),
                         (
+                            "\u{E756}", // CommandPrompt / Shell
+                            "Reemplazar Shell de Windows (sin Explorer)",
+                            "Arranca TinyBar antes que Explorer al iniciar sesión (HKCU Winlogon\\Shell)",
+                            self.shell_replace,
+                            Action::ToggleShellReplacement,
+                        ),
+                        (
                             "\u{E7F4}",
                             "Reemplazar barra de tareas de Windows",
                             "Oculta la barra nativa mientras TinyBar está activo",
@@ -904,6 +931,14 @@ impl SettingsState {
                             reset_sub,
                             reset_lbl,
                             Action::ResetDefaults,
+                            false,
+                        ),
+                        (
+                            "\u{E838}", // FolderOpen / Explorer
+                            "Restaurar Explorer de Windows",
+                            "Quita TinyBar como Shell del sistema e inicia explorer.exe",
+                            "Restaurar",
+                            Action::RestoreExplorer,
                             false,
                         ),
                         (
@@ -2787,6 +2822,13 @@ unsafe fn execute_deferred_settings_op(op: DeferredSettingsOp) {
         DeferredSettingsOp::OpenUri(uri) => {
             open_uri(&uri);
         }
+        DeferredSettingsOp::RestoreExplorer => {
+            taskbar_native::restore_native_taskbar();
+            let explorer = std::env::var("WINDIR")
+                .map(|w| std::path::PathBuf::from(w).join("explorer.exe"))
+                .unwrap_or_else(|_| std::path::PathBuf::from("explorer.exe"));
+            let _ = std::process::Command::new(explorer).spawn();
+        }
         DeferredSettingsOp::Quit(owner) => {
             if !owner.is_invalid() {
                 let _ = PostMessageW(owner, WM_CLOSE, WPARAM(0), LPARAM(0));
@@ -2988,6 +3030,7 @@ fn ensure_init(owner_hwnd: HWND, notify_msg: u32, cfg: &Config, dark: bool) {
                 cfg: cfg.clone(),
                 dark,
                 startup: is_startup_enabled(),
+                shell_replace: is_shell_replacement_enabled(),
                 tab: Tab::General,
                 scroll_y: 0.0,
                 target_scroll_y: 0.0,
@@ -3042,6 +3085,7 @@ pub fn open(owner_hwnd: HWND, notify_msg: u32, cfg: &Config, dark: bool) {
         st.dragging_settings_opacity = false;
         st.stop_scroll_anim();
         st.startup = is_startup_enabled();
+        st.shell_replace = is_shell_replacement_enabled();
         unsafe {
             let dpi = (GetDpiForWindow(st.hwnd) as f32).max(96.0);
             let scale = dpi / 96.0;

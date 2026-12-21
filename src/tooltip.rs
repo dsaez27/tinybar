@@ -20,18 +20,14 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXT_METRICS,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, InvalidateRect, MonitorFromPoint, ValidateRect, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST,
-};
+use windows::Win32::Graphics::Gdi::{InvalidateRect, ValidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetSystemMetrics, GetWindowRect,
-    IsWindowVisible, KillTimer, RegisterClassExW, SetTimer, SetWindowPos, ShowWindow, CS_HREDRAW,
-    CS_VREDRAW, HWND_TOPMOST, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE,
-    WM_ERASEBKGND, WM_PAINT, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowRect, IsWindowVisible,
+    KillTimer, RegisterClassExW, SetTimer, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW,
+    HWND_TOPMOST, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, WM_ERASEBKGND, WM_PAINT, WM_TIMER,
+    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::backdrop;
@@ -380,6 +376,11 @@ pub fn show(
             let px_w = (dip_w * scale).round() as i32;
             let px_h = (TIP_H_DIP * scale).round() as i32;
 
+            let new_px_w = px_w.max(1) as u32;
+            let new_px_h = px_h.max(1) as u32;
+            let dpi_changed = (st.dpi - dpi).abs() > 0.1;
+            let size_changed = dpi_changed || st.px_w != new_px_w || st.px_h != new_px_h;
+
             let cur_blur = backdrop::current_blur_level();
             let theme_changed = st.material != material
                 || st.blur_level != cur_blur
@@ -387,8 +388,8 @@ pub fn show(
                 || st.glass_opacity != glass_opacity;
             st.dpi = dpi;
             st.dip_w = dip_w;
-            st.px_w = px_w.max(1) as u32;
-            st.px_h = px_h.max(1) as u32;
+            st.px_w = new_px_w;
+            st.px_h = new_px_h;
             st.text = clean;
             st.material = material;
             st.blur_level = cur_blur;
@@ -399,38 +400,18 @@ pub fn show(
                 backdrop::apply_popup_backdrop(st.hwnd, material, BarMode::Edge, dark, glass_opacity);
             }
 
-            st.rt.SetDpi(dpi, dpi);
-            let _ = st.rt.Resize(&D2D_SIZE_U {
-                width: px_w as u32,
-                height: px_h as u32,
-            });
+            if dpi_changed {
+                st.rt.SetDpi(dpi, dpi);
+            }
+            if size_changed {
+                let _ = st.rt.Resize(&D2D_SIZE_U {
+                    width: new_px_w,
+                    height: new_px_h,
+                });
+            }
 
-            let mon = MonitorFromPoint(
-                POINT {
-                    x: anchor_x_px,
-                    y: bar_top_y_px,
-                },
-                MONITOR_DEFAULTTONEAREST,
-            );
-            let mut mi = MONITORINFO {
-                cbSize: size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            let (ml, mt, mr, mb) = if !mon.0.is_null() && GetMonitorInfoW(mon, &mut mi).as_bool() {
-                (
-                    mi.rcMonitor.left,
-                    mi.rcMonitor.top,
-                    mi.rcMonitor.right,
-                    mi.rcMonitor.bottom,
-                )
-            } else {
-                (
-                    0,
-                    0,
-                    GetSystemMetrics(SM_CXSCREEN),
-                    GetSystemMetrics(SM_CYSCREEN),
-                )
-            };
+            let mon_rc = crate::taskbar_native::monitor_rect_at(anchor_x_px, bar_top_y_px);
+            let (ml, mt, mr, mb) = (mon_rc.left, mon_rc.top, mon_rc.right, mon_rc.bottom);
             let gap = (8.0 * scale).round() as i32;
             let margin = (8.0 * scale).round() as i32;
             let x = (anchor_x_px - px_w / 2).clamp(ml + margin, (mr - px_w - margin).max(ml + margin));

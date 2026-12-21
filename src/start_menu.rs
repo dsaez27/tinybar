@@ -818,7 +818,6 @@ struct StartMenuState {
     query: String,
     scroll_row: usize,
     keyboard_nav: bool,
-    pending_power: Option<FooterBtn>,
     status: Option<String>,
     hovered: Option<HitTarget>,
     pressed: Option<HitTarget>,
@@ -1675,34 +1674,12 @@ fn open_containing_folder(entry: &StartEntry) {
 }
 
 fn run_power_action(btn: FooterBtn) {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     match btn {
         FooterBtn::Settings => crate::request_open_settings(),
-        FooterBtn::Lock => {
-            let _ = std::process::Command::new(crate::system_info::system32_exe("rundll32.exe"))
-                .args(["user32.dll,LockWorkStation"])
-                .creation_flags(CREATE_NO_WINDOW)
-                .spawn();
-        }
-        FooterBtn::Sleep => {
-            let _ = std::process::Command::new(crate::system_info::system32_exe("rundll32.exe"))
-                .args(["powrprof.dll,SetSuspendState", "0,1,0"])
-                .creation_flags(CREATE_NO_WINDOW)
-                .spawn();
-        }
-        FooterBtn::Restart => {
-            let _ = std::process::Command::new(crate::system_info::system32_exe("shutdown.exe"))
-                .args(["/r", "/t", "0"])
-                .creation_flags(CREATE_NO_WINDOW)
-                .spawn();
-        }
-        FooterBtn::Shutdown => {
-            let _ = std::process::Command::new(crate::system_info::system32_exe("shutdown.exe"))
-                .args(["/s", "/t", "0"])
-                .creation_flags(CREATE_NO_WINDOW)
-                .spawn();
-        }
+        FooterBtn::Lock => crate::system_info::lock_workstation(),
+        FooterBtn::Sleep => crate::system_info::sleep_system(),
+        FooterBtn::Restart => crate::system_info::restart_system(),
+        FooterBtn::Shutdown => crate::system_info::shutdown_system(),
     }
 }
 
@@ -1935,7 +1912,6 @@ impl StartMenuState {
         let prev_scroll = self.scroll_row;
         self.selected_idx = next as usize;
         self.keyboard_nav = true;
-        self.pending_power = None;
         self.status = None;
         self.ensure_selected_visible();
         if self.scroll_row != prev_scroll || !crate::system_info::animations_enabled() {
@@ -2488,18 +2464,7 @@ impl StartMenuState {
         self.status = None;
         match item.kind {
             ItemKind::Calc(ref result) => (true, DeferredStartOp::CopyText(result.clone())),
-            ItemKind::Command(btn) => {
-                if btn.destructive() && self.pending_power != Some(btn) {
-                    self.pending_power = Some(btn);
-                    self.status = Some(format!(
-                        "Pulsa Enter de nuevo para confirmar: {}",
-                        btn.label()
-                    ));
-                    return (false, DeferredStartOp::None);
-                }
-                self.pending_power = None;
-                (true, DeferredStartOp::PowerAction(btn))
-            }
+            ItemKind::Command(btn) => (true, DeferredStartOp::PowerAction(btn)),
             ItemKind::Quick(qkind, _) => match qkind {
                 QuickActionKind::OpenUri(uri) => (true, DeferredStartOp::OpenUri(uri.to_string())),
                 QuickActionKind::ToggleMute => {
@@ -3557,12 +3522,10 @@ impl StartMenuState {
                 status.clone()
             } else if self.actions_open {
                 "Enter ejecutar acción · Esc volver".to_string()
-            } else if self.pending_power.is_some() {
-                "Enter de nuevo para confirmar".to_string()
             } else {
                 "↑↓ navegar · Alt+Enter admin · Tab acciones".to_string()
             };
-            let center_brush = if self.status.is_some() || self.pending_power.is_some() {
+            let center_brush = if self.status.is_some() {
                 &accent_brush
             } else {
                 &muted_brush
@@ -3587,14 +3550,13 @@ impl StartMenuState {
 
             for (btn, r) in self.footer_buttons() {
                 let is_hov = self.hovered == Some(HitTarget::Footer(btn));
-                let is_pending = self.pending_power == Some(btn);
-                if is_hov || is_pending {
+                if is_hov {
                     let rr = D2D1_ROUNDED_RECT {
                         rect: r,
                         radiusX: crate::theme::RADIUS_SM + 2.0,
                         radiusY: crate::theme::RADIUS_SM + 2.0,
                     };
-                    let b = if btn.destructive() || is_pending {
+                    let b = if btn.destructive() {
                         &danger_brush
                     } else {
                         &hover_brush
@@ -4212,7 +4174,6 @@ unsafe extern "system" fn start_wndproc(
                                 {
                                     if st.selected_idx != idx {
                                         st.set_selected(idx);
-                                        st.pending_power = None;
                                         st.status = None;
                                     }
                                     if st.actions_open {
@@ -4369,7 +4330,6 @@ unsafe extern "system" fn start_wndproc(
                         if in_top_chrome || in_search_margins || in_empty_footer {
                             st.pressed = None;
                             st.close_actions();
-                            st.pending_power = None;
                             st.status = None;
                             let mut cur = POINT::default();
                             let _ = GetCursorPos(&mut cur);
@@ -4414,42 +4374,28 @@ unsafe extern "system" fn start_wndproc(
                             }
                             match released {
                                 Some(HitTarget::SectionHeader(row_idx)) => {
-                                    st.pending_power = None;
                                     st.status = None;
                                     st.toggle_section(row_idx);
                                 }
                                 Some(HitTarget::PaletteItem(idx)) => {
                                     st.set_selected(idx);
-                                    st.pending_power = None;
                                     st.status = None;
                                     launch = Some(idx);
                                 }
                                 Some(HitTarget::PinItem(idx)) => {
                                     st.set_selected(idx);
-                                    st.pending_power = None;
                                     st.toggle_pin_item(idx);
                                 }
                                 Some(HitTarget::Action(idx)) => {
                                     run_action_idx = Some(idx);
                                 }
                                 Some(HitTarget::Footer(btn)) => {
-                                    if btn.destructive() && st.pending_power != Some(btn) {
-                                        st.pending_power = Some(btn);
-                                        st.status = Some(format!(
-                                            "Pulsa de nuevo para confirmar: {}",
-                                            btn.label()
-                                        ));
-                                        st.request_paint();
-                                    } else {
-                                        st.pending_power = None;
-                                        st.status = None;
-                                        footer_act = Some(btn);
-                                    }
+                                    st.status = None;
+                                    footer_act = Some(btn);
                                 }
                                 None => {
-                                    if st.actions_open || st.pending_power.is_some() {
+                                    if st.actions_open {
                                         st.close_actions();
-                                        st.pending_power = None;
                                         st.status = None;
                                         st.request_paint();
                                     }
@@ -4560,7 +4506,6 @@ unsafe extern "system" fn start_wndproc(
             if is_repeat && (vk == VK_RETURN.0 || vk == VK_TAB.0 || vk == VK_ESCAPE.0) {
                 return LRESULT(0);
             }
-            let mut exec_power: Option<FooterBtn> = None;
             let mut close_now = false;
             let mut activate_selected = false;
             let mut activate_admin = false;
@@ -4571,10 +4516,6 @@ unsafe extern "system" fn start_wndproc(
                         if vk == VK_ESCAPE.0 {
                             if st.actions_open {
                                 st.close_actions();
-                                st.request_paint();
-                            } else if st.pending_power.is_some() {
-                                st.pending_power = None;
-                                st.status = None;
                                 st.request_paint();
                             } else if !st.query.is_empty() {
                                 st.query.clear();
@@ -4627,9 +4568,6 @@ unsafe extern "system" fn start_wndproc(
                             if ctrl_down {
                                 st.open_actions();
                                 st.request_paint();
-                            } else if st.pending_power.is_some() {
-                                exec_power = st.pending_power.take();
-                                st.status = None;
                             } else if !st.items.is_empty() {
                                 activate_selected = true;
                                 activate_admin = false;
@@ -4640,7 +4578,6 @@ unsafe extern "system" fn start_wndproc(
                                 }
                             }
                         } else if vk == VK_BACK.0 {
-                            st.pending_power = None;
                             st.status = None;
                             if st.actions_open {
                                 st.close_actions();
@@ -4670,7 +4607,6 @@ unsafe extern "system" fn start_wndproc(
                             // Ctrl+V: paste clipboard text into search bar
                             if !st.actions_open {
                                 if let Some(clip) = read_from_clipboard() {
-                                    st.pending_power = None;
                                     st.status = None;
                                     let avail = 120usize.saturating_sub(st.query.chars().count());
                                     st.query.extend(clip.chars().take(avail));
@@ -4682,7 +4618,6 @@ unsafe extern "system" fn start_wndproc(
                         {
                             // Ctrl+U: clear search bar
                             if !st.actions_open && !st.query.is_empty() {
-                                st.pending_power = None;
                                 st.status = None;
                                 st.query.clear();
                                 st.rebuild_items();
@@ -4712,10 +4647,7 @@ unsafe extern "system" fn start_wndproc(
                     }
                 }
             });
-            if let Some(btn) = exec_power {
-                hide_start_window(hwnd, false);
-                run_power_action(btn);
-            } else if activate_selected {
+            if activate_selected {
                 activate_admin = activate_admin && {
                     // Only apps support admin launch; others ignore the flag
                     START_STATE.with(|cell| {
@@ -4799,7 +4731,6 @@ unsafe extern "system" fn start_wndproc(
                         if let Ok(mut b) = cell.try_borrow_mut() {
                             if let Some(st) = b.as_mut() {
                                 if !st.actions_open && st.query.chars().count() < 120 {
-                                    st.pending_power = None;
                                     st.status = None;
                                     st.query.push(c);
                                     st.rebuild_items();
@@ -5039,7 +4970,6 @@ fn ensure_initialized(
                 query: String::new(),
                 scroll_row: 0,
                 keyboard_nav: false,
-                pending_power: None,
                 status: None,
                 hovered: None,
                 pressed: None,
@@ -5112,7 +5042,6 @@ pub fn hide() {
     }
 }
 
-#[allow(dead_code)]
 pub fn is_open() -> bool {
     START_STATE.with(|cell| {
         if let Ok(b) = cell.try_borrow() {
@@ -5265,7 +5194,6 @@ pub fn toggle(
             st.drag_armed = false;
             st.resizing = None;
             st.keyboard_nav = false;
-            st.pending_power = None;
             st.status = None;
             st.actions_open = false;
             st.actions_anim_w = 0.0;

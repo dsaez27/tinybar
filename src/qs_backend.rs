@@ -296,156 +296,6 @@ pub struct PowerPlan {
     pub active: bool,
 }
 
-#[allow(dead_code)]
-fn parse_connected_ssid(interfaces_out: &str) -> String {
-    for line in interfaces_out.lines() {
-        let trimmed = line.trim();
-        let lower = trimmed.to_lowercase();
-        if (lower.starts_with("ssid") && !lower.starts_with("bssid"))
-            && trimmed.contains(':')
-        {
-            if let Some((_, val)) = trimmed.split_once(':') {
-                let s = val.trim();
-                if !s.is_empty() {
-                    return s.to_string();
-                }
-            }
-        }
-    }
-    String::new()
-}
-
-#[allow(dead_code)]
-fn parse_saved_profiles(profiles_out: &str) -> HashSet<String> {
-    let mut set = HashSet::new();
-    for line in profiles_out.lines() {
-        let trimmed = line.trim();
-        let lower = trimmed.to_lowercase();
-        if (lower.contains("all user profile")
-            || lower.contains("current user profile")
-            || lower.contains("perfil de todos los usuarios")
-            || lower.contains("perfil de usuario actual"))
-            && trimmed.contains(':')
-        {
-            if let Some((_, val)) = trimmed.split_once(':') {
-                let s = val.trim();
-                if !s.is_empty() {
-                    // Preserve exact case because Wi-Fi SSIDs are case-sensitive.
-                    set.insert(s.to_string());
-                }
-            }
-        }
-    }
-    set
-}
-
-#[allow(dead_code)]
-pub fn parse_netsh_networks(
-    output: &str,
-    connected_ssid: &str,
-    saved_profiles: &HashSet<String>,
-) -> Vec<WifiNetwork> {
-    let mut by_ssid: std::collections::HashMap<String, WifiNetwork> =
-        std::collections::HashMap::new();
-    let mut cur_ssid: Option<String> = None;
-    let mut cur_secured = true;
-    let mut cur_signal: u8 = 0;
-
-    let flush = |ssid_opt: &mut Option<String>,
-                 secured: bool,
-                 signal: u8,
-                 map: &mut std::collections::HashMap<String, WifiNetwork>| {
-        if let Some(ssid) = ssid_opt.take() {
-            if ssid.is_empty() {
-                return;
-            }
-            let connected = !connected_ssid.is_empty() && ssid == connected_ssid;
-            let saved = connected || saved_profiles.contains(&ssid);
-            match map.get_mut(&ssid) {
-                Some(existing) => {
-                    if signal > existing.signal {
-                        existing.signal = signal;
-                    }
-                    existing.secured = existing.secured || secured;
-                    existing.connected = existing.connected || connected;
-                    existing.saved = existing.saved || saved;
-                }
-                None => {
-                    map.insert(
-                        ssid.clone(),
-                        WifiNetwork {
-                            ssid,
-                            signal,
-                            secured,
-                            connected,
-                            saved,
-                        },
-                    );
-                }
-            }
-        }
-    };
-
-    for line in output.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let lower = trimmed.to_lowercase();
-        if lower.starts_with("ssid ") && trimmed.contains(':') {
-            flush(&mut cur_ssid, cur_secured, cur_signal, &mut by_ssid);
-            cur_secured = true;
-            cur_signal = 0;
-            if let Some((_, val)) = trimmed.split_once(':') {
-                let s = val.trim();
-                if !s.is_empty() {
-                    cur_ssid = Some(s.to_string());
-                }
-            }
-        } else if (lower.starts_with("authentication") || lower.starts_with("autenticaci"))
-            && trimmed.contains(':')
-        {
-            if let Some((_, val)) = trimmed.split_once(':') {
-                let v = val.trim().to_lowercase();
-                cur_secured = !(v == "open" || v == "abierta" || v == "none");
-            }
-        } else if (lower.starts_with("signal") || (lower.starts_with("se") && lower.contains("al")))
-            && trimmed.contains(':')
-        {
-            if let Some((_, val)) = trimmed.split_once(':') {
-                let digits: String = val.chars().filter(|c| c.is_ascii_digit()).collect();
-                if let Ok(pct) = digits.parse::<u8>() {
-                    cur_signal = cur_signal.max(pct.min(100));
-                }
-            }
-        }
-    }
-    flush(&mut cur_ssid, cur_secured, cur_signal, &mut by_ssid);
-
-    if !connected_ssid.is_empty() && !by_ssid.contains_key(connected_ssid) {
-        by_ssid.insert(
-            connected_ssid.to_string(),
-            WifiNetwork {
-                ssid: connected_ssid.to_string(),
-                signal: 100,
-                secured: true,
-                connected: true,
-                saved: true,
-            },
-        );
-    }
-
-    let mut list: Vec<WifiNetwork> = by_ssid.into_values().collect();
-    list.sort_by(|a, b| {
-        b.connected
-            .cmp(&a.connected)
-            .then_with(|| b.saved.cmp(&a.saved))
-            .then_with(|| b.signal.cmp(&a.signal))
-            .then_with(|| a.ssid.to_lowercase().cmp(&b.ssid.to_lowercase()))
-    });
-    list
-}
-
 /// Reads available & saved Wi-Fi networks natively via `wlanapi.dll` (0 child processes).
 pub fn scan_wifi_networks_cached() -> Vec<WifiNetwork> {
     let Ok(wlan) = WlanHandle::open() else {
@@ -532,14 +382,6 @@ pub fn scan_wifi_networks_cached() -> Vec<WifiNetwork> {
             .then_with(|| a.ssid.to_lowercase().cmp(&b.ssid.to_lowercase()))
     });
     list
-}
-
-#[allow(dead_code)]
-pub fn scan_wifi_networks() -> Vec<WifiNetwork> {
-    if trigger_wlan_scan() {
-        std::thread::sleep(std::time::Duration::from_millis(1400));
-    }
-    scan_wifi_networks_cached()
 }
 
 fn xml_escape(s: &str) -> String {
@@ -699,56 +541,6 @@ pub fn disconnect_wifi() -> Result<(), String> {
     }
 }
 
-#[allow(dead_code)]
-pub fn parse_bt_lines(text: &str) -> Vec<BtDevice> {
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let (status, name) = match trimmed.split_once('|') {
-            Some((s, n)) => (s.trim(), n.trim()),
-            None => continue,
-        };
-        if name.is_empty() {
-            continue;
-        }
-        let lower = name.to_lowercase();
-        if lower.contains("enumerator")
-            || lower.contains("enumerador")
-            || lower.contains("radio")
-            || lower.contains("adapter")
-            || lower.contains("adaptador")
-            || lower.contains("rfcomm")
-            || lower.contains("transport")
-            || lower.contains("transporte")
-            || lower.contains("generic")
-            || lower.contains("bluetooth le")
-            || lower.contains("avrcp")
-            || lower.contains("service")
-        {
-            continue;
-        }
-        if seen.insert(lower) {
-            out.push(BtDevice {
-                name: name.to_string(),
-                address: 0,
-                connected: status.eq_ignore_ascii_case("ok"),
-                authenticated: true,
-            });
-        }
-    }
-    out.sort_by(|a, b| {
-        b.connected
-            .cmp(&a.connected)
-            .then_with(|| b.authenticated.cmp(&a.authenticated))
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
-    out
-}
-
 fn find_bt_devices(issue_inquiry: bool, timeout_mult: u8) -> Vec<BtDevice> {
     let mut seen_addr: HashSet<u64> = HashSet::new();
     let mut seen_name: HashSet<String> = HashSet::new();
@@ -844,35 +636,6 @@ pub fn remove_bt_device(address: u64) -> Result<(), String> {
     } else {
         Err(format!("No se pudo quitar el dispositivo (código {rc})"))
     }
-}
-
-#[allow(dead_code)]
-pub fn parse_powercfg_list(output: &str) -> Vec<PowerPlan> {
-    let mut plans = Vec::new();
-    for line in output.lines() {
-        let trimmed = line.trim();
-        if !trimmed.to_uppercase().contains("GUID") {
-            continue;
-        }
-        let active = trimmed.ends_with('*');
-        let Some((_, rest)) = trimmed.split_once(':') else {
-            continue;
-        };
-        let Some((guid_part, name_part)) = rest.split_once('(') else {
-            continue;
-        };
-        let guid = guid_part.trim().to_string();
-        let name = name_part
-            .trim_end_matches('*')
-            .trim()
-            .trim_end_matches(')')
-            .trim()
-            .to_string();
-        if !guid.is_empty() && !name.is_empty() {
-            plans.push(PowerPlan { guid, name, active });
-        }
-    }
-    plans
 }
 
 const GUID_POWER_SAVER: GUID = GUID::from_u128(0xa1841308_3541_4fab_bc81_f71556f20b4a);
@@ -1156,9 +919,52 @@ unsafe fn read_reg_dword_nonzero(root: HKEY, subkey: PCWSTR, value_name: PCWSTR)
     ok && reg_type == REG_DWORD && val != 0
 }
 
+struct ComMtaGuard(bool);
+
+impl ComMtaGuard {
+    fn init() -> Self {
+        unsafe { Self(CoInitializeEx(None, COINIT_MULTITHREADED).is_ok()) }
+    }
+}
+
+impl Drop for ComMtaGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+fn with_winrt_radios<F: FnMut(&Radio)>(mut f: F) {
+    let _com = ComMtaGuard::init();
+    if let Ok(op) = Radio::GetRadiosAsync() {
+        if let Ok(radios) = op.get() {
+            for r in radios {
+                f(&r);
+            }
+        }
+    }
+}
+
+fn set_matching_radios(target: RadioState, predicate: impl Fn(RadioKind) -> bool) -> bool {
+    let mut updated = false;
+    with_winrt_radios(|r| {
+        if let Ok(kind) = r.Kind() {
+            if predicate(kind) {
+                if let Ok(set_op) = r.SetStateAsync(target) {
+                    let _ = set_op.get();
+                    updated = true;
+                }
+            }
+        }
+    });
+    updated
+}
+
 /// Returns `(wifi_on, bt_on, airplane_on)` via WinRT `Windows.Devices.Radios` + system RadioManagement key.
 pub fn get_radio_states() -> (bool, bool, bool) {
-    let wifi_fallback = is_wifi_radio_on();
     let airplane_reg = unsafe {
         read_reg_dword_nonzero(
             HKEY_LOCAL_MACHINE,
@@ -1167,34 +973,25 @@ pub fn get_radio_states() -> (bool, bool, bool) {
         )
     };
     let mut wifi_found = false;
-    let mut wifi_on = wifi_fallback;
+    let mut wifi_on = false;
     let mut bt_found = false;
     let mut bt_on = false;
 
-    unsafe {
-        let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
-        if let Ok(op) = Radio::GetRadiosAsync() {
-            if let Ok(radios) = op.get() {
-                for r in radios {
-                    if let Ok(kind) = r.Kind() {
-                        let is_on = r.State().ok() == Some(RadioState::On);
-                        if kind == RadioKind::WiFi {
-                            if !wifi_found {
-                                wifi_on = false;
-                                wifi_found = true;
-                            }
-                            wifi_on |= is_on;
-                        } else if kind == RadioKind::Bluetooth {
-                            bt_found = true;
-                            bt_on |= is_on;
-                        }
-                    }
-                }
+    with_winrt_radios(|r| {
+        if let Ok(kind) = r.Kind() {
+            let is_on = r.State().ok() == Some(RadioState::On);
+            if kind == RadioKind::WiFi {
+                wifi_found = true;
+                wifi_on |= is_on;
+            } else if kind == RadioKind::Bluetooth {
+                bt_found = true;
+                bt_on |= is_on;
             }
         }
-        if hr.is_ok() {
-            CoUninitialize();
-        }
+    });
+
+    if !wifi_found {
+        wifi_on = is_wifi_radio_on();
     }
 
     let airplane_on = airplane_reg || (!wifi_on && !bt_on && (wifi_found || bt_found));
@@ -1208,26 +1005,7 @@ pub fn set_bluetooth_radio(enable: bool) -> Result<(), String> {
     } else {
         RadioState::Off
     };
-    let mut updated = false;
-    unsafe {
-        let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
-        if let Ok(op) = Radio::GetRadiosAsync() {
-            if let Ok(radios) = op.get() {
-                for r in radios {
-                    if r.Kind().ok() == Some(RadioKind::Bluetooth) {
-                        if let Ok(set_op) = r.SetStateAsync(target) {
-                            let _ = set_op.get();
-                            updated = true;
-                        }
-                    }
-                }
-            }
-        }
-        if hr.is_ok() {
-            CoUninitialize();
-        }
-    }
-    if updated {
+    if set_matching_radios(target, |k| k == RadioKind::Bluetooth) {
         Ok(())
     } else {
         Err("No se encontró radio Bluetooth".to_string())
@@ -1241,26 +1019,7 @@ pub fn set_airplane_radios(enable_airplane: bool) -> Result<(), String> {
     } else {
         RadioState::On
     };
-    let mut updated = false;
-    unsafe {
-        let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
-        if let Ok(op) = Radio::GetRadiosAsync() {
-            if let Ok(radios) = op.get() {
-                for r in radios {
-                    if matches!(r.Kind().ok(), Some(RadioKind::WiFi | RadioKind::Bluetooth)) {
-                        if let Ok(set_op) = r.SetStateAsync(target) {
-                            let _ = set_op.get();
-                            updated = true;
-                        }
-                    }
-                }
-            }
-        }
-        if hr.is_ok() {
-            CoUninitialize();
-        }
-    }
-    if updated {
+    if set_matching_radios(target, |k| matches!(k, RadioKind::WiFi | RadioKind::Bluetooth)) {
         Ok(())
     } else {
         Err("No se pudieron controlar las radios inalámbricas".to_string())
@@ -1298,77 +1057,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_parse_netsh_networks_es_and_en() {
-        let sample = r#"
-SSID 1 : Carvajal Hernandez
-    Tipo de red           : Infraestructura
-    Autenticación         : WPA2-Personal
-    Cifrado               : CCMP
-    BSSID 1               : aa:bb:cc:dd:ee:ff
-         Señal            : 86%
-
-SSID 2 : Cafe Gratis
-    Authentication        : Open
-    BSSID 1               : 11:22:33:44:55:66
-         Signal           : 54%
-"#;
-        let mut saved = HashSet::new();
-        saved.insert("Carvajal Hernandez".to_string());
-        let nets = parse_netsh_networks(sample, "Carvajal Hernandez", &saved);
-        assert_eq!(nets.len(), 2);
-        assert_eq!(nets[0].ssid, "Carvajal Hernandez");
-        assert!(nets[0].connected);
-        assert!(nets[0].secured);
-        assert_eq!(nets[0].signal, 86);
-        assert_eq!(nets[1].ssid, "Cafe Gratis");
-        assert!(!nets[1].connected);
-        assert!(!nets[1].secured);
-        assert_eq!(nets[1].signal, 54);
-    }
-
-    #[test]
-    fn test_saved_profiles_exact_case_and_current_user() {
-        let raw = "    All User Profile     : Dany\n    Current User Profile : Casa\n";
-        let profiles = parse_saved_profiles(raw);
-        assert!(profiles.contains("Dany"));
-        assert!(!profiles.contains("dany"));
-        assert!(profiles.contains("Casa"));
-
-        let sample = "SSID 1 : dany\n    Autenticacin : WPA2-Personal\n    Seal : 80%\n";
-        let nets = parse_netsh_networks(sample, "Dany", &profiles);
-        let dany_lower = nets.iter().find(|n| n.ssid == "dany").expect("dany");
-        assert!(!dany_lower.connected);
-        assert!(!dany_lower.saved);
-        assert!(dany_lower.secured);
-        assert_eq!(dany_lower.signal, 80);
-    }
-
-    #[test]
     fn test_xml_escape_and_profile() {
         let xml = build_wifi_profile_xml("Red <Casa> & \"Amigos\"", Some("p@ss<1>&2"));
         assert!(xml.contains("&lt;Casa&gt; &amp; &quot;Amigos&quot;"));
         assert!(xml.contains("p@ss&lt;1&gt;&amp;2"));
-    }
-
-    #[test]
-    fn test_parse_bt_lines_filters_noise() {
-        let raw = "\nOK|Sony WH-1000XM5\nUnknown|Microsoft Bluetooth Enumerator\nOK|Logitech MX Master 3S\n";
-        let devs = parse_bt_lines(raw);
-        assert_eq!(devs.len(), 2);
-        assert_eq!(devs[0].name, "Logitech MX Master 3S");
-        assert!(devs[0].connected);
-        assert_eq!(devs[1].name, "Sony WH-1000XM5");
-    }
-
-    #[test]
-    fn test_parse_powercfg_list() {
-        let raw = "\nGUID de plan de energía: 381b4222-f694-41f0-9685-ff5bb260df2e  (Equilibrado) *\nGUID de plan de energía: 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c  (Alto rendimiento)\n";
-        let plans = parse_powercfg_list(raw);
-        assert_eq!(plans.len(), 2);
-        assert!(plans[0].active);
-        assert_eq!(plans[0].name, "Equilibrado");
-        assert!(!plans[1].active);
-        assert_eq!(plans[1].name, "Alto rendimiento");
     }
 
     #[test]
