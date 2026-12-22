@@ -3,11 +3,10 @@ use std::fs;
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 
-use windows::core::{w, PCWSTR};
+use windows::core::w;
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
-    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
-    REG_VALUE_TYPE,
+    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
+    HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_SZ,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -378,102 +377,9 @@ pub fn set_startup_enabled(enable: bool) {
     }
 }
 
-const WINLOGON_SUBKEY: PCWSTR = w!("Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon");
-
-fn format_shell_exe_value(exe_path: &str) -> String {
-    if exe_path.contains(' ') {
-        format!("\"{exe_path}\"")
-    } else {
-        exe_path.to_string()
-    }
-}
-
-/// Returns true if per-user Windows Shell (`HKCU\...\Winlogon\Shell`) points to `tinybar.exe`.
-pub fn is_shell_replacement_enabled() -> bool {
-    unsafe {
-        let mut hkey = HKEY::default();
-        if RegOpenKeyExW(HKEY_CURRENT_USER, WINLOGON_SUBKEY, 0, KEY_READ, &mut hkey).is_ok() {
-            let mut reg_type = REG_VALUE_TYPE(0);
-            let mut buf = [0u16; 512];
-            let mut size_bytes = (buf.len() * std::mem::size_of::<u16>()) as u32;
-            let ok = RegQueryValueExW(
-                hkey,
-                w!("Shell"),
-                None,
-                Some(&mut reg_type),
-                Some(buf.as_mut_ptr() as *mut u8),
-                Some(&mut size_bytes),
-            )
-            .is_ok();
-            let _ = RegCloseKey(hkey);
-            if ok && reg_type == REG_SZ {
-                let u16_len = (size_bytes as usize / 2).min(buf.len());
-                let val = String::from_utf16_lossy(&buf[..u16_len])
-                    .trim_end_matches('\0')
-                    .to_ascii_lowercase();
-                return val.contains("tinybar.exe");
-            }
-        }
-    }
-    false
-}
-
-/// Sets or removes per-user `HKCU\Software\Microsoft\Windows NT\CurrentVersion\Winlogon\Shell`.
-/// When enabled, Windows launches TinyBar at logon instead of `explorer.exe`.
-/// When disabled, removes the override so Windows falls back to `HKLM\...\Winlogon\Shell`.
-pub fn set_shell_replacement_enabled(enable: bool) {
-    unsafe {
-        let mut hkey = HKEY::default();
-        if RegCreateKeyExW(
-            HKEY_CURRENT_USER,
-            WINLOGON_SUBKEY,
-            0,
-            None,
-            REG_OPTION_NON_VOLATILE,
-            KEY_SET_VALUE,
-            None,
-            &mut hkey,
-            None,
-        )
-        .is_err()
-        {
-            return;
-        }
-        if enable {
-            if let Ok(exe) = std::env::current_exe() {
-                let value = format_shell_exe_value(&exe.to_string_lossy());
-                let wide: Vec<u16> = std::ffi::OsStr::new(&value)
-                    .encode_wide()
-                    .chain(std::iter::once(0))
-                    .collect();
-                let bytes = std::slice::from_raw_parts(
-                    wide.as_ptr() as *const u8,
-                    wide.len() * std::mem::size_of::<u16>(),
-                );
-                let _ = RegSetValueExW(hkey, w!("Shell"), 0, REG_SZ, Some(bytes));
-            }
-        } else {
-            let _ = RegDeleteValueW(hkey, w!("Shell"));
-        }
-        let _ = RegCloseKey(hkey);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_format_shell_exe_value() {
-        assert_eq!(
-            format_shell_exe_value(r"C:\Users\Dany\.cargo\bin\tinybar.exe"),
-            r"C:\Users\Dany\.cargo\bin\tinybar.exe"
-        );
-        assert_eq!(
-            format_shell_exe_value(r"C:\Program Files\TinyBar\tinybar.exe"),
-            r#""C:\Program Files\TinyBar\tinybar.exe""#
-        );
-    }
 
     #[test]
     fn test_config_toml_roundtrip() {
