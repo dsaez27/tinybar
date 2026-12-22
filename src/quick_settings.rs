@@ -4,11 +4,12 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use windows::core::w;
+use windows::core::{w, Interface};
 use windows::Foundation::Numerics::Matrix3x2;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, RECT, S_OK, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
+    D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
@@ -25,7 +26,19 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{InvalidateRect, ValidateRect};
+use windows::Win32::Media::Audio::{
+    eConsole, eRender, AudioSessionStateActive, IAudioSessionControl2, IAudioSessionManager2,
+    IMMDeviceEnumerator, MMDeviceEnumerator,
+};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+    COINIT_MULTITHREADED,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
@@ -52,7 +65,8 @@ use crate::system_info::{
     self, BatteryState, NetworkState, SystemSnapshot, VolumeState,
 };
 use crate::taskbar_native;
-use crate::theme::{apply_ellipsis_trimming, palette, rgba, RADIUS_SM};
+use crate::theme::{apply_ellipsis_trimming, palette, rgba, ThemePalette, RADIUS_SM};
+use crate::tooltip;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_DPICHANGED: u32 = 0x02E0;
@@ -63,6 +77,7 @@ const WM_BT_READY: u32 = 0x8000 + 84;
 const WM_POWER_READY: u32 = 0x8000 + 85;
 const WM_RADIOS_READY: u32 = 0x8000 + 86;
 const WM_BT_ACTION_DONE: u32 = 0x8000 + 87;
+const WM_MEDIA_READY: u32 = 0x8000 + 88;
 const QS_W: f32 = 380.0;
 const QS_H: f32 = 426.0;
 const TIMER_QS_ANIM: usize = 31;
@@ -75,8 +90,42 @@ static PENDING_BT: Mutex<Option<(Vec<BtDevice>, bool)>> = Mutex::new(None);
 static PENDING_BT_STATUS: Mutex<Option<(String, bool)>> = Mutex::new(None);
 static PENDING_POWER: Mutex<Option<Vec<PowerPlan>>> = Mutex::new(None);
 static PENDING_RADIOS: Mutex<Option<(bool, bool, bool)>> = Mutex::new(None);
+static PENDING_MEDIA: Mutex<Option<MediaState>> = Mutex::new(None);
 static WIFI_SCAN_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 static BT_SCAN_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone, Default, PartialEq, Eq)]
+struct MediaState {
+    has_media: bool,
+    title: String,
+}
+
+fn is_media_card_active(media: &MediaState) -> bool {
+    media.has_media && !media.title.trim().is_empty()
+}
+
+fn dual_tile_divider_color(pal: &ThemePalette, t_act: f32) -> D2D1_COLOR_F {
+    let active_div = rgba(pal.accent_fg.r, pal.accent_fg.g, pal.accent_fg.b, 0.28);
+    anim::lerp_color(pal.border, active_div, t_act.clamp(0.0, 1.0))
+}
+
+fn qs_hit_tooltip(hit: QsHit, muted: bool) -> Option<&'static str> {
+    match hit {
+        QsHit::TinyBarSettings => Some("Configuración de TinyBar"),
+        QsHit::WinSettings => Some("Configuración de Windows"),
+        QsHit::PowerMenuBtn => Some("Opciones de encendido"),
+        QsHit::MuteBtn => Some(if muted { "Activar sonido" } else { "Silenciar audio" }),
+        QsHit::SoundSettings => Some("Salida de sonido"),
+        QsHit::DisplayRow => Some("Pantallas y proyección"),
+        QsHit::BatteryBtn => Some("Planes de energía"),
+        QsHit::MediaPrev => Some("Pista anterior"),
+        QsHit::MediaPlayPause => Some("Reproducir o pausar"),
+        QsHit::MediaNext => Some("Siguiente pista"),
+        QsHit::BackBtn => Some("Volver"),
+        QsHit::RefreshBtn => Some("Actualizar lista"),
+        _ => None,
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum QsPage {
@@ -127,7 +176,7 @@ impl QsPage {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum QsHit {
     MediaPrev,
     MediaPlayPause,
@@ -267,6 +316,7 @@ struct QsState {
     night_light_on: bool,
     airplane_on: bool,
     access_states: [bool; 6],
+    media: MediaState,
 }
 
 thread_local! {
@@ -385,12 +435,24 @@ impl QsState {
     }
 
     fn hit_test(&self, dx: f32, dy: f32) -> Option<QsHit> {
-        for (r, hit) in self.zones.iter().rev() {
-            if dx >= r.left && dx <= r.right && dy >= r.top && dy <= r.bottom {
-                return Some(*hit);
-            }
-        }
-        None
+        hit_test_zones(&self.zones, dx, dy)
+    }
+
+    fn hover_tooltip_cmd(&self) -> Option<TooltipCmd> {
+        let hit = self.hovered?;
+        let label = qs_hit_tooltip(hit, self.vol.muted)?;
+        let (r, _) = self.zones.iter().rev().find(|(_, h)| *h == hit)?;
+        let sc = self.scale();
+        let cx = self.target_x + (((r.left + r.right) * 0.5) * sc).round() as i32;
+        let cy = self.target_y + (r.top * sc).round() as i32;
+        Some((
+            label.to_string(),
+            cx,
+            cy,
+            self.material,
+            self.glass_opacity,
+            self.dark,
+        ))
     }
 
     fn paint(&mut self) {
@@ -1579,7 +1641,7 @@ impl QsState {
                 let srr = D2D1_ROUNDED_RECT { rect: snd_btn_r, radiusX: 8.0, radiusY: 8.0 };
                 self.rt.FillRoundedRectangle(&srr, &hover_b);
             }
-            draw_text(&self.rt, &self.icon_fmt, "\u{E7F3}", snd_btn_r, &muted_b);
+            draw_text(&self.rt, &self.icon_fmt, "\u{E7F5}", snd_btn_r, &muted_b);
 
             let track_cy = (vr_top + vr_bot) * 0.5;
             self.vol_track = Some(D2D_RECT_F {
@@ -1822,10 +1884,12 @@ impl QsState {
                     ));
                     let exp_r = D2D_RECT_F { left: split_x, ..pill_r };
                     self.zones.push((exp_r, QsHit::TileExpand(idx)));
+                    let divider_col = dual_tile_divider_color(&pal, t_act);
+                    let div_b = self.rt.CreateSolidColorBrush(&divider_col, None);
                     self.rt.DrawLine(
                         D2D_POINT_2F { x: split_x, y: ty + 14.0 },
                         D2D_POINT_2F { x: split_x, y: ty + pill_h - 14.0 },
-                        &pill_border_b,
+                        div_b.as_ref().unwrap_or(&pill_border_b),
                         1.0,
                         None,
                     );
@@ -1876,19 +1940,44 @@ impl QsState {
             self.rt.FillRoundedRectangle(&media_rr, &card_b);
             self.rt.DrawRoundedRectangle(&media_rr, &border_b, 1.0, None);
 
+            let media_active = is_media_card_active(&self.media);
             let badge_rr = D2D1_ROUNDED_RECT {
                 rect: D2D_RECT_F { left: PAD + 12.0, top: y + 12.0, right: PAD + 48.0, bottom: y + 48.0 },
                 radiusX: 9.0,
                 radiusY: 9.0,
             };
-            self.rt.FillRoundedRectangle(&badge_rr, &accent_b);
-            draw_text(&self.rt, &self.icon_lg_fmt, "\u{E8D6}", badge_rr.rect, &accent_fg_b);
+            self.rt.FillRoundedRectangle(
+                &badge_rr,
+                if media_active { &accent_b } else { &footer_b },
+            );
+            if !media_active {
+                self.rt.DrawRoundedRectangle(&badge_rr, &border_b, 1.0, None);
+            }
+            draw_text(
+                &self.rt,
+                &self.icon_lg_fmt,
+                "\u{E8D6}",
+                badge_rr.rect,
+                if media_active { &accent_fg_b } else { &muted_b },
+            );
             draw_text(
                 &self.rt,
                 &self.title_fmt,
                 "Control multimedia",
-                D2D_RECT_F { left: PAD + 58.0, top: y, right: w - PAD - 120.0, bottom: y + media_h },
+                D2D_RECT_F { left: PAD + 58.0, top: y + 10.0, right: w - PAD - 120.0, bottom: y + 31.0 },
                 &fg_b,
+            );
+            let media_sub = if media_active {
+                self.media.title.as_str()
+            } else {
+                "Sin reproducción"
+            };
+            draw_text(
+                &self.rt,
+                &self.sub_fmt,
+                media_sub,
+                D2D_RECT_F { left: PAD + 58.0, top: y + 30.0, right: w - PAD - 120.0, bottom: y + 50.0 },
+                &muted_b,
             );
 
             let m_btn_sz = 32.0_f32;
@@ -1910,7 +1999,13 @@ impl QsState {
                     let brr = D2D1_ROUNDED_RECT { rect: br, radiusX: 8.0, radiusY: 8.0 };
                     self.rt.FillRoundedRectangle(&brr, &hover_b);
                 }
-                draw_text(&self.rt, &self.icon_fmt, glyph, br, &fg_b);
+                draw_text(
+                    &self.rt,
+                    &self.icon_fmt,
+                    glyph,
+                    br,
+                    if media_active { &fg_b } else { &muted_b },
+                );
             }
             }
 
@@ -2074,6 +2169,215 @@ fn hiword(val: usize) -> i16 {
     ((val >> 16) & 0xFFFF) as i16
 }
 
+fn hit_test_zones(zones: &[(D2D_RECT_F, QsHit)], dx: f32, dy: f32) -> Option<QsHit> {
+    for (r, hit) in zones.iter().rev() {
+        if dx >= r.left && dx <= r.right && dy >= r.top && dy <= r.bottom {
+            return Some(*hit);
+        }
+    }
+    None
+}
+
+fn slider_percent_from_dx(dx: f32, track: D2D_RECT_F) -> u8 {
+    let span = (track.right - track.left).max(1.0);
+    let frac = ((dx - track.left) / span).clamp(0.0, 1.0);
+    (frac * 100.0).round() as u8
+}
+
+fn is_slider_hit(dx: f32, dy: f32, track: D2D_RECT_F) -> bool {
+    // Keep strictly right of MuteBtn (right = PAD + 38.0) so clicking Mute never grabs slider
+    dx >= (track.left - 6.0).max(PAD + 39.0)
+        && dx <= track.right + 10.0
+        && dy >= track.top - 4.0
+        && dy <= track.bottom + 4.0
+}
+
+fn step_scroll_idx(cur: usize, delta: i16, list_len: usize, max_vis: usize) -> usize {
+    let max_scroll = list_len.saturating_sub(max_vis.max(1));
+    if delta < 0 && cur < max_scroll {
+        cur + 1
+    } else if delta > 0 && cur > 0 {
+        cur.min(max_scroll).saturating_sub(1)
+    } else {
+        cur.min(max_scroll)
+    }
+}
+
+fn next_focus_idx(cur: Option<usize>, len: usize, backwards: bool) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    Some(match cur {
+        None => {
+            if backwards {
+                len - 1
+            } else {
+                0
+            }
+        }
+        Some(i) if backwards => {
+            if i == 0 || i >= len {
+                len - 1
+            } else {
+                i - 1
+            }
+        }
+        Some(i) => (i + 1) % len,
+    })
+}
+
+fn compute_qs_origin(
+    mon: RECT,
+    bar_top_y: i32,
+    px_w: i32,
+    px_h: i32,
+    scale: f32,
+) -> (i32, i32) {
+    let margin = (8.0 * scale).round() as i32;
+    let gap = (8.0 * scale).round() as i32;
+    let x = (mon.right - px_w - margin)
+        .clamp(mon.left + margin, (mon.right - px_w - margin).max(mon.left + margin));
+    let y = (bar_top_y - px_h - gap)
+        .clamp(mon.top + margin, (mon.bottom - px_h - margin).max(mon.top + margin));
+    (x, y)
+}
+
+fn is_valid_wifi_password(pw: &str) -> bool {
+    pw.chars().count() >= 8
+}
+
+type TooltipCmd = (String, i32, i32, BackdropMaterial, u8, bool);
+
+fn apply_tooltip_cmd(cmd: Option<TooltipCmd>) {
+    if let Some((label, cx, cy, mat, op, dark)) = cmd {
+        tooltip::show(&label, cx, cy, mat, op, dark);
+    } else {
+        tooltip::hide();
+    }
+}
+
+fn process_display_name(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let Ok(proc_h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return None;
+        };
+        let mut buf = [0u16; 260];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            proc_h,
+            PROCESS_NAME_WIN32,
+            windows::core::PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(proc_h);
+        if !ok || len == 0 {
+            return None;
+        }
+        let path = String::from_utf16_lossy(&buf[..len as usize]);
+        let stem = std::path::Path::new(&path)
+            .file_stem()
+            .and_then(|s| s.to_str())?
+            .trim();
+        if stem.is_empty() {
+            return None;
+        }
+        let mut chars = stem.chars();
+        let first = chars.next()?;
+        let mut titled: String = first.to_uppercase().collect();
+        titled.push_str(chars.as_str());
+        Some(titled)
+    }
+}
+
+/// Probes WASAPI for an active non-system audio session without blocking the UI thread.
+fn probe_active_media_session() -> MediaState {
+    unsafe {
+        let co_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        let mut result = MediaState::default();
+        if let Ok(enumerator) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) {
+            if let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eConsole) {
+                if let Ok(mgr) = device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) {
+                    if let Ok(sessions) = mgr.GetSessionEnumerator() {
+                        let count = sessions.GetCount().unwrap_or(0);
+                        for i in 0..count {
+                            let Ok(ctrl) = sessions.GetSession(i) else {
+                                continue;
+                            };
+                            if ctrl.GetState() != Ok(AudioSessionStateActive) {
+                                continue;
+                            }
+                            let ctrl2 = ctrl.cast::<IAudioSessionControl2>().ok();
+                            if ctrl2
+                                .as_ref()
+                                .is_some_and(|c2| c2.IsSystemSoundsSession() == S_OK)
+                            {
+                                continue;
+                            }
+                            let mut title = String::new();
+                            if let Ok(dn) = ctrl.GetDisplayName() {
+                                if !dn.0.is_null() {
+                                    let s = dn.to_string().unwrap_or_default();
+                                    CoTaskMemFree(Some(dn.0 as *const _));
+                                    let trimmed = s.trim();
+                                    if !trimmed.is_empty() && !trimmed.starts_with('@') {
+                                        title = trimmed.to_string();
+                                    }
+                                }
+                            }
+                            if title.is_empty() {
+                                if let Some(c2) = ctrl2.as_ref() {
+                                    if let Ok(pid) = c2.GetProcessId() {
+                                        if let Some(app) = process_display_name(pid) {
+                                            title = app;
+                                        }
+                                    }
+                                }
+                            }
+                            if title.is_empty() {
+                                title = "Reproducción activa".to_string();
+                            }
+                            result = MediaState {
+                                has_media: true,
+                                title,
+                            };
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if co_ok {
+            CoUninitialize();
+        }
+        result
+    }
+}
+
+fn spawn_media_probe(hwnd: HWND, delay_ms: u64) {
+    let raw = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        if delay_ms > 0 {
+            std::thread::sleep(Duration::from_millis(delay_ms));
+        }
+        let media = probe_active_media_session();
+        if let Ok(mut g) = PENDING_MEDIA.lock() {
+            *g = Some(media);
+        }
+        unsafe {
+            let _ = PostMessageW(
+                HWND(raw as *mut std::ffi::c_void),
+                WM_MEDIA_READY,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    });
+}
+
 static ACTIVE_QS_HWND: AtomicIsize = AtomicIsize::new(0);
 static QS_MOUSE_HOOK: AtomicIsize = AtomicIsize::new(0);
 const WM_XBUTTONDOWN: u32 = 0x020B;
@@ -2127,6 +2431,7 @@ unsafe fn uninstall_qs_mouse_hook() {
 }
 
 unsafe fn hide_qs_window(hwnd: HWND, record_deactivate: bool) {
+    tooltip::hide();
     uninstall_qs_mouse_hook();
     let _ = KillTimer(hwnd, TIMER_QS_ANIM);
     QS_STATE.with(|cell| {
@@ -2478,29 +2783,15 @@ unsafe extern "system" fn qs_wndproc(
                             return false;
                         }
                         if vk == VK_TAB.0 {
-                            let next = match st.focus_idx {
-                                None => if shift_down { len - 1 } else { 0 },
-                                Some(i) if shift_down => if i == 0 { len - 1 } else { i - 1 },
-                                Some(i) => (i + 1) % len,
-                            };
-                            st.focus_idx = Some(next);
+                            st.focus_idx = next_focus_idx(st.focus_idx, len, shift_down);
                             st.request_paint();
                             return true;
                         } else if vk == VK_DOWN.0 {
-                            let next = match st.focus_idx {
-                                None => 0,
-                                Some(i) => (i + 1) % len,
-                            };
-                            st.focus_idx = Some(next);
+                            st.focus_idx = next_focus_idx(st.focus_idx, len, false);
                             st.request_paint();
                             return true;
                         } else if vk == VK_UP.0 {
-                            let next = match st.focus_idx {
-                                None => len - 1,
-                                Some(0) => len - 1,
-                                Some(i) => i - 1,
-                            };
-                            st.focus_idx = Some(next);
+                            st.focus_idx = next_focus_idx(st.focus_idx, len, true);
                             st.request_paint();
                             return true;
                         } else if vk == VK_LEFT.0 || vk == VK_RIGHT.0 {
@@ -2529,13 +2820,8 @@ unsafe extern "system" fn qs_wndproc(
                                     return true;
                                 }
                                 _ => {
-                                    let next = match st.focus_idx {
-                                        None => 0,
-                                        Some(i) if vk == VK_RIGHT.0 => (i + 1) % len,
-                                        Some(0) => len - 1,
-                                        Some(i) => i - 1,
-                                    };
-                                    st.focus_idx = Some(next);
+                                    let backwards = st.focus_idx.is_some() && vk == VK_LEFT.0;
+                                    st.focus_idx = next_focus_idx(st.focus_idx, len, backwards);
                                     st.request_paint();
                                     return true;
                                 }
@@ -2600,12 +2886,9 @@ unsafe extern "system" fn qs_wndproc(
                                 _ => 0,
                             };
                             let max_vis = ((QS_H - FOOTER_H - 94.0) / 46.0).floor().max(1.0) as usize;
-                            let max_scroll = len.saturating_sub(max_vis);
-                            if delta < 0 && st.scroll_idx < max_scroll {
-                                st.scroll_idx += 1;
-                                st.request_paint();
-                            } else if delta > 0 && st.scroll_idx > 0 {
-                                st.scroll_idx = st.scroll_idx.min(max_scroll).saturating_sub(1);
+                            let next_scroll = step_scroll_idx(st.scroll_idx, delta, len, max_vis);
+                            if next_scroll != st.scroll_idx {
+                                st.scroll_idx = next_scroll;
                                 st.request_paint();
                             }
                         }
@@ -2752,11 +3035,29 @@ unsafe extern "system" fn qs_wndproc(
             }
             return LRESULT(0);
         }
+        WM_MEDIA_READY => {
+            if let Ok(mut g) = PENDING_MEDIA.lock() {
+                if let Some(media) = g.take() {
+                    QS_STATE.with(|cell| {
+                        if let Ok(mut b) = cell.try_borrow_mut() {
+                            if let Some(st) = b.as_mut() {
+                                if st.media != media {
+                                    st.media = media;
+                                    st.request_paint();
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+            return LRESULT(0);
+        }
         WM_MOUSEMOVE => {
             let px = loword(lparam.0 as usize) as f32;
             let py = hiword(lparam.0 as usize) as f32;
             let mut set_vol: Option<u8> = None;
             let mut set_bright: Option<u8> = None;
+            let mut tip_update: Option<Option<TooltipCmd>> = None;
             QS_STATE.with(|cell| {
                 if let Ok(mut b) = cell.try_borrow_mut() {
                     if let Some(st) = b.as_mut() {
@@ -2775,8 +3076,7 @@ unsafe extern "system" fn qs_wndproc(
                         let dy = py / sc;
                         if st.dragging_vol {
                             if let Some(r) = st.vol_track {
-                                let frac = ((dx - r.left) / (r.right - r.left)).clamp(0.0, 1.0);
-                                let pct = (frac * 100.0).round() as u8;
+                                let pct = slider_percent_from_dx(dx, r);
                                 let next_muted = if pct > 0 { false } else { st.vol.muted };
                                 if pct != st.vol.percent || next_muted != st.vol.muted {
                                     st.vol.percent = pct;
@@ -2789,8 +3089,7 @@ unsafe extern "system" fn qs_wndproc(
                         }
                         if st.dragging_bright {
                             if let Some(r) = st.bright_track {
-                                let frac = ((dx - r.left) / (r.right - r.left)).clamp(0.0, 1.0);
-                                let pct = (frac * 100.0).round() as u8;
+                                let pct = slider_percent_from_dx(dx, r);
                                 if pct != st.brightness {
                                     st.brightness = pct;
                                     st.bright_anim = pct as f32;
@@ -2804,10 +3103,14 @@ unsafe extern "system" fn qs_wndproc(
                         if next != st.hovered {
                             st.hovered = next;
                             st.request_paint();
+                            tip_update = Some(st.hover_tooltip_cmd());
                         }
                     }
                 }
             });
+            if let Some(cmd) = tip_update {
+                apply_tooltip_cmd(cmd);
+            }
             if let Some(p) = set_vol {
                 system_info::set_volume_percent(p);
             }
@@ -2828,6 +3131,7 @@ unsafe extern "system" fn qs_wndproc(
                     }
                 }
             });
+            tooltip::hide();
             return LRESULT(0);
         }
         WM_CAPTURECHANGED => {
@@ -2858,17 +3162,11 @@ unsafe extern "system" fn qs_wndproc(
                         let dy = py / sc;
                         if st.vol.available {
                             if let Some(r) = st.vol_track {
-                                // Keep strictly right of MuteBtn (right = PAD + 38.0) so clicking Mute never grabs slider
-                                if dx >= (r.left - 6.0).max(PAD + 39.0)
-                                    && dx <= r.right + 10.0
-                                    && dy >= r.top - 4.0
-                                    && dy <= r.bottom + 4.0
-                                {
+                                if is_slider_hit(dx, dy, r) {
                                     st.dragging_vol = true;
                                     st.hovered = None;
                                     captured = true;
-                                    let frac = ((dx - r.left) / (r.right - r.left)).clamp(0.0, 1.0);
-                                    let pct = (frac * 100.0).round() as u8;
+                                    let pct = slider_percent_from_dx(dx, r);
                                     st.vol.percent = pct;
                                     if pct > 0 {
                                         st.vol.muted = false;
@@ -2881,17 +3179,11 @@ unsafe extern "system" fn qs_wndproc(
                         }
                         if !captured && st.brightness_supported {
                             if let Some(r) = st.bright_track {
-                                if dx >= (r.left - 6.0).max(PAD + 39.0)
-                                    && dx <= r.right + 10.0
-                                    && dy >= r.top - 4.0
-                                    && dy <= r.bottom + 4.0
-                                {
+                                if is_slider_hit(dx, dy, r) {
                                     st.dragging_bright = true;
                                     st.hovered = None;
                                     captured = true;
-                                    let frac =
-                                        ((dx - r.left) / (r.right - r.left)).clamp(0.0, 1.0);
-                                    let pct = (frac * 100.0).round() as u8;
+                                    let pct = slider_percent_from_dx(dx, r);
                                     st.brightness = pct;
                                     st.bright_anim = pct as f32;
                                     set_bright = Some(pct);
@@ -2909,6 +3201,7 @@ unsafe extern "system" fn qs_wndproc(
                     }
                 }
             });
+            tooltip::hide();
             if let Some(p) = set_vol {
                 system_info::set_volume_percent(p);
             }
@@ -2975,9 +3268,18 @@ unsafe fn dispatch_qs_action(
 ) {
     match action {
                 QsAction::None => {}
-                QsAction::MediaPrev => system_info::media_prev(),
-                QsAction::MediaPlayPause => system_info::media_play_pause(),
-                QsAction::MediaNext => system_info::media_next(),
+                QsAction::MediaPrev => {
+                    system_info::media_prev();
+                    spawn_media_probe(hwnd, 250);
+                }
+                QsAction::MediaPlayPause => {
+                    system_info::media_play_pause();
+                    spawn_media_probe(hwnd, 250);
+                }
+                QsAction::MediaNext => {
+                    system_info::media_next();
+                    spawn_media_probe(hwnd, 250);
+                }
                 QsAction::ToggleMute => {
                     system_info::toggle_volume_mute();
                     let vol = system_info::get_volume_state();
@@ -3662,6 +3964,7 @@ fn ensure_init(
                 night_light_on: false,
                 airplane_on: false,
                 access_states: [false; 6],
+                media: MediaState::default(),
             });
         });
     }
@@ -3715,7 +4018,7 @@ fn spawn_wifi_scan(hwnd: HWND) {
 }
 
 fn submit_wifi_password_checked(hwnd: HWND, ssid: String, mut pw: String) {
-    if pw.chars().count() < 8 {
+    if !is_valid_wifi_password(&pw) {
         qs_backend::zeroize_string(&mut pw);
         QS_STATE.with(|cell| {
             if let Ok(mut b) = cell.try_borrow_mut() {
@@ -3906,12 +4209,7 @@ pub fn toggle(
                     );
 
                     let mon = taskbar_native::monitor_rect_at(anchor_x, bar_top_y);
-                    let margin = (8.0 * sc).round() as i32;
-                    let gap = (8.0 * sc).round() as i32;
-                    let x = (mon.right - px_w - margin)
-                        .clamp(mon.left + margin, (mon.right - px_w - margin).max(mon.left + margin));
-                    let y = (bar_top_y - px_h - gap)
-                        .clamp(mon.top + margin, (mon.bottom - px_h - margin).max(mon.top + margin));
+                    let (x, y) = compute_qs_origin(mon, bar_top_y, px_w, px_h, sc);
                     let anim_on = crate::system_info::animations_enabled();
                     let slide_px = if anim_on {
                         (28.0 * sc).round() as i32
@@ -3978,12 +4276,16 @@ pub fn toggle(
             if slide_px > 0 {
                 SetTimer(h, TIMER_QS_ANIM, 16, None);
             }
-            // Refresh WinRT radios + paired Bluetooth devices asynchronously so opening stays < 2ms
+            // Refresh WinRT radios + paired Bluetooth devices + active media asynchronously so opening stays < 2ms
             let raw = h.0 as isize;
             std::thread::spawn(move || {
                 let radios = qs_backend::get_radio_states();
                 if let Ok(mut g) = PENDING_RADIOS.lock() {
                     *g = Some(radios);
+                }
+                let media = probe_active_media_session();
+                if let Ok(mut g) = PENDING_MEDIA.lock() {
+                    *g = Some(media);
                 }
                 let devs = qs_backend::scan_bt_devices();
                 if let Ok(mut g) = PENDING_BT.lock() {
@@ -3991,6 +4293,7 @@ pub fn toggle(
                 }
                 let target = HWND(raw as *mut std::ffi::c_void);
                 let _ = PostMessageW(target, WM_RADIOS_READY, WPARAM(0), LPARAM(0));
+                let _ = PostMessageW(target, WM_MEDIA_READY, WPARAM(0), LPARAM(0));
                 let _ = PostMessageW(target, WM_BT_READY, WPARAM(0), LPARAM(0));
             });
         }
@@ -4093,4 +4396,193 @@ pub fn sync_theme(material: BackdropMaterial, accent: AccentPreset, glass_opacit
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_qs_page_metadata_and_access_items() {
+        assert_eq!(QsPage::Main.title(), "");
+        assert_eq!(QsPage::Main.more_label(), "");
+        assert_eq!(QsPage::Main.settings_uri(), "ms-settings:");
+
+        for page in [
+            QsPage::Wifi,
+            QsPage::Bluetooth,
+            QsPage::Power,
+            QsPage::PowerMenu,
+            QsPage::Accessibility,
+            QsPage::Audio,
+        ] {
+            assert!(!page.title().is_empty());
+            assert!(!page.more_label().is_empty());
+            assert!(page.settings_uri().starts_with("ms-settings:"));
+        }
+
+        assert_eq!(ACCESS_ITEMS.len(), 6);
+        for (icon, title, desc, target) in ACCESS_ITEMS {
+            assert!(!icon.is_empty());
+            assert!(!title.is_empty());
+            assert!(!desc.is_empty());
+            assert!(target.ends_with(".exe") || target.starts_with("ms-settings:"));
+        }
+    }
+
+    #[test]
+    fn test_loword_hiword_signed_extraction() {
+        // Negative coordinates (e.g. left secondary monitor at x = -120, y = -45)
+        let x: i16 = -120;
+        let y: i16 = -45;
+        let packed = ((y as u16 as usize) << 16) | (x as u16 as usize);
+        assert_eq!(loword(packed), -120);
+        assert_eq!(hiword(packed), -45);
+
+        // Positive coordinates
+        let packed_pos = ((300u16 as usize) << 16) | (150u16 as usize);
+        assert_eq!(loword(packed_pos), 150);
+        assert_eq!(hiword(packed_pos), 300);
+    }
+
+    #[test]
+    fn test_slider_percent_and_mute_guard_hit_testing() {
+        let track = D2D_RECT_F {
+            left: 60.0,
+            top: 200.0,
+            right: 260.0,
+            bottom: 224.0,
+        };
+        assert_eq!(slider_percent_from_dx(60.0, track), 0);
+        assert_eq!(slider_percent_from_dx(160.0, track), 50);
+        assert_eq!(slider_percent_from_dx(260.0, track), 100);
+        // Out-of-bounds drags clamp cleanly
+        assert_eq!(slider_percent_from_dx(10.0, track), 0);
+        assert_eq!(slider_percent_from_dx(500.0, track), 100);
+
+        // Clicking Mute button area (left of PAD + 39.0 = 55.0) must not grab slider
+        assert!(!is_slider_hit(40.0, 212.0, track));
+        assert!(is_slider_hit(56.0, 212.0, track));
+        assert!(is_slider_hit(270.0, 228.0, track));
+        assert!(!is_slider_hit(160.0, 190.0, track));
+    }
+
+    #[test]
+    fn test_hit_test_zones_reverse_z_order() {
+        let outer = D2D_RECT_F {
+            left: 10.0,
+            top: 10.0,
+            right: 200.0,
+            bottom: 60.0,
+        };
+        let inner = D2D_RECT_F {
+            left: 160.0,
+            top: 10.0,
+            right: 200.0,
+            bottom: 60.0,
+        };
+        let zones = vec![
+            (outer, QsHit::TileToggle(0)),
+            (inner, QsHit::TileExpand(0)),
+        ];
+        assert_eq!(hit_test_zones(&zones, 50.0, 30.0), Some(QsHit::TileToggle(0)));
+        assert_eq!(
+            hit_test_zones(&zones, 180.0, 30.0),
+            Some(QsHit::TileExpand(0))
+        );
+        assert_eq!(hit_test_zones(&zones, 5.0, 30.0), None);
+    }
+
+    #[test]
+    fn test_compute_qs_origin_and_wifi_password_validation() {
+        let mon = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        // Normal bottom-right positioning above taskbar at 100% DPI (margin=8, gap=8)
+        assert_eq!(
+            compute_qs_origin(mon, 1020, 380, 426, 1.0),
+            (1920 - 380 - 8, 1020 - 426 - 8)
+        );
+        // Tiny monitor must clamp safely without panicking
+        let tiny = RECT {
+            left: 100,
+            top: 50,
+            right: 300,
+            bottom: 200,
+        };
+        assert_eq!(compute_qs_origin(tiny, 180, 380, 426, 1.0), (108, 58));
+
+        // WPA2 password minimum 8 Unicode chars
+        assert!(!is_valid_wifi_password("1234567"));
+        assert!(is_valid_wifi_password("12345678"));
+        assert!(!is_valid_wifi_password("áéíóú12")); // 7 chars
+        assert!(is_valid_wifi_password("áéíóú123")); // 8 chars
+    }
+
+    #[test]
+    fn test_scroll_and_focus_navigation_helpers() {
+        assert_eq!(step_scroll_idx(0, -120, 10, 5), 1);
+        assert_eq!(step_scroll_idx(5, -120, 10, 5), 5); // clamped at max_scroll = 5
+        assert_eq!(step_scroll_idx(3, 120, 10, 5), 2);
+        assert_eq!(step_scroll_idx(0, 120, 10, 5), 0);
+        assert_eq!(step_scroll_idx(99, 120, 10, 5), 4);
+
+        assert_eq!(next_focus_idx(None, 0, false), None);
+        assert_eq!(next_focus_idx(None, 4, false), Some(0));
+        assert_eq!(next_focus_idx(None, 4, true), Some(3));
+        assert_eq!(next_focus_idx(Some(3), 4, false), Some(0));
+        assert_eq!(next_focus_idx(Some(0), 4, true), Some(3));
+    }
+
+    #[test]
+    fn test_dual_tile_divider_color_visible_when_active() {
+        let pal = palette(AccentPreset::Emerald, true, 10);
+        let off_div = dual_tile_divider_color(&pal, 0.0);
+        assert!((off_div.r - pal.border.r).abs() < 1e-5);
+        assert!((off_div.a - pal.border.a).abs() < 1e-5);
+
+        let on_div = dual_tile_divider_color(&pal, 1.0);
+        assert!((on_div.r - pal.accent_fg.r).abs() < 1e-5);
+        assert!((on_div.g - pal.accent_fg.g).abs() < 1e-5);
+        assert!((on_div.b - pal.accent_fg.b).abs() < 1e-5);
+        assert!((on_div.a - 0.28).abs() < 1e-5);
+    }
+
+    #[test]
+    fn test_media_card_active_helper() {
+        assert!(!is_media_card_active(&MediaState::default()));
+        assert!(!is_media_card_active(&MediaState {
+            has_media: false,
+            title: "Spotify".to_string(),
+        }));
+        assert!(!is_media_card_active(&MediaState {
+            has_media: true,
+            title: "   ".to_string(),
+        }));
+        assert!(is_media_card_active(&MediaState {
+            has_media: true,
+            title: "Spotify".to_string(),
+        }));
+    }
+
+    #[test]
+    fn test_qs_hit_tooltip_labels() {
+        assert_ne!(
+            qs_hit_tooltip(QsHit::SoundSettings, false),
+            qs_hit_tooltip(QsHit::DisplayRow, false)
+        );
+        assert!(qs_hit_tooltip(QsHit::SoundSettings, false).is_some());
+        assert!(qs_hit_tooltip(QsHit::DisplayRow, false).is_some());
+        assert!(qs_hit_tooltip(QsHit::WinSettings, false).is_some());
+        assert!(qs_hit_tooltip(QsHit::TinyBarSettings, false).is_some());
+        assert!(qs_hit_tooltip(QsHit::PowerMenuBtn, false).is_some());
+        assert_ne!(
+            qs_hit_tooltip(QsHit::MuteBtn, false),
+            qs_hit_tooltip(QsHit::MuteBtn, true)
+        );
+        assert_eq!(qs_hit_tooltip(QsHit::TileToggle(0), false), None);
+    }
 }

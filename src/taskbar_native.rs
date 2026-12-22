@@ -223,6 +223,35 @@ pub fn activate_popup(hwnd: HWND) {
     }
 }
 
+fn is_fullscreen_candidate_class(cls: &str) -> bool {
+    !matches!(
+        cls,
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "TinyStartMenuClass"
+            | "TinyStartPaletteClass"
+            | "TinySettingsWindowClass"
+            | "TinyQuickSettingsClass"
+            | "TinyCalendarClass"
+            | "TinyTrayFlyoutClass"
+            | "TinyGlassMenuClass"
+    )
+}
+
+fn is_maximized_framed_window(is_zoomed: bool, style: u32) -> bool {
+    is_zoomed && (style & (WS_CAPTION.0 | WS_THICKFRAME.0)) != 0
+}
+
+fn rect_covers_monitor(rc: RECT, mon_rc: RECT) -> bool {
+    // 1px tolerance handles DPI-rounded borderless fullscreen windows
+    rc.left <= mon_rc.left + 1
+        && rc.top <= mon_rc.top + 1
+        && rc.right >= mon_rc.right - 1
+        && rc.bottom >= mon_rc.bottom - 1
+}
+
 /// Returns `true` if a non-desktop, non-TinyBar foreground window covers `mon_rc` (fullscreen game/video).
 pub fn is_foreground_fullscreen(own_hwnd: HWND, mon_rc: RECT) -> bool {
     unsafe {
@@ -234,40 +263,21 @@ pub fn is_foreground_fullscreen(own_hwnd: HWND, mon_rc: RECT) -> bool {
         let len = GetClassNameW(fg, &mut class_buf);
         if len > 0 {
             let cls = String::from_utf16_lossy(&class_buf[..len as usize]);
-            if matches!(
-                cls.as_str(),
-                "Progman"
-                    | "WorkerW"
-                    | "Shell_TrayWnd"
-                    | "Shell_SecondaryTrayWnd"
-                    | "TinyStartMenuClass"
-                    | "TinyStartPaletteClass"
-                    | "TinySettingsWindowClass"
-                    | "TinyQuickSettingsClass"
-                    | "TinyCalendarClass"
-                    | "TinyTrayFlyoutClass"
-                    | "TinyGlassMenuClass"
-            ) {
+            if !is_fullscreen_candidate_class(cls.as_str()) {
                 return false;
             }
         }
         let style = GetWindowLongPtrW(fg, GWL_STYLE) as u32;
         // Normal maximized windows (with caption/resize frame) are NOT true fullscreen apps.
         // Without this check, auto_hide=true (work area == full monitor) hides the bar on every maximized app.
-        if IsZoomed(fg).as_bool() && (style & (WS_CAPTION.0 | WS_THICKFRAME.0)) != 0 {
+        if is_maximized_framed_window(IsZoomed(fg).as_bool(), style) {
             return false;
         }
         let mut rc = RECT::default();
         if GetWindowRect(fg, &mut rc).is_err() {
             return false;
         }
-        // Only treat the foreground window as fullscreen if it actually covers `mon_rc`
-        // (1px tolerance handles DPI-rounded borderless fullscreen windows; maximized windows
-        // stop at the work area bottom above TinyBar so they are never hidden).
-        rc.left <= mon_rc.left + 1
-            && rc.top <= mon_rc.top + 1
-            && rc.right >= mon_rc.right - 1
-            && rc.bottom >= mon_rc.bottom - 1
+        rect_covers_monitor(rc, mon_rc)
     }
 }
 
@@ -504,6 +514,29 @@ struct ResizeZoomedCtx {
     mon_rc: RECT,
 }
 
+fn compute_zoomed_window_new_height(
+    win_rc: RECT,
+    frame_rc: RECT,
+    work_rc: RECT,
+    mon_rc: RECT,
+) -> Option<i32> {
+    // Only adjust windows whose center lies on the target monitor (handles both horizontal
+    // and vertically stacked multi-monitor layouts without corrupting secondary monitors).
+    let cx = (frame_rc.left + frame_rc.right) / 2;
+    let cy = (frame_rc.top + frame_rc.bottom) / 2;
+    if cx < mon_rc.left || cx >= mon_rc.right || cy < mon_rc.top || cy >= mon_rc.bottom {
+        return None;
+    }
+    let border_b = (win_rc.bottom - frame_rc.bottom).max(0);
+    if (frame_rc.bottom - work_rc.bottom).abs() > 1 {
+        let new_h = (work_rc.bottom + border_b) - win_rc.top;
+        if new_h > 100 {
+            return Some(new_h);
+        }
+    }
+    None
+}
+
 unsafe extern "system" fn resize_zoomed_enum(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let ctx = &*(lparam.0 as *const ResizeZoomedCtx);
     if hwnd == ctx.own_hwnd || !IsWindowVisible(hwnd).as_bool() || !IsZoomed(hwnd).as_bool() {
@@ -545,31 +578,17 @@ unsafe extern "system" fn resize_zoomed_enum(hwnd: HWND, lparam: LPARAM) -> BOOL
         &mut frame_rc as *mut RECT as *mut c_void,
         std::mem::size_of::<RECT>() as u32,
     );
-    // Only adjust windows whose center lies on the primary monitor (handles both horizontal
-    // and vertically stacked multi-monitor layouts without corrupting secondary monitors).
-    let cx = (frame_rc.left + frame_rc.right) / 2;
-    let cy = (frame_rc.top + frame_rc.bottom) / 2;
-    if cx < ctx.mon_rc.left
-        || cx >= ctx.mon_rc.right
-        || cy < ctx.mon_rc.top
-        || cy >= ctx.mon_rc.bottom
+    if let Some(new_h) = compute_zoomed_window_new_height(win_rc, frame_rc, ctx.work_rc, ctx.mon_rc)
     {
-        return BOOL(1);
-    }
-    let border_b = (win_rc.bottom - frame_rc.bottom).max(0);
-    if (frame_rc.bottom - ctx.work_rc.bottom).abs() > 1 {
-        let new_h = (ctx.work_rc.bottom + border_b) - win_rc.top;
-        if new_h > 100 {
-            let _ = SetWindowPos(
-                hwnd,
-                HWND::default(),
-                win_rc.left,
-                win_rc.top,
-                win_rc.right - win_rc.left,
-                new_h,
-                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE,
-            );
-        }
+        let _ = SetWindowPos(
+            hwnd,
+            HWND::default(),
+            win_rc.left,
+            win_rc.top,
+            win_rc.right - win_rc.left,
+            new_h,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE,
+        );
     }
     BOOL(1)
 }
@@ -628,6 +647,70 @@ impl PendingBarPosition {
     }
 }
 
+fn compute_reserve_height(
+    mode: BarMode,
+    height_px: i32,
+    margin_px: i32,
+    auto_hide: bool,
+    is_primary: bool,
+    native_hidden: bool,
+) -> i32 {
+    if auto_hide || !is_primary || !native_hidden {
+        0
+    } else {
+        match mode {
+            BarMode::Floating => height_px + margin_px + 2,
+            BarMode::Edge => height_px,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_bar_rect(
+    mode: BarMode,
+    height_px: i32,
+    margin_px: i32,
+    desired_width_px: i32,
+    compact_width: bool,
+    hide_offset_px: i32,
+    mon_rc: RECT,
+) -> (i32, i32, i32, i32) {
+    let screen_w = (mon_rc.right - mon_rc.left).max(320);
+    let (win_x, base_y, win_w, win_h) = match mode {
+        BarMode::Floating => {
+            let max_w = (screen_w - margin_px * 2).max(260);
+            let w = if compact_width {
+                desired_width_px.clamp(220, max_w)
+            } else {
+                max_w
+            };
+            let x = mon_rc.left + (screen_w - w) / 2;
+            let y = mon_rc.bottom - height_px - margin_px;
+            (x, y, w, height_px)
+        }
+        BarMode::Edge => {
+            if compact_width {
+                let w = desired_width_px.clamp(220, screen_w);
+                let x = mon_rc.left + (screen_w - w) / 2;
+                (x, mon_rc.bottom - height_px, w, height_px)
+            } else {
+                (mon_rc.left, mon_rc.bottom - height_px, screen_w, height_px)
+            }
+        }
+    };
+    (win_x, base_y + hide_offset_px, win_w, win_h)
+}
+
+fn compute_bar_pos_flags(
+    keep_hidden_fullscreen: bool,
+) -> windows::Win32::UI::WindowsAndMessaging::SET_WINDOW_POS_FLAGS {
+    if keep_hidden_fullscreen {
+        SWP_NOACTIVATE | SWP_HIDEWINDOW
+    } else {
+        SWP_NOACTIVATE | SWP_SHOWWINDOW
+    }
+}
+
 /// Manages desktop work-area reservation so maximized windows never overlap TinyBar,
 /// without calling SHAppBarMessage (which wakes up Explorer's hidden Shell_TrayWnd).
 pub struct AppBarGuard {
@@ -679,14 +762,14 @@ impl AppBarGuard {
             let screen_h = (mon_rc.bottom - mon_rc.top).max(240);
             let is_primary = mon_rc.left == 0 && mon_rc.top == 0;
 
-            let reserve_h = if auto_hide || !is_primary || !is_native_hidden() {
-                0
-            } else {
-                match mode {
-                    BarMode::Floating => height_px + margin_px + 2,
-                    BarMode::Edge => height_px,
-                }
-            };
+            let reserve_h = compute_reserve_height(
+                mode,
+                height_px,
+                margin_px,
+                auto_hide,
+                is_primary,
+                is_native_hidden(),
+            );
 
             let mut resize_workarea: Option<(RECT, RECT)> = None;
             if is_native_hidden() && is_primary {
@@ -744,36 +827,17 @@ impl AppBarGuard {
                 }
             }
 
-            let (win_x, base_y, win_w, win_h) = match mode {
-                BarMode::Floating => {
-                    let max_w = (screen_w - margin_px * 2).max(260);
-                    let w = if compact_width {
-                        desired_width_px.clamp(220, max_w)
-                    } else {
-                        max_w
-                    };
-                    let x = mon_rc.left + (screen_w - w) / 2;
-                    let y = mon_rc.bottom - height_px - margin_px;
-                    (x, y, w, height_px)
-                }
-                BarMode::Edge => {
-                    if compact_width {
-                        let w = desired_width_px.clamp(220, screen_w);
-                        let x = mon_rc.left + (screen_w - w) / 2;
-                        (x, mon_rc.bottom - height_px, w, height_px)
-                    } else {
-                        (mon_rc.left, mon_rc.bottom - height_px, screen_w, height_px)
-                    }
-                }
-            };
-
-            let win_y = base_y + hide_offset_px;
+            let (win_x, win_y, win_w, win_h) = compute_bar_rect(
+                mode,
+                height_px,
+                margin_px,
+                desired_width_px,
+                compact_width,
+                hide_offset_px,
+                mon_rc,
+            );
             // Never pass SWP_SHOWWINDOW while hidden behind a fullscreen app!
-            let flags = if keep_hidden_fullscreen {
-                SWP_NOACTIVATE | SWP_HIDEWINDOW
-            } else {
-                SWP_NOACTIVATE | SWP_SHOWWINDOW
-            };
+            let flags = compute_bar_pos_flags(keep_hidden_fullscreen);
 
             PendingBarPosition {
                 hwnd: self.hwnd,
@@ -859,5 +923,142 @@ pub fn dismiss_native_start_menu_if_open() -> bool {
     }
     let fg = unsafe { GetForegroundWindow() };
     dismiss_native_start_menu_hwnd(fg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn test_compute_bar_rect_floating_and_edge_modes() {
+        let primary = rect(0, 0, 1920, 1080);
+        assert_eq!(
+            compute_bar_rect(BarMode::Floating, 48, 8, 600, false, 0, primary),
+            (8, 1024, 1904, 48)
+        );
+        // Compact width centered and clamped to [220, max_w]
+        assert_eq!(
+            compute_bar_rect(BarMode::Floating, 48, 8, 100, true, 10, primary),
+            (850, 1034, 220, 48)
+        );
+        assert_eq!(
+            compute_bar_rect(BarMode::Edge, 44, 8, 500, false, 0, primary),
+            (0, 1036, 1920, 44)
+        );
+
+        // Secondary monitor offset to the right
+        let secondary = rect(1920, 0, 3200, 720);
+        assert_eq!(
+            compute_bar_rect(BarMode::Edge, 40, 6, 400, true, 0, secondary),
+            (1920 + (1280 - 400) / 2, 680, 400, 40)
+        );
+    }
+
+    #[test]
+    fn test_compute_reserve_height_rules() {
+        assert_eq!(
+            compute_reserve_height(BarMode::Floating, 48, 8, false, true, true),
+            58
+        );
+        assert_eq!(
+            compute_reserve_height(BarMode::Edge, 48, 8, false, true, true),
+            48
+        );
+        // Auto-hide, secondary monitor, or native bar visible => 0 reservation
+        assert_eq!(
+            compute_reserve_height(BarMode::Floating, 48, 8, true, true, true),
+            0
+        );
+        assert_eq!(
+            compute_reserve_height(BarMode::Floating, 48, 8, false, false, true),
+            0
+        );
+        assert_eq!(
+            compute_reserve_height(BarMode::Edge, 48, 8, false, true, false),
+            0
+        );
+    }
+
+    #[test]
+    fn test_fullscreen_detection_helpers() {
+        let mon = rect(0, 0, 1920, 1080);
+        assert!(rect_covers_monitor(mon, mon));
+        // 1px DPI rounding tolerance
+        assert!(rect_covers_monitor(rect(1, 1, 1919, 1079), mon));
+        // 2px shortfall is not fullscreen
+        assert!(!rect_covers_monitor(rect(0, 0, 1920, 1078), mon));
+
+        assert!(!is_fullscreen_candidate_class("Progman"));
+        assert!(!is_fullscreen_candidate_class("Shell_TrayWnd"));
+        assert!(!is_fullscreen_candidate_class("TinyQuickSettingsClass"));
+        assert!(is_fullscreen_candidate_class("Chrome_WidgetWin_1"));
+
+        assert!(is_maximized_framed_window(true, WS_CAPTION.0));
+        assert!(is_maximized_framed_window(true, WS_THICKFRAME.0));
+        assert!(!is_maximized_framed_window(true, 0)); // borderless fullscreen
+        assert!(!is_maximized_framed_window(false, WS_CAPTION.0));
+    }
+
+    #[test]
+    fn test_compute_zoomed_window_new_height() {
+        let mon = rect(0, 0, 1920, 1080);
+        let work = rect(0, 0, 1920, 1022);
+        // Window with 8px invisible DWM shadow border on top/bottom
+        let win_rc = rect(-8, -8, 1928, 1088);
+        let frame_rc = rect(0, 0, 1920, 1080);
+        // Expected new_h = (1022 + 8) - (-8) = 1038
+        assert_eq!(
+            compute_zoomed_window_new_height(win_rc, frame_rc, work, mon),
+            Some(1038)
+        );
+
+        // Already within 1px of work area bottom => no resize
+        assert_eq!(
+            compute_zoomed_window_new_height(
+                rect(0, 0, 1920, 1023),
+                rect(0, 0, 1920, 1023),
+                work,
+                mon
+            ),
+            None
+        );
+
+        // Window centered on secondary monitor => untouched
+        assert_eq!(
+            compute_zoomed_window_new_height(
+                rect(1920, 0, 3840, 1080),
+                rect(1920, 0, 3840, 1080),
+                work,
+                mon
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn test_utf16_eq_ascii_and_pending_flags() {
+        let wide: Vec<u16> = "Windows.UI.Core.CoreWindow".encode_utf16().collect();
+        assert!(utf16_eq_ascii(&wide, "Windows.UI.Core.CoreWindow"));
+        assert!(!utf16_eq_ascii(&wide, "Windows.UI.Core"));
+        assert!(!utf16_eq_ascii(&wide, "Windows.UI.Core.CoreWindox"));
+        assert!(!utf16_eq_ascii(&[0x00E9], "e"));
+
+        let hidden_flags = compute_bar_pos_flags(true);
+        assert_ne!(hidden_flags.0 & SWP_HIDEWINDOW.0, 0);
+        assert_eq!(hidden_flags.0 & SWP_SHOWWINDOW.0, 0);
+
+        let shown_flags = compute_bar_pos_flags(false);
+        assert_ne!(shown_flags.0 & SWP_SHOWWINDOW.0, 0);
+        assert_eq!(shown_flags.0 & SWP_HIDEWINDOW.0, 0);
+    }
 }
 

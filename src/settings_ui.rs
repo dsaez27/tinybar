@@ -24,18 +24,21 @@ use windows::Win32::Graphics::DirectWrite::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{InvalidateRect, ScreenToClient, ValidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
     VK_DOWN, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, IsWindowVisible, KillTimer, LoadCursorW,
-    PostMessageW, RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow,
-    CS_HREDRAW, CS_VREDRAW, HTCAPTION, HTCLIENT, HWND_TOP, IDC_ARROW, SWP_NOACTIVATE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WM_CAPTURECHANGED, WM_CLOSE, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCACTIVATE, WM_NCHITTEST, WM_PAINT, WM_TIMER, WNDCLASSEXW, WS_EX_APPWINDOW, WS_POPUP,
+    AllowSetForegroundWindow, BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    GetForegroundWindow, GetWindowThreadProcessId, IsIconic, IsWindowVisible, KillTimer,
+    LoadCursorW, PostMessageW, RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowPos,
+    ShowWindow, ASFW_ANY, CS_HREDRAW, CS_VREDRAW, HTCAPTION, HTCLIENT, HWND_NOTOPMOST, HWND_TOP,
+    HWND_TOPMOST, IDC_ARROW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SW_HIDE, SW_RESTORE, SW_SHOW, WM_CAPTURECHANGED, WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE,
+    WM_NCHITTEST, WM_PAINT, WM_TIMER, WNDCLASSEXW, WS_EX_APPWINDOW, WS_POPUP,
 };
 
 use crate::backdrop;
@@ -475,13 +478,13 @@ impl SettingsState {
             // Mapping settings_opacity (20..=100) to a readable alpha floor prevents raw bleed-through
             // of terminal/browser text behind Settings labels.
             self.rt.Clear(Some(&crate::theme::rgba(0.0, 0.0, 0.0, 0.0)));
-            let op_t = ((self.cfg.settings_opacity.clamp(20, 100) - 20) as f32) / 80.0;
+            let op_t = settings_opacity_fraction(self.cfg.settings_opacity);
             let tint_col = if dark {
-                let a = 0.24 + op_t * 0.74; // 0.24 (very translucent glass) .. 0.98 (solid)
-                rgba(0.095, 0.10, 0.115, a)
+                let a = 0.20 + op_t * 0.78; // 0.20 (genuine translucent glass at 20%) .. 0.98 (solid)
+                rgba(0.08, 0.085, 0.10, a)
             } else {
-                let a = 0.28 + op_t * 0.70; // 0.28 (very translucent light) .. 0.98 (solid)
-                rgba(0.955, 0.96, 0.975, a)
+                let a = 0.22 + op_t * 0.76; // 0.22 (translucent light) .. 0.98 (solid)
+                rgba(0.96, 0.965, 0.98, a)
             };
             if let Ok(bg_b) = self.rt.CreateSolidColorBrush(&tint_col, None) {
                 self.rt.FillRectangle(
@@ -858,6 +861,7 @@ impl SettingsState {
                             &green_b,
                             &sw_off_b,
                             &white_b,
+                            &fg_b,
                         );
                     }
 
@@ -917,8 +921,8 @@ impl SettingsState {
                         ),
                         (
                             "\u{E838}", // FolderOpen / Explorer
-                            "Restaurar Explorer de Windows",
-                            "Quita TinyBar como Shell del sistema e inicia explorer.exe",
+                            "Restaurar barra nativa de Windows",
+                            "Muestra la barra nativa de Explorer y desactiva el reemplazo",
                             "Restaurar",
                             Action::RestoreExplorer,
                             false,
@@ -1258,9 +1262,11 @@ impl SettingsState {
                     y += 22.0;
                     draw_card(&self.rt, cx, y, cw, 54.0, &card_b, &border_b);
 
+                    let s_label_w = 56.0_f32;
+                    let s_track_left = cx + 14.0 + s_label_w + 8.0;
                     let s_track_cy = y + 27.0;
                     self.settings_slider_rect = Some(D2D_RECT_F {
-                        left: track_left,
+                        left: s_track_left,
                         top: y + 8.0,
                         right: track_right,
                         bottom: y + 46.0,
@@ -1268,11 +1274,11 @@ impl SettingsState {
                     draw_text(
                         &self.rt,
                         &self.pill_fmt,
-                        "20%",
+                        "Mín 20%",
                         D2D_RECT_F {
                             left: cx + 10.0,
                             top: y + 12.0,
-                            right: cx + 10.0 + label_w,
+                            right: cx + 10.0 + s_label_w,
                             bottom: y + 42.0,
                         },
                         &muted_b,
@@ -1291,7 +1297,7 @@ impl SettingsState {
                     );
                     let s_track_bg = D2D1_ROUNDED_RECT {
                         rect: D2D_RECT_F {
-                            left: track_left,
+                            left: s_track_left,
                             top: s_track_cy - track_h * 0.5,
                             right: track_right,
                             bottom: s_track_cy + track_h * 0.5,
@@ -1300,12 +1306,12 @@ impl SettingsState {
                         radiusY: 2.5,
                     };
                     self.rt.FillRoundedRectangle(&s_track_bg, &sw_off_b);
-                    let s_frac = ((self.cfg.settings_opacity.clamp(20, 100) - 20) as f32) / 80.0;
-                    let s_thumb_x = track_left + s_frac * (track_right - track_left);
-                    if s_thumb_x > track_left + 1.0 {
+                    let s_frac = settings_opacity_fraction(self.cfg.settings_opacity);
+                    let s_thumb_x = s_track_left + s_frac * (track_right - s_track_left);
+                    if s_thumb_x > s_track_left + 1.0 {
                         let s_fill = D2D1_ROUNDED_RECT {
                             rect: D2D_RECT_F {
-                                left: track_left,
+                                left: s_track_left,
                                 top: s_track_cy - track_h * 0.5,
                                 right: s_thumb_x,
                                 bottom: s_track_cy + track_h * 0.5,
@@ -1591,6 +1597,7 @@ impl SettingsState {
                         &green_b,
                         &sw_off_b,
                         &white_b,
+                        &fg_b,
                     );
 
                     // Divider + auto-hide toggle
@@ -1659,6 +1666,7 @@ impl SettingsState {
                         &green_b,
                         &sw_off_b,
                         &white_b,
+                        &fg_b,
                     );
                     y += 184.0;
 
@@ -1825,6 +1833,7 @@ impl SettingsState {
                             &green_b,
                             &sw_off_b,
                             &white_b,
+                            &fg_b,
                         );
                     }
                     y += card_h + 22.0;
@@ -1922,6 +1931,7 @@ impl SettingsState {
                             &green_b,
                             &sw_off_b,
                             &white_b,
+                            &fg_b,
                         );
                     }
                     y += pal_card_h + 12.0;
@@ -2031,22 +2041,9 @@ impl SettingsState {
                 let thumb_h = (track_h * (view_h / content_h)).clamp(28.0, track_h);
                 let ratio = self.scroll_y / self.max_scroll;
                 let ty = clip_top + 4.0 + ratio * (track_h - thumb_h);
-                let sb_col = if self.dark {
-                    rgba(1.0, 1.0, 1.0, 0.24)
-                } else {
-                    rgba(0.0, 0.0, 0.0, 0.22)
-                };
+                let sb_col = scrollbar_thumb_color(self.dark, self.scroll_anim_running);
                 if let Ok(sb_b) = self.rt.CreateSolidColorBrush(&sb_col, None) {
-                    let sb_rr = D2D1_ROUNDED_RECT {
-                        rect: D2D_RECT_F {
-                            left: w - 8.5,
-                            top: ty,
-                            right: w - 4.5,
-                            bottom: ty + thumb_h,
-                        },
-                        radiusX: 2.0,
-                        radiusY: 2.0,
-                    };
+                    let sb_rr = scrollbar_thumb_rect(w, ty, thumb_h);
                     self.rt.FillRoundedRectangle(&sb_rr, &sb_b);
                 }
             }
@@ -2054,9 +2051,9 @@ impl SettingsState {
             if let Some(menu) = pending_dropdown {
                 if menu.rect.bottom > clip_top && menu.rect.top < clip_bottom {
                 let menu_col = if self.dark {
-                    rgba(0.145, 0.15, 0.168, 0.98)
+                    rgba(0.145, 0.15, 0.168, 1.0)
                 } else {
-                    rgba(0.985, 0.985, 0.992, 0.98)
+                    rgba(0.985, 0.985, 0.992, 1.0)
                 };
                 if let Ok(menu_b) = self.rt.CreateSolidColorBrush(&menu_col, None) {
                     let row_h = 36.0_f32;
@@ -2265,6 +2262,7 @@ unsafe fn draw_card(
     rt.DrawRoundedRectangle(&rr, border, 1.0, None);
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn draw_switch(
     rt: &ID2D1HwndRenderTarget,
     x: f32,
@@ -2272,7 +2270,8 @@ unsafe fn draw_switch(
     on: bool,
     on_b: &ID2D1SolidColorBrush,
     off_b: &ID2D1SolidColorBrush,
-    thumb_b: &ID2D1SolidColorBrush,
+    thumb_on_b: &ID2D1SolidColorBrush,
+    thumb_off_b: &ID2D1SolidColorBrush,
 ) {
     let rr = D2D1_ROUNDED_RECT {
         rect: D2D_RECT_F {
@@ -2292,7 +2291,7 @@ unsafe fn draw_switch(
             radiusX: 7.0,
             radiusY: 7.0,
         },
-        thumb_b,
+        if on { thumb_on_b } else { thumb_off_b },
     );
 }
 
@@ -2312,6 +2311,59 @@ unsafe fn draw_text(
         D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_NONE,
         DWRITE_MEASURING_MODE_NATURAL,
     );
+}
+
+/// Maps `settings_opacity` (clamped to `20..=100`) to a normalized `0.0..=1.0` fraction.
+fn settings_opacity_fraction(opacity: u8) -> f32 {
+    ((opacity.clamp(20, 100) - 20) as f32) / 80.0
+}
+
+/// Returns a >= 3:1 contrast scrollbar thumb color for dark/light surfaces, boosted while scrolling.
+fn scrollbar_thumb_color(dark: bool, active: bool) -> windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F {
+    if dark {
+        if active {
+            rgba(0.86, 0.88, 0.92, 0.92)
+        } else {
+            rgba(0.74, 0.76, 0.80, 0.80)
+        }
+    } else if active {
+        rgba(0.20, 0.22, 0.26, 0.92)
+    } else {
+        rgba(0.32, 0.34, 0.38, 0.80)
+    }
+}
+
+/// Builds the 6.0 DIP wide rounded-pill geometry for the content area scrollbar thumb.
+fn scrollbar_thumb_rect(w: f32, ty: f32, thumb_h: f32) -> D2D1_ROUNDED_RECT {
+    D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F {
+            left: w - 10.0,
+            top: ty,
+            right: w - 4.0,
+            bottom: ty + thumb_h,
+        },
+        radiusX: 3.0,
+        radiusY: 3.0,
+    }
+}
+
+/// Converts a horizontal pointer position inside `[left, right]` into an integer slider value
+/// clamped to `[min_val, max_val]`.
+fn slider_value_u8(dx: f32, left: f32, right: f32, min_val: u8, max_val: u8) -> u8 {
+    let span = (right - left).max(1.0);
+    let frac = ((dx - left) / span).clamp(0.0, 1.0);
+    let lo = min_val.min(max_val) as f32;
+    let hi = min_val.max(max_val) as f32;
+    (lo + frac * (hi - lo)).round() as u8
+}
+
+/// Centers a window of size `(win_w, win_h)` inside `mon`, clamped to monitor bounds.
+fn centered_window_origin(mon: RECT, win_w: i32, win_h: i32) -> (i32, i32) {
+    let mw = mon.right - mon.left;
+    let mh = mon.bottom - mon.top;
+    let x = (mon.left + (mw - win_w) / 2).clamp(mon.left, (mon.right - win_w).max(mon.left));
+    let y = (mon.top + (mh - win_h) / 2).clamp(mon.top, (mon.bottom - win_h).max(mon.top));
+    (x, y)
 }
 
 fn loword(val: usize) -> i16 {
@@ -2622,9 +2674,7 @@ unsafe extern "system" fn settings_wndproc(
                                 {
                                     st.dragging_opacity = true;
                                     captured = true;
-                                    let frac =
-                                        ((dx - r.left) / (r.right - r.left)).clamp(0.0, 1.0);
-                                    let op = (frac * 100.0).round() as u8;
+                                    let op = slider_value_u8(dx, r.left, r.right, 0, 100);
                                     st.cfg.glass_opacity = op;
                                     st.post_live_opacity(op);
                                     st.request_paint();
@@ -2641,10 +2691,8 @@ unsafe extern "system" fn settings_wndproc(
                                     {
                                         st.dragging_settings_opacity = true;
                                         captured = true;
-                                        let frac =
-                                            ((dx - r.left) / (r.right - r.left)).clamp(0.0, 1.0);
-                                        let op = (20.0 + frac * 80.0).round() as u8;
-                                        st.cfg.settings_opacity = op;
+                                        st.cfg.settings_opacity =
+                                            slider_value_u8(dx, r.left, r.right, 20, 100);
                                         st.request_paint();
                                     }
                                 }
@@ -2712,8 +2760,7 @@ unsafe extern "system" fn settings_wndproc(
                         let dy = py / sc;
                         if st.dragging_opacity {
                             if let Some(r) = st.opacity_slider_rect {
-                                let frac = ((dx - r.left) / (r.right - r.left)).clamp(0.0, 1.0);
-                                let op = (frac * 100.0).round() as u8;
+                                let op = slider_value_u8(dx, r.left, r.right, 0, 100);
                                 if op != st.cfg.glass_opacity {
                                     st.cfg.glass_opacity = op;
                                     st.post_live_opacity(op);
@@ -2724,8 +2771,7 @@ unsafe extern "system" fn settings_wndproc(
                         }
                         if st.dragging_settings_opacity {
                             if let Some(r) = st.settings_slider_rect {
-                                let frac = ((dx - r.left) / (r.right - r.left)).clamp(0.0, 1.0);
-                                let op = (20.0 + frac * 80.0).round() as u8;
+                                let op = slider_value_u8(dx, r.left, r.right, 20, 100);
                                 if op != st.cfg.settings_opacity {
                                     st.cfg.settings_opacity = op;
                                     st.request_paint();
@@ -3079,23 +3125,61 @@ pub fn open(owner_hwnd: HWND, notify_msg: u32, cfg: &Config, dark: bool) {
                 width: px_w as u32,
                 height: px_h as u32,
             });
-            backdrop::apply_frosted_window_backdrop(st.hwnd, dark);
             Some((st.hwnd, px_w, px_h))
         }
     });
 
     if let Some((hwnd, px_w, px_h)) = show_params {
         unsafe {
+            backdrop::apply_frosted_window_backdrop(hwnd, dark);
             if !IsWindowVisible(hwnd).as_bool() {
                 let mut cur = POINT::default();
                 let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut cur);
                 let mon = taskbar_native::monitor_rect_at(cur.x, cur.y);
-                let x = mon.left + ((mon.right - mon.left) - px_w) / 2;
-                let y = mon.top + ((mon.bottom - mon.top) - px_h) / 2;
+                let (x, y) = centered_window_origin(mon, px_w, px_h);
                 let _ = SetWindowPos(hwnd, HWND_TOP, x, y, px_w, px_h, SWP_SHOWWINDOW);
             }
-            let _ = ShowWindow(hwnd, SW_SHOW);
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            } else {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+            }
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+            // Briefly pulse TOPMOST -> NOTOPMOST so an already-open Settings window rises
+            // above other apps (e.g. Chrome) even if TinyStart just hid and yielded focus.
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_NOTOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+            let fg = GetForegroundWindow();
+            let fg_thread = if fg.is_invalid() {
+                0
+            } else {
+                GetWindowThreadProcessId(fg, None)
+            };
+            let cur_thread = GetCurrentThreadId();
+            let attached = fg_thread != 0
+                && fg_thread != cur_thread
+                && AttachThreadInput(cur_thread, fg_thread, true).as_bool();
+            let _ = BringWindowToTop(hwnd);
             let _ = SetForegroundWindow(hwnd);
+            if attached {
+                let _ = AttachThreadInput(cur_thread, fg_thread, false);
+            }
             let _ = InvalidateRect(hwnd, None, false);
         }
     }
@@ -3115,4 +3199,114 @@ pub fn sync_theme(dark: bool) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_tab_metadata_complete() {
+        let tabs = Tab::all();
+        assert_eq!(tabs.len(), 4);
+        assert_eq!(tabs[0].label(), "General");
+        assert_eq!(tabs[1].label(), "Apariencia");
+        assert_eq!(tabs[2].label(), "Módulos");
+        assert_eq!(tabs[3].label(), "Acerca de");
+        for tab in tabs {
+            assert!(!tab.glyph().is_empty());
+            assert!(!tab.label().is_empty());
+        }
+    }
+
+    #[test]
+    fn test_settings_opacity_fraction_clamps() {
+        assert!((settings_opacity_fraction(0) - 0.0).abs() < 1e-6);
+        assert!((settings_opacity_fraction(20) - 0.0).abs() < 1e-6);
+        assert!((settings_opacity_fraction(60) - 0.5).abs() < 1e-6);
+        assert!((settings_opacity_fraction(100) - 1.0).abs() < 1e-6);
+        assert!((settings_opacity_fraction(255) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_slider_value_u8_ranges_and_bounds() {
+        assert_eq!(slider_value_u8(0.0, 100.0, 300.0, 0, 100), 0);
+        assert_eq!(slider_value_u8(100.0, 100.0, 300.0, 0, 100), 0);
+        assert_eq!(slider_value_u8(200.0, 100.0, 300.0, 0, 100), 50);
+        assert_eq!(slider_value_u8(400.0, 100.0, 300.0, 0, 100), 100);
+        // Settings opacity range (20..=100)
+        assert_eq!(slider_value_u8(100.0, 100.0, 300.0, 20, 100), 20);
+        assert_eq!(slider_value_u8(200.0, 100.0, 300.0, 20, 100), 60);
+        assert_eq!(slider_value_u8(300.0, 100.0, 300.0, 20, 100), 100);
+        // Degenerate zero-width slider must not divide by zero or panic
+        assert_eq!(slider_value_u8(150.0, 100.0, 100.0, 20, 100), 100);
+    }
+
+    #[test]
+    fn test_centered_window_origin() {
+        let mon = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        assert_eq!(centered_window_origin(mon, 760, 640), (580, 220));
+        // Secondary monitor with negative coordinates
+        let sec = RECT {
+            left: -1920,
+            top: 100,
+            right: 0,
+            bottom: 1180,
+        };
+        assert_eq!(centered_window_origin(sec, 760, 640), (-1340, 320));
+        // Window larger than monitor clamps cleanly to monitor top-left
+        let tiny = RECT {
+            left: 50,
+            top: 40,
+            right: 450,
+            bottom: 340,
+        };
+        assert_eq!(centered_window_origin(tiny, 950, 800), (50, 40));
+    }
+
+    #[test]
+    fn test_loword_hiword_signed_coords() {
+        let packed = (((-12i16 as u16) as usize) << 16) | ((640i16 as u16) as usize);
+        assert_eq!(loword(packed), 640);
+        assert_eq!(hiword(packed), -12);
+    }
+
+    #[test]
+    fn test_scrollbar_thumb_geometry_and_wcag_contrast() {
+        let rr = scrollbar_thumb_rect(760.0, 120.0, 80.0);
+        assert!((rr.rect.right - rr.rect.left - 6.0).abs() < 1e-4);
+        assert!((rr.radiusX - 3.0).abs() < 1e-4);
+        assert!((rr.radiusY - 3.0).abs() < 1e-4);
+
+        let blend = |fg: windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F,
+                     bg: windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F| {
+            let a = fg.a;
+            rgba(
+                fg.r * a + bg.r * (1.0 - a),
+                fg.g * a + bg.g * (1.0 - a),
+                fg.b * a + bg.b * (1.0 - a),
+                1.0,
+            )
+        };
+
+        let dark_bg = rgba(0.15, 0.16, 0.18, 1.0);
+        let light_bg = rgba(0.955, 0.96, 0.975, 1.0);
+        for active in [false, true] {
+            let d_thumb = blend(scrollbar_thumb_color(true, active), dark_bg);
+            assert!(
+                crate::theme::contrast_ratio(d_thumb, dark_bg) >= 3.0,
+                "dark scrollbar contrast below 3:1 (active={active})"
+            );
+            let l_thumb = blend(scrollbar_thumb_color(false, active), light_bg);
+            assert!(
+                crate::theme::contrast_ratio(l_thumb, light_bg) >= 3.0,
+                "light scrollbar contrast below 3:1 (active={active})"
+            );
+        }
+    }
 }

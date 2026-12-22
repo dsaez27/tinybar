@@ -278,41 +278,65 @@ impl Config {
     }
 
     pub fn load() -> Self {
+        Self::load_from_path(&Self::config_path())
+    }
+
+    pub fn load_from_path(path: &std::path::Path) -> Self {
         const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
-        let path = Self::config_path();
         if path.exists() {
-            let within_limit = fs::metadata(&path)
+            let within_limit = fs::metadata(path)
                 .map(|m| m.len() <= MAX_CONFIG_BYTES)
                 .unwrap_or(false);
             if within_limit {
-                if let Ok(content) = fs::read_to_string(&path) {
+                if let Ok(content) = fs::read_to_string(path) {
                     if let Ok(mut cfg) = toml::from_str::<Config>(&content) {
                         cfg.sanitize();
                         return cfg;
                     }
                 }
             }
-            // Rotate previous backup (.toml.bak -> .toml.bak2) before overwriting
-            let bak = path.with_extension("toml.bak");
-            let bak2 = path.with_extension("toml.bak2");
-            if bak.exists() {
-                let _ = fs::rename(&bak, &bak2);
-            }
-            let _ = fs::copy(&path, &bak);
+            Self::backup_corrupt_config(path, MAX_CONFIG_BYTES);
             return Self::default();
         }
         let cfg = Self::default();
-        let _ = cfg.save();
+        let _ = cfg.save_to_path(path);
         cfg
     }
 
+    /// Creates a single `.bak` backup of a corrupt/unreadable config file.
+    /// Avoids rotating `.bak` -> `.bak2` when `.bak` already holds identical content
+    /// (for example when `Config::load()` is called multiple times during a single startup).
+    fn backup_corrupt_config(path: &std::path::Path, max_compare_bytes: u64) {
+        let bak = path.with_extension("toml.bak");
+        let bak2 = path.with_extension("toml.bak2");
+        if bak.exists() {
+            let same_content = match (fs::metadata(path), fs::metadata(&bak)) {
+                (Ok(m1), Ok(m2)) if m1.len() == m2.len() && m1.len() <= max_compare_bytes => {
+                    matches!((fs::read(path), fs::read(&bak)), (Ok(a), Ok(b)) if a == b)
+                }
+                _ => false,
+            };
+            if same_content {
+                return;
+            }
+            let _ = fs::rename(&bak, &bak2);
+        }
+        let _ = fs::copy(path, &bak);
+    }
+
     pub fn save(&self) -> Result<(), String> {
-        let path = Self::config_path();
+        self.save_to_path(&Self::config_path())
+    }
+
+    fn save_to_path(&self, path: &std::path::Path) -> Result<(), String> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let _ = fs::create_dir_all(parent);
+        }
         let text = toml::to_string_pretty(self).map_err(|e| e.to_string())?;
         let tmp = path.with_extension("toml.tmp");
         fs::write(&tmp, &text).map_err(|e| e.to_string())?;
-        if fs::rename(&tmp, &path).is_err() {
-            fs::write(&path, &text).map_err(|e| e.to_string())?;
+        if fs::rename(&tmp, path).is_err() {
+            fs::write(path, &text).map_err(|e| e.to_string())?;
             let _ = fs::remove_file(&tmp);
         }
         Ok(())
@@ -424,5 +448,86 @@ mod tests {
         assert!(parsed.modules.show_desktop);
         assert!(parsed.palette_sections.recent);
         assert!(parsed.palette_sections.ai);
+    }
+
+    struct TempTestDir(PathBuf);
+
+    impl TempTestDir {
+        fn new(tag: &str) -> Self {
+            let pid = std::process::id();
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let dir = std::env::temp_dir().join(format!("tinybar_cfg_test_{tag}_{pid}_{nanos}"));
+            let _ = fs::create_dir_all(&dir);
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempTestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn test_invalid_config_creates_single_bak_only() {
+        let dir = TempTestDir::new("single_bak");
+        let cfg_path = dir.0.join("config.toml");
+        let bak_path = cfg_path.with_extension("toml.bak");
+        let bak2_path = cfg_path.with_extension("toml.bak2");
+
+        let invalid = "not = [valid toml\n";
+        fs::write(&cfg_path, invalid).expect("write invalid config");
+
+        // Simulate multiple Config::load() calls during a single startup
+        let first = Config::load_from_path(&cfg_path);
+        let second = Config::load_from_path(&cfg_path);
+
+        assert_eq!(first.material, BackdropMaterial::Acrylic);
+        assert_eq!(second.material, BackdropMaterial::Acrylic);
+        assert_eq!(fs::read_to_string(&cfg_path).unwrap(), invalid);
+        assert!(bak_path.exists(), "expected config.toml.bak to be created");
+        assert_eq!(fs::read_to_string(&bak_path).unwrap(), invalid);
+        assert!(
+            !bak2_path.exists(),
+            "config.toml.bak2 must not be created when .bak did not exist before"
+        );
+    }
+
+    #[test]
+    fn test_different_invalid_config_rotates_existing_bak() {
+        let dir = TempTestDir::new("rotate_bak");
+        let cfg_path = dir.0.join("config.toml");
+        let bak_path = cfg_path.with_extension("toml.bak");
+        let bak2_path = cfg_path.with_extension("toml.bak2");
+
+        fs::write(&bak_path, "old_corrupt = [\n").expect("write prior bak");
+        fs::write(&cfg_path, "new_corrupt = [\n").expect("write new invalid config");
+
+        let loaded = Config::load_from_path(&cfg_path);
+        assert_eq!(loaded.glass_opacity, Config::default().glass_opacity);
+        assert_eq!(fs::read_to_string(&bak_path).unwrap(), "new_corrupt = [\n");
+        assert_eq!(
+            fs::read_to_string(&bak2_path).unwrap(),
+            "old_corrupt = [\n"
+        );
+    }
+
+    #[test]
+    fn test_oversized_config_falls_back_to_default_with_single_bak() {
+        let dir = TempTestDir::new("oversized");
+        let cfg_path = dir.0.join("config.toml");
+        let bak_path = cfg_path.with_extension("toml.bak");
+        let bak2_path = cfg_path.with_extension("toml.bak2");
+
+        let oversized = vec![b'#'; (1024 * 1024) + 64];
+        fs::write(&cfg_path, &oversized).expect("write oversized config");
+
+        let loaded = Config::load_from_path(&cfg_path);
+        assert_eq!(loaded.height, Config::default().height);
+        assert!(bak_path.exists());
+        assert!(!bak2_path.exists());
     }
 }

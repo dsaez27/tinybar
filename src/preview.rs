@@ -5,7 +5,7 @@ use std::time::Instant;
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
@@ -16,8 +16,8 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
-    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_MEDIUM,
-    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
+    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
 };
 use windows::Win32::Graphics::Dwm::{
@@ -76,6 +76,7 @@ struct PreviewState {
     hovered_card: Option<usize>,
     hovered_close: Option<usize>,
     pressed_card: Option<usize>,
+    pressed_close: Option<usize>,
     tracking_mouse: bool,
     anim_start: Instant,
     target_x: i32,
@@ -205,7 +206,17 @@ impl PreviewState {
                 let _ = self.rt.EndDraw(None, None);
                 return;
             };
-            let Ok(danger_b) = self.rt.CreateSolidColorBrush(&pal.danger_hover, None) else {
+            let (close_rest_bg, _) = close_pill_colors(&pal, false);
+            let (close_hot_bg, close_hot_fg) = close_pill_colors(&pal, true);
+            let Ok(close_rest_b) = self.rt.CreateSolidColorBrush(&close_rest_bg, None) else {
+                let _ = self.rt.EndDraw(None, None);
+                return;
+            };
+            let Ok(close_hot_b) = self.rt.CreateSolidColorBrush(&close_hot_bg, None) else {
+                let _ = self.rt.EndDraw(None, None);
+                return;
+            };
+            let Ok(close_hot_fg_b) = self.rt.CreateSolidColorBrush(&close_hot_fg, None) else {
                 let _ = self.rt.EndDraw(None, None);
                 return;
             };
@@ -248,15 +259,28 @@ impl PreviewState {
                     &fg_b,
                 );
 
-                if self.hovered_close == Some(i) {
-                    let rr = D2D1_ROUNDED_RECT {
-                        rect: card.close_rect,
-                        radiusX: 5.0,
-                        radiusY: 5.0,
-                    };
-                    self.rt.FillRoundedRectangle(&rr, &danger_b);
-                }
-                draw_text(&self.rt, &self.icon_fmt, "\u{E8BB}", card.close_rect, &fg_b);
+                let close_hot =
+                    self.hovered_close == Some(i) || self.pressed_close == Some(i);
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: card.close_rect,
+                    radiusX: 12.0,
+                    radiusY: 12.0,
+                };
+                self.rt.FillRoundedRectangle(
+                    &rr,
+                    if close_hot {
+                        &close_hot_b
+                    } else {
+                        &close_rest_b
+                    },
+                );
+                draw_text(
+                    &self.rt,
+                    &self.icon_fmt,
+                    "\u{E8BB}",
+                    card.close_rect,
+                    if close_hot { &close_hot_fg_b } else { &fg_b },
+                );
             }
 
             let res = self.rt.EndDraw(None, None);
@@ -330,8 +354,12 @@ unsafe extern "system" fn preview_wndproc(
                 if let Ok(mut b) = cell.try_borrow_mut() {
                     if let Some(st) = b.as_mut() {
                         let sc = st.scale();
-                        let (hc, _) = st.hit_test(px / sc, py / sc);
+                        let (hc, hcl) = st.hit_test(px / sc, py / sc);
                         st.pressed_card = hc;
+                        st.pressed_close = hcl;
+                        if hcl.is_some() {
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
                     }
                 }
             });
@@ -374,6 +402,7 @@ unsafe extern "system" fn preview_wndproc(
                         st.hovered_card = None;
                         st.hovered_close = None;
                         st.pressed_card = None;
+                        st.pressed_close = None;
                     }
                 }
             });
@@ -412,6 +441,7 @@ unsafe extern "system" fn preview_wndproc(
                 if let Ok(mut b) = cell.try_borrow_mut() {
                     if let Some(st) = b.as_mut() {
                         let pressed = st.pressed_card.take();
+                        st.pressed_close = None;
                         let sc = st.scale();
                         let (hc, hcl) = st.hit_test(px / sc, py / sc);
                         if let Some(idx) = hc {
@@ -521,10 +551,10 @@ fn ensure_init(material: BackdropMaterial, glass_opacity: u8, dark: bool) {
         let Ok(title_fmt) = dwrite.CreateTextFormat(
             w!("Segoe UI Variable Text"),
             None,
-            DWRITE_FONT_WEIGHT_MEDIUM,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
             DWRITE_FONT_STYLE_NORMAL,
             DWRITE_FONT_STRETCH_NORMAL,
-            11.0,
+            TITLE_FONT_DIP,
             w!(""),
         ) else {
             let _ = DestroyWindow(hwnd);
@@ -562,6 +592,7 @@ fn ensure_init(material: BackdropMaterial, glass_opacity: u8, dark: bool) {
                 hovered_card: None,
                 hovered_close: None,
                 pressed_card: None,
+                pressed_close: None,
                 tracking_mouse: false,
                 anim_start: Instant::now(),
                 target_x: 0,
@@ -809,6 +840,7 @@ pub fn hide() {
             if let Some(st) = b.as_mut() {
                 st.unregister_all_thumbs();
                 st.pressed_card = None;
+                st.pressed_close = None;
                 st.hovered_card = None;
                 st.hovered_close = None;
                 unsafe {
@@ -863,9 +895,43 @@ pub fn is_cursor_inside() -> bool {
     })
 }
 
+const TITLE_FONT_DIP: f32 = 12.5;
+
+fn close_pill_colors(
+    pal: &crate::theme::ThemePalette,
+    hot: bool,
+) -> (D2D1_COLOR_F, D2D1_COLOR_F) {
+    if hot {
+        let bg = if crate::system_info::is_high_contrast() {
+            pal.danger_hover
+        } else {
+            // #C42B1C Windows 11 danger pill gives >= 3:1 interactive target boundary on dark/light
+            rgba(0.769, 0.169, 0.110, 1.0)
+        };
+        let fg = if crate::system_info::is_high_contrast() {
+            pal.accent_fg
+        } else {
+            rgba(0.98, 0.99, 1.0, 1.0)
+        };
+        (bg, fg)
+    } else {
+        (rgba(pal.fg.r, pal.fg.g, pal.fg.b, 0.12), pal.fg)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn blend_over(fg: D2D1_COLOR_F, bg: D2D1_COLOR_F) -> D2D1_COLOR_F {
+        let a = fg.a.clamp(0.0, 1.0);
+        rgba(
+            fg.r * a + bg.r * (1.0 - a),
+            fg.g * a + bg.g * (1.0 - a),
+            fg.b * a + bg.b * (1.0 - a),
+            1.0,
+        )
+    }
 
     #[test]
     fn test_fit_thumb_size_preserves_aspect_ratio() {
@@ -883,5 +949,31 @@ mod tests {
         let (pw, ph) = fit_thumb_size(500.0, 1000.0, 216.0, 126.0);
         assert!((ph - 126.0).abs() < 0.01);
         assert!((pw - 63.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_preview_title_size_and_close_pill_contrast() {
+        assert!((TITLE_FONT_DIP - 12.5).abs() < 0.01);
+        for dark in [true, false] {
+            let pal = palette(AccentPreset::Monochrome, dark, 100);
+            let (rest_bg, rest_fg) = close_pill_colors(&pal, false);
+            assert!((rest_bg.a - 0.12).abs() < 0.01);
+            let rest_surface = blend_over(rest_bg, pal.solid_bg);
+            assert!(
+                crate::theme::contrast_ratio(rest_fg, rest_surface) >= 4.5,
+                "dark={dark}: rest close glyph contrast < 4.5"
+            );
+
+            let (hot_bg, hot_fg) = close_pill_colors(&pal, true);
+            let hot_surface = blend_over(hot_bg, pal.solid_bg);
+            assert!(
+                crate::theme::contrast_ratio(hot_surface, pal.solid_bg) >= 3.0,
+                "dark={dark}: hot close pill boundary contrast < 3.0"
+            );
+            assert!(
+                crate::theme::contrast_ratio(hot_fg, hot_surface) >= 4.5,
+                "dark={dark}: hot close glyph contrast < 4.5"
+            );
+        }
     }
 }

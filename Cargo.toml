@@ -58,9 +58,10 @@ debug = "line-tables-only"
 
 [profile.release]
 opt-level = "z"
-lto = "thin"
-codegen-units = 4
+lto = true
+codegen-units = 1
 strip = true
+panic = "abort"
 
 [profile.release-dist]
 inherits = "release"

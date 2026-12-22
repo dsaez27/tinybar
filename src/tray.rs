@@ -28,7 +28,7 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::Win32::Graphics::Gdi::{InvalidateRect, ValidateRect};
+use windows::Win32::Graphics::Gdi::{InvalidateRect, UpdateWindow, ValidateRect};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
     COINIT_APARTMENTTHREADED,
@@ -73,7 +73,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::anim;
 use crate::backdrop;
 use crate::config::{AccentPreset, BackdropMaterial, BarMode, Config};
-use crate::icons::extract_icon_from_path;
+use crate::icons::{extract_icon_from_path, IconRgba};
 use crate::taskbar_native;
 use crate::theme::{palette, rgba};
 use crate::tooltip;
@@ -86,6 +86,7 @@ const NIN_SELECT: u32 = 0x0400; // WM_USER + 0
 static CACHED_TRAY_ENTRIES: Mutex<Vec<TrayEntry>> = Mutex::new(Vec::new());
 static PENDING_TRAY_ENTRIES: Mutex<Option<Vec<TrayEntry>>> = Mutex::new(None);
 static TRAY_SCAN_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static TRAY_PREWARM_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 const TIMER_TRAY_ANIM: usize = 11;
 const TIMER_PROXY_SYNC: usize = 21;
 const TRAY_COLS: usize = 4;
@@ -197,6 +198,50 @@ fn deleted_tray_exes() -> &'static Mutex<HashSet<String>> {
 fn recent_click_anchor() -> &'static Mutex<Option<RecentClickAnchor>> {
     static ANCHOR: OnceLock<Mutex<Option<RecentClickAnchor>>> = OnceLock::new();
     ANCHOR.get_or_init(|| Mutex::new(None))
+}
+
+fn cached_tray_icons() -> &'static Mutex<HashMap<String, Option<IconRgba>>> {
+    static ICONS: OnceLock<Mutex<HashMap<String, Option<IconRgba>>>> = OnceLock::new();
+    ICONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn get_cached_tray_icon(exe_path: &str) -> Option<Option<IconRgba>> {
+    if exe_path.is_empty() {
+        return None;
+    }
+    let key = exe_path.to_lowercase();
+    cached_tray_icons()
+        .lock()
+        .ok()
+        .and_then(|g| g.get(&key).cloned())
+}
+
+fn store_cached_tray_icon(exe_path: &str, icon: Option<IconRgba>) {
+    if exe_path.is_empty() {
+        return;
+    }
+    let key = exe_path.to_lowercase();
+    if let Ok(mut g) = cached_tray_icons().lock() {
+        g.insert(key, icon);
+    }
+}
+
+fn cache_tray_icons_for_entries(entries: &[TrayEntry]) {
+    for entry in entries {
+        if entry.exe_path.is_empty() {
+            continue;
+        }
+        let key = entry.exe_path.to_lowercase();
+        let already = cached_tray_icons()
+            .lock()
+            .map(|g| g.contains_key(&key))
+            .unwrap_or(false);
+        if already {
+            continue;
+        }
+        let icon = extract_icon_from_path(&entry.exe_path);
+        store_cached_tray_icon(&entry.exe_path, icon);
+    }
 }
 
 #[inline]
@@ -1877,6 +1922,33 @@ fn show_tray_context_menu(
     }
 }
 
+fn compute_grid_dimensions(count: usize) -> (usize, f32, f32) {
+    let grid_cols = if count > 24 {
+        6
+    } else if count > 16 {
+        5
+    } else {
+        TRAY_COLS
+    };
+    let cols = if count == 0 { 1 } else { count.min(grid_cols) };
+    let rows = if count == 0 {
+        1
+    } else {
+        count.div_ceil(grid_cols)
+    };
+    let dip_w = if count == 0 {
+        210.0
+    } else {
+        cols as f32 * CELL_SZ + PAD * 2.0
+    };
+    let dip_h = if count == 0 {
+        52.0
+    } else {
+        rows as f32 * CELL_SZ + PAD * 2.0
+    };
+    (grid_cols, dip_w, dip_h)
+}
+
 impl TrayFlyoutState {
     fn scale(&self) -> f32 {
         (self.dpi / 96.0).max(1.0)
@@ -1885,31 +1957,8 @@ impl TrayFlyoutState {
     /// Recomputes grid columns, DIP size, pixel size and resizes the Direct2D target only when needed.
     /// Returns `(dpi_changed, size_changed)`.
     fn sync_grid_geometry(&mut self, dpi: f32) -> (bool, bool) {
-        let count = self.entries.len();
-        let grid_cols = if count > 24 {
-            6
-        } else if count > 16 {
-            5
-        } else {
-            TRAY_COLS
-        };
+        let (grid_cols, dip_w, dip_h) = compute_grid_dimensions(self.entries.len());
         self.cols = grid_cols;
-        let cols = if count == 0 { 1 } else { count.min(grid_cols) };
-        let rows = if count == 0 {
-            1
-        } else {
-            count.div_ceil(grid_cols)
-        };
-        let dip_w = if count == 0 {
-            210.0
-        } else {
-            cols as f32 * CELL_SZ + PAD * 2.0
-        };
-        let dip_h = if count == 0 {
-            52.0
-        } else {
-            rows as f32 * CELL_SZ + PAD * 2.0
-        };
         let scale = dpi / 96.0;
         let px_w = (dip_w * scale).round().max(1.0) as u32;
         let px_h = (dip_h * scale).round().max(1.0) as u32;
@@ -2032,8 +2081,15 @@ impl TrayFlyoutState {
     fn paint(&mut self) {
         for entry in &self.entries {
             if !entry.exe_path.is_empty() && !self.bitmaps.contains_key(&entry.exe_path) {
-                let bmp = extract_icon_from_path(&entry.exe_path)
-                    .and_then(|rgba| rgba.to_d2d_bitmap(&self.rt));
+                let icon_opt = match get_cached_tray_icon(&entry.exe_path) {
+                    Some(cached) => cached,
+                    None => {
+                        let extracted = extract_icon_from_path(&entry.exe_path);
+                        store_cached_tray_icon(&entry.exe_path, extracted.clone());
+                        extracted
+                    }
+                };
+                let bmp = icon_opt.and_then(|rgba| rgba.to_d2d_bitmap(&self.rt));
                 self.bitmaps.insert(entry.exe_path.clone(), bmp);
             }
         }
@@ -3359,6 +3415,26 @@ pub fn collect_pinned_and_unpinned_count(
     split_pinned_tray_entries(&all, pinned_tray)
 }
 
+/// Asynchronously pre-warms the tray entry and decoded icon caches on a one-shot background
+/// STA thread (exits immediately when done, maintaining 0% idle CPU).
+pub fn prewarm() {
+    if TRAY_PREWARM_IN_FLIGHT.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    std::thread::spawn(|| unsafe {
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let all = collect_tray_entries();
+        if let Ok(mut g) = CACHED_TRAY_ENTRIES.lock() {
+            *g = all.clone();
+        }
+        cache_tray_icons_for_entries(&all);
+        if hr.is_ok() {
+            CoUninitialize();
+        }
+        TRAY_PREWARM_IN_FLIGHT.store(false, Ordering::Release);
+    });
+}
+
 fn spawn_tray_refresh(hwnd: HWND) {
     if TRAY_SCAN_IN_FLIGHT.swap(true, Ordering::AcqRel) {
         return;
@@ -3367,6 +3443,7 @@ fn spawn_tray_refresh(hwnd: HWND) {
     std::thread::spawn(move || unsafe {
         let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let all = collect_tray_entries();
+        cache_tray_icons_for_entries(&all);
         if let Ok(mut g) = CACHED_TRAY_ENTRIES.lock() {
             *g = all.clone();
         }
@@ -3490,23 +3567,39 @@ pub fn toggle_system_tray(
                 .into_iter()
                 .map(|p| p.to_lowercase())
                 .collect();
-            if let Ok(cached) = CACHED_TRAY_ENTRIES.lock() {
-                if !cached.is_empty() {
-                    st.entries = cached
-                        .iter()
-                        .filter(|e| {
-                            let el = e.exe_path.to_lowercase();
-                            !pinned_lower.iter().any(|p| p == &el)
-                        })
-                        .cloned()
-                        .collect();
+            let cached_empty = CACHED_TRAY_ENTRIES
+                .lock()
+                .map(|g| g.is_empty())
+                .unwrap_or(true);
+            if cached_empty {
+                let fresh = collect_tray_entries();
+                if let Ok(mut g) = CACHED_TRAY_ENTRIES.lock() {
+                    *g = fresh;
                 }
             }
-            // Prune stale bitmaps for apps that exited
+            if let Ok(cached) = CACHED_TRAY_ENTRIES.lock() {
+                st.entries = cached
+                    .iter()
+                    .filter(|e| {
+                        let el = e.exe_path.to_lowercase();
+                        !pinned_lower.iter().any(|p| p == &el)
+                    })
+                    .cloned()
+                    .collect();
+            }
+            // Prune stale bitmaps for apps that exited and hydrate any pre-warmed icons before showing
             let active_paths: HashSet<&str> =
                 st.entries.iter().map(|e| e.exe_path.as_str()).collect();
             st.bitmaps
                 .retain(|k, _| active_paths.contains(k.as_str()));
+            for entry in &st.entries {
+                if !entry.exe_path.is_empty() && !st.bitmaps.contains_key(&entry.exe_path) {
+                    if let Some(cached_rgba) = get_cached_tray_icon(&entry.exe_path) {
+                        let bmp = cached_rgba.and_then(|rgba| rgba.to_d2d_bitmap(&st.rt));
+                        st.bitmaps.insert(entry.exe_path.clone(), bmp);
+                    }
+                }
+            }
             st.hovered = None;
             st.pressed_idx = None;
             st.dragging_idx = None;
@@ -3578,6 +3671,7 @@ pub fn toggle_system_tray(
                 SetTimer(hwnd, TIMER_TRAY_ANIM, 16, None);
             }
             let _ = InvalidateRect(hwnd, None, false);
+            let _ = UpdateWindow(hwnd);
             spawn_tray_refresh(hwnd);
         }
     }
@@ -3891,5 +3985,42 @@ mod tests {
         assert_eq!(pinned.len(), 1);
         assert_eq!(pinned[0].name, "Discord");
         assert_eq!(unpinned_cnt, 1);
+    }
+
+    #[test]
+    fn test_compute_grid_dimensions_empty_and_populated() {
+        assert_eq!(compute_grid_dimensions(0), (4, 210.0, 52.0));
+        // 8 icons -> 4 cols x 2 rows = 148 x 80 DIP
+        let (cols, w, h) = compute_grid_dimensions(8);
+        assert_eq!(cols, 4);
+        assert_eq!(w, 4.0 * CELL_SZ + PAD * 2.0);
+        assert_eq!(h, 2.0 * CELL_SZ + PAD * 2.0);
+        // 18 icons -> 5 cols x 4 rows
+        let (cols18, _, _) = compute_grid_dimensions(18);
+        assert_eq!(cols18, 5);
+        // 25 icons -> 6 cols x 5 rows
+        let (cols25, _, _) = compute_grid_dimensions(25);
+        assert_eq!(cols25, 6);
+    }
+
+    #[test]
+    fn test_cached_tray_icon_store_case_insensitive() {
+        let path_upper = r"C:\TestApps\__TinyBarTestIcon__.exe";
+        let path_lower = r"c:\testapps\__tinybartesticon__.exe";
+        let sample = IconRgba {
+            width: 2,
+            height: 2,
+            bgra: vec![255; 16],
+        };
+        store_cached_tray_icon(path_upper, Some(sample));
+        let got = get_cached_tray_icon(path_lower)
+            .expect("entry present")
+            .expect("icon Some");
+        assert_eq!(got.width, 2);
+        assert_eq!(got.height, 2);
+        assert_eq!(got.bgra.len(), 16);
+        if let Ok(mut g) = cached_tray_icons().lock() {
+            g.remove(path_lower);
+        }
     }
 }

@@ -81,6 +81,69 @@ pub fn extract_icon_from_shell_item(parsing_name: &str) -> Option<IconRgba> {
     }
 }
 
+fn is_valid_icon_dimensions(width: i32, height: i32) -> Option<(u32, u32)> {
+    let w = width.max(0) as u32;
+    let h = height.max(0) as u32;
+    if w == 0 || h == 0 || w > 256 || h > 256 {
+        None
+    } else {
+        Some((w, h))
+    }
+}
+
+/// Converts straight-alpha BGRA pixels to premultiplied BGRA if any channel exceeds alpha.
+/// Returns `true` when premultiplication was performed.
+fn premultiply_bgra_if_straight(pixels: &mut [u8]) -> bool {
+    let needs_premultiply = pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|px| px[0] > px[3] || px[1] > px[3] || px[2] > px[3]);
+    if needs_premultiply {
+        for px in pixels.as_chunks_mut::<4>().0 {
+            let a = px[3] as u32;
+            px[0] = ((px[0] as u32 * a + 127) / 255) as u8;
+            px[1] = ((px[1] as u32 * a + 127) / 255) as u8;
+            px[2] = ((px[2] as u32 * a + 127) / 255) as u8;
+        }
+    }
+    needs_premultiply
+}
+
+/// Applies a legacy 1-bit-expanded DIB mask to a non-alpha BGRA buffer so
+/// masked background pixels become transparent instead of opaque black.
+fn apply_icon_mask_to_bgra(pixels: &mut [u8], mask_pixels: &[u8]) {
+    for (px, mpx) in pixels
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(mask_pixels.as_chunks::<4>().0.iter())
+    {
+        if mpx[0] == 0 {
+            px[3] = 255;
+        } else {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+            px[3] = 0;
+        }
+    }
+}
+
+fn is_shell_parsing_path(path: &str) -> bool {
+    path.get(..6)
+        .is_some_and(|p| p.eq_ignore_ascii_case("shell:"))
+}
+
+fn is_generic_host_exe(exe_path: &str) -> bool {
+    let lower_exe = exe_path.to_lowercase();
+    lower_exe.ends_with("\\applicationframehost.exe")
+        || lower_exe.ends_with("\\javaw.exe")
+        || lower_exe.ends_with("\\java.exe")
+        || lower_exe.ends_with("\\pythonw.exe")
+        || lower_exe.ends_with("\\python.exe")
+}
+
 unsafe fn hbitmap_to_premultiplied_bgra(hbm: HBITMAP) -> Option<IconRgba> {
     if hbm.is_invalid() {
         return None;
@@ -94,11 +157,7 @@ unsafe fn hbitmap_to_premultiplied_bgra(hbm: HBITMAP) -> Option<IconRgba> {
     {
         return None;
     }
-    let width = bmp.bmWidth.max(0) as u32;
-    let height = bmp.bmHeight.max(0) as u32;
-    if width == 0 || height == 0 || width > 256 || height > 256 {
-        return None;
-    }
+    let (width, height) = is_valid_icon_dimensions(bmp.bmWidth, bmp.bmHeight)?;
     let hdc = CreateCompatibleDC(None);
     if hdc.is_invalid() {
         return None;
@@ -132,19 +191,7 @@ unsafe fn hbitmap_to_premultiplied_bgra(hbm: HBITMAP) -> Option<IconRgba> {
         return None;
     }
     // IShellItemImageFactory returns already-premultiplied 32-bit BGRA; only premultiply if straight alpha is detected.
-    let needs_premultiply = pixels
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .any(|px| px[0] > px[3] || px[1] > px[3] || px[2] > px[3]);
-    if needs_premultiply {
-        for px in pixels.as_chunks_mut::<4>().0 {
-            let a = px[3] as u32;
-            px[0] = ((px[0] as u32 * a + 127) / 255) as u8;
-            px[1] = ((px[1] as u32 * a + 127) / 255) as u8;
-            px[2] = ((px[2] as u32 * a + 127) / 255) as u8;
-        }
-    }
+    premultiply_bgra_if_straight(&mut pixels);
     Some(IconRgba {
         width,
         height,
@@ -158,10 +205,7 @@ pub fn extract_icon_from_path(path: &str) -> Option<IconRgba> {
     if path.is_empty() {
         return None;
     }
-    if path
-        .get(..6)
-        .is_some_and(|p| p.eq_ignore_ascii_case("shell:"))
-    {
+    if is_shell_parsing_path(path) {
         return extract_icon_from_shell_item(path);
     }
     let wide: Vec<u16> = Path::new(path)
@@ -218,12 +262,7 @@ pub fn extract_icon_from_path(path: &str) -> Option<IconRgba> {
 /// host EXEs (UWP `ApplicationFrameHost.exe`, Java/Python hosts) or empty/failed
 /// `exe_path`, queries `WM_GETICON(ICON_BIG)` / class icon and falls back to `exe_path`.
 pub fn extract_icon_for_window(hwnd: Option<HWND>, exe_path: &str) -> Option<IconRgba> {
-    let lower_exe = exe_path.to_lowercase();
-    let is_generic_host = lower_exe.ends_with("\\applicationframehost.exe")
-        || lower_exe.ends_with("\\javaw.exe")
-        || lower_exe.ends_with("\\java.exe")
-        || lower_exe.ends_with("\\pythonw.exe")
-        || lower_exe.ends_with("\\python.exe");
+    let is_generic_host = is_generic_host_exe(exe_path);
 
     if !is_generic_host && !exe_path.is_empty() {
         if let Some(icon) = extract_icon_from_path(exe_path) {
@@ -302,11 +341,7 @@ pub fn hicon_to_premultiplied_bgra(hicon: HICON) -> Option<IconRgba> {
             {
                 return None;
             }
-            let width = bmp.bmWidth.max(0) as u32;
-            let height = bmp.bmHeight.max(0) as u32;
-            if width == 0 || height == 0 || width > 256 || height > 256 {
-                return None;
-            }
+            let (width, height) = is_valid_icon_dimensions(bmp.bmWidth, bmp.bmHeight)?;
 
             let hdc = CreateCompatibleDC(None);
             if hdc.is_invalid() {
@@ -360,37 +395,11 @@ pub fn hicon_to_premultiplied_bgra(hicon: HICON) -> Option<IconRgba> {
                 );
                 SelectObject(hdc, old_m);
                 if m_lines != 0 {
-                    for (px, mpx) in pixels
-                        .as_chunks_mut::<4>()
-                        .0
-                        .iter_mut()
-                        .zip(mask_pixels.as_chunks::<4>().0.iter())
-                    {
-                        if mpx[0] == 0 {
-                            px[3] = 255;
-                        } else {
-                            px[0] = 0;
-                            px[1] = 0;
-                            px[2] = 0;
-                            px[3] = 0;
-                        }
-                    }
+                    apply_icon_mask_to_bgra(&mut pixels, &mask_pixels);
                 }
             } else if has_alpha {
                 // Only premultiply if straight alpha is detected (avoids darkening already-premultiplied Shell icons)
-                let needs_premultiply = pixels
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .any(|px| px[0] > px[3] || px[1] > px[3] || px[2] > px[3]);
-                if needs_premultiply {
-                    for px in pixels.as_chunks_mut::<4>().0 {
-                        let a = px[3] as u32;
-                        px[0] = ((px[0] as u32 * a + 127) / 255) as u8;
-                        px[1] = ((px[1] as u32 * a + 127) / 255) as u8;
-                        px[2] = ((px[2] as u32 * a + 127) / 255) as u8;
-                    }
-                }
+                premultiply_bgra_if_straight(&mut pixels);
             }
 
             let _ = DeleteDC(hdc);
@@ -410,5 +419,79 @@ pub fn hicon_to_premultiplied_bgra(hicon: HICON) -> Option<IconRgba> {
         }
 
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_premultiply_bgra_converts_straight_alpha_pixels() {
+        let mut pixels = vec![
+            200, 100, 50, 128, // straight alpha (~50%)
+            255, 128, 0, 255, // opaque
+            255, 255, 255, 0, // fully transparent with nonzero RGB
+        ];
+        assert!(premultiply_bgra_if_straight(&mut pixels));
+        assert_eq!(&pixels[0..4], &[100, 50, 25, 128]);
+        assert_eq!(&pixels[4..8], &[255, 128, 0, 255]);
+        assert_eq!(&pixels[8..12], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn test_premultiply_bgra_preserves_already_premultiplied_pixels() {
+        let original = vec![
+            50, 25, 10, 128, // already premultiplied (all channels <= alpha)
+            0, 0, 0, 0, // transparent
+            200, 200, 200, 255,
+        ];
+        let mut pixels = original.clone();
+        assert!(!premultiply_bgra_if_straight(&mut pixels));
+        assert_eq!(pixels, original);
+    }
+
+    #[test]
+    fn test_apply_icon_mask_clears_masked_pixels_and_sets_opaque() {
+        let mut pixels = vec![
+            10, 20, 30, 0, // unmasked foreground pixel
+            40, 50, 60, 0, // masked background pixel
+        ];
+        let mask = vec![
+            0, 0, 0, 0, // 0 => foreground
+            255, 255, 255, 0, // nonzero => transparent
+        ];
+        apply_icon_mask_to_bgra(&mut pixels, &mask);
+        assert_eq!(&pixels[0..4], &[10, 20, 30, 255]);
+        assert_eq!(&pixels[4..8], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn test_is_generic_host_exe_and_shell_path_detection() {
+        assert!(is_generic_host_exe(
+            r"C:\Windows\System32\ApplicationFrameHost.exe"
+        ));
+        assert!(is_generic_host_exe(r"C:\Program Files\Java\bin\JAVAW.EXE"));
+        assert!(is_generic_host_exe(r"C:\Python312\pythonw.exe"));
+        assert!(!is_generic_host_exe(r"C:\Windows\System32\notepad.exe"));
+        assert!(!is_generic_host_exe(""));
+
+        assert!(is_shell_parsing_path("shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"));
+        assert!(is_shell_parsing_path("SHELL:AppsFolder\\Foo"));
+        assert!(!is_shell_parsing_path(r"C:\Windows\explorer.exe"));
+        assert!(!is_shell_parsing_path("sh"));
+    }
+
+    #[test]
+    fn test_empty_paths_and_icon_dimensions_guard() {
+        assert!(extract_icon_from_path("").is_none());
+        assert!(extract_icon_for_window(None, "").is_none());
+
+        assert_eq!(is_valid_icon_dimensions(48, 48), Some((48, 48)));
+        assert_eq!(is_valid_icon_dimensions(1, 256), Some((1, 256)));
+        assert_eq!(is_valid_icon_dimensions(0, 48), None);
+        assert_eq!(is_valid_icon_dimensions(-16, 48), None);
+        assert_eq!(is_valid_icon_dimensions(257, 48), None);
+        assert_eq!(is_valid_icon_dimensions(48, 300), None);
     }
 }

@@ -6,7 +6,8 @@ use std::time::Instant;
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
+    D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
@@ -424,7 +425,7 @@ impl CalendarState {
 
             let fg = pal.fg;
             let muted = pal.muted;
-            let dim = pal.dim;
+            let dim = out_of_month_day_color(&pal, dark);
             let hover_bg = pal.hover_bg;
             let surface_bg = pal.footer_bg;
             let border_col = pal.border;
@@ -1588,9 +1589,27 @@ pub fn toggle(
     }
 }
 
+fn out_of_month_day_color(pal: &crate::theme::ThemePalette, dark: bool) -> D2D1_COLOR_F {
+    if crate::system_info::is_high_contrast() {
+        return pal.dim;
+    }
+    let alpha = if dark { 0.58 } else { 0.62 };
+    crate::theme::rgba(pal.fg.r, pal.fg.g, pal.fg.b, alpha)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn blend_over(fg: D2D1_COLOR_F, bg: D2D1_COLOR_F) -> D2D1_COLOR_F {
+        let a = fg.a.clamp(0.0, 1.0);
+        crate::theme::rgba(
+            fg.r * a + bg.r * (1.0 - a),
+            fg.g * a + bg.g * (1.0 - a),
+            fg.b * a + bg.b * (1.0 - a),
+            1.0,
+        )
+    }
 
     #[test]
     fn test_iso_week_boundaries() {
@@ -1636,5 +1655,24 @@ mod tests {
         assert!(is_dismiss_mouse_message(WM_RBUTTONDOWN));
         assert!(!is_dismiss_mouse_message(WM_LBUTTONUP));
         assert!(!is_dismiss_mouse_message(WM_MOUSEMOVE));
+    }
+
+    #[test]
+    fn test_out_of_month_day_contrast() {
+        for dark in [true, false] {
+            let pal = palette(AccentPreset::Emerald, dark, 100);
+            let col = out_of_month_day_color(&pal, dark);
+            let rendered = blend_over(col, pal.solid_bg);
+            let ratio = crate::theme::contrast_ratio(rendered, pal.solid_bg);
+            let fg_ratio = crate::theme::contrast_ratio(pal.fg, pal.solid_bg);
+            assert!(
+                ratio >= 4.5,
+                "dark={dark}: out-of-month day contrast {ratio:.2} < 4.5"
+            );
+            assert!(
+                ratio < fg_ratio,
+                "dark={dark}: out-of-month day should stay softer than current-month days"
+            );
+        }
     }
 }

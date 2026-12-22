@@ -304,6 +304,26 @@ pub fn is_allowed_uri(uri: &str) -> bool {
         || lower.starts_with("shell:")
 }
 
+/// Opens Windows Task Manager (`taskmgr.exe` in `System32`) via `ShellExecuteW` so UAC elevation works.
+pub fn open_task_manager() {
+    let exe = system32_exe("taskmgr.exe");
+    let wide: Vec<u16> = exe
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        ShellExecuteW(
+            HWND::default(),
+            PCWSTR::null(),
+            PCWSTR(wide.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOW,
+        );
+    }
+}
+
 /// Opens a Windows ms-settings URI or allowlisted web/shell URI.
 pub fn open_uri(uri: &str) {
     if !is_allowed_uri(uri) {

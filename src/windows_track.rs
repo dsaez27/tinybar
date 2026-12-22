@@ -39,33 +39,45 @@ pub struct AppItem {
     pub icon_key: String,
 }
 
+fn should_skip_window_style(ex_style: u32, has_owner: bool, is_root_or_last_popup: bool) -> bool {
+    if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
+        return true;
+    }
+    if (ex_style & WS_EX_NOACTIVATE.0) != 0 && (ex_style & WS_EX_APPWINDOW.0) == 0 {
+        return true;
+    }
+    if (ex_style & WS_EX_APPWINDOW.0) == 0 && (has_owner || !is_root_or_last_popup) {
+        return true;
+    }
+    false
+}
+
+fn is_ignored_window_class(class_name: &str) -> bool {
+    matches!(
+        class_name,
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "Windows.UI.Core.CoreWindow"
+    )
+}
+
 fn is_taskbar_window(hwnd: HWND, own_hwnd: HWND) -> bool {
     unsafe {
         if hwnd == own_hwnd || !IsWindowVisible(hwnd).as_bool() {
             return false;
         }
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-        if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
-            return false;
-        }
-        if (ex_style & WS_EX_NOACTIVATE.0) != 0 && (ex_style & WS_EX_APPWINDOW.0) == 0 {
-            return false;
-        }
-
-        // Skip owned windows unless explicitly marked as WS_EX_APPWINDOW
-        if (ex_style & WS_EX_APPWINDOW.0) == 0 {
-            if let Ok(owner) = GetWindow(hwnd, GW_OWNER) {
-                if !owner.is_invalid() {
-                    return false;
-                }
-            }
+        let has_owner = GetWindow(hwnd, GW_OWNER)
+            .map(|o| !o.is_invalid())
+            .unwrap_or(false);
+        let is_root_or_last_popup = {
             let root = GetAncestor(hwnd, GA_ROOTOWNER);
-            if root != hwnd {
-                let last_popup = GetLastActivePopup(root);
-                if last_popup != hwnd {
-                    return false;
-                }
-            }
+            root == hwnd || GetLastActivePopup(root) == hwnd
+        };
+        if should_skip_window_style(ex_style, has_owner, is_root_or_last_popup) {
+            return false;
         }
 
         // Skip UWP / Windows 11 cloaked (suspended or other-desktop) windows
@@ -92,14 +104,7 @@ fn is_taskbar_window(hwnd: HWND, own_hwnd: HWND) -> bool {
         let len = GetClassNameW(hwnd, &mut class_buf);
         if len > 0 {
             let class_name = String::from_utf16_lossy(&class_buf[..len as usize]);
-            if matches!(
-                class_name.as_str(),
-                "Progman"
-                    | "WorkerW"
-                    | "Shell_TrayWnd"
-                    | "Shell_SecondaryTrayWnd"
-                    | "Windows.UI.Core.CoreWindow"
-            ) {
+            if is_ignored_window_class(class_name.as_str()) {
                 return false;
             }
         }
@@ -233,9 +238,13 @@ pub fn collect_app_items(own_hwnd: HWND, pinned: &[PinnedApp]) -> Vec<AppItem> {
         c.borrow_mut().retain(|pid, _| ctx.seen_pids.contains(pid));
     });
 
+    build_app_items(ctx.windows, pinned)
+}
+
+fn build_app_items(windows: Vec<WinTuple>, pinned: &[PinnedApp]) -> Vec<AppItem> {
     // Group open windows by lowercase exe_path (keep UWP ApplicationFrameHost windows distinct)
     let mut groups: Vec<(String, Vec<WinTuple>)> = Vec::new();
-    for win in ctx.windows {
+    for win in windows {
         let lower_exe = win.2.to_lowercase();
         let is_uwp_host = lower_exe.ends_with("\\applicationframehost.exe");
         let key = if !lower_exe.is_empty() && !is_uwp_host {
@@ -582,4 +591,202 @@ pub fn get_or_extract_icon<'a>(
         cache.insert(item.icon_key.clone(), extracted);
     }
     cache.get(&item.icon_key).and_then(|v| v.as_ref())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fake_hwnd(id: usize) -> HWND {
+        HWND(id as *mut c_void)
+    }
+
+    fn clear_stable_order() {
+        STABLE_ORDER.with(|c| c.borrow_mut().clear());
+    }
+
+    #[test]
+    fn test_should_skip_window_style_and_ignored_classes() {
+        assert!(should_skip_window_style(WS_EX_TOOLWINDOW.0, false, true));
+        assert!(should_skip_window_style(WS_EX_NOACTIVATE.0, false, true));
+        assert!(!should_skip_window_style(
+            WS_EX_NOACTIVATE.0 | WS_EX_APPWINDOW.0,
+            false,
+            true
+        ));
+        assert!(should_skip_window_style(0, true, true));
+        assert!(should_skip_window_style(0, false, false));
+        assert!(!should_skip_window_style(WS_EX_APPWINDOW.0, true, false));
+        assert!(!should_skip_window_style(0, false, true));
+
+        assert!(is_ignored_window_class("Progman"));
+        assert!(is_ignored_window_class("Shell_TrayWnd"));
+        assert!(is_ignored_window_class("Windows.UI.Core.CoreWindow"));
+        assert!(!is_ignored_window_class("Notepad"));
+    }
+
+    #[test]
+    fn test_build_app_items_groups_same_exe_and_sorts_hwnds() {
+        clear_stable_order();
+        let windows = vec![
+            (
+                fake_hwnd(300),
+                "Doc B".to_string(),
+                r"C:\Tools\Code.exe".to_string(),
+                false,
+            ),
+            (
+                fake_hwnd(100),
+                "Doc A".to_string(),
+                r"c:\tools\code.exe".to_string(),
+                true,
+            ),
+        ];
+        let items = build_app_items(windows, &[]);
+        assert_eq!(items.len(), 1);
+        let item = &items[0];
+        assert!(item.is_active);
+        assert!(!item.is_pinned);
+        assert_eq!(item.title, "Doc A");
+        assert_eq!(item.hwnd, Some(fake_hwnd(100)));
+        assert_eq!(item.all_hwnds, vec![fake_hwnd(100), fake_hwnd(300)]);
+        assert_eq!(item.icon_key, r"path:c:\tools\code.exe");
+        clear_stable_order();
+    }
+
+    #[test]
+    fn test_build_app_items_keeps_uwp_host_windows_distinct() {
+        clear_stable_order();
+        let windows = vec![
+            (
+                fake_hwnd(11),
+                "Calculator".to_string(),
+                r"C:\Windows\System32\ApplicationFrameHost.exe".to_string(),
+                false,
+            ),
+            (
+                fake_hwnd(22),
+                "Settings".to_string(),
+                r"C:\Windows\System32\ApplicationFrameHost.exe".to_string(),
+                true,
+            ),
+        ];
+        let items = build_app_items(windows, &[]);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].icon_key, "hwnd:11");
+        assert_eq!(items[1].icon_key, "hwnd:22");
+        assert!(!items[0].is_active);
+        assert!(items[1].is_active);
+        clear_stable_order();
+    }
+
+    #[test]
+    fn test_build_app_items_matches_pinned_win32_and_uwp_apps() {
+        clear_stable_order();
+        let pinned = vec![
+            PinnedApp {
+                name: "Terminal".to_string(),
+                exe_path: r"shell:AppsFolder\Microsoft.WindowsTerminal_8wekyb3d8bbwe!App".to_string(),
+            },
+            PinnedApp {
+                name: "Calculator".to_string(),
+                exe_path: r"shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"
+                    .to_string(),
+            },
+            PinnedApp {
+                name: "Notepad".to_string(),
+                exe_path: r"C:\Windows\System32\notepad.exe".to_string(),
+            },
+        ];
+        let windows = vec![
+            (
+                fake_hwnd(1),
+                "PowerShell".to_string(),
+                r"C:\Program Files\WindowsApps\WindowsTerminal.exe".to_string(),
+                true,
+            ),
+            (
+                fake_hwnd(2),
+                "Calculator".to_string(),
+                r"C:\Windows\System32\ApplicationFrameHost.exe".to_string(),
+                false,
+            ),
+        ];
+        let items = build_app_items(windows, &pinned);
+        assert_eq!(items.len(), 3);
+        // Terminal matched WindowsTerminal.exe and kept its shell:AppsFolder icon path
+        assert!(items[0].is_pinned);
+        assert_eq!(items[0].hwnd, Some(fake_hwnd(1)));
+        assert!(items[0].is_active);
+        assert_eq!(items[0].exe_path, pinned[0].exe_path);
+
+        // Calculator matched ApplicationFrameHost.exe by title
+        assert!(items[1].is_pinned);
+        assert_eq!(items[1].hwnd, Some(fake_hwnd(2)));
+
+        // Unlaunched pinned Notepad stays in pinned list with hwnd == None
+        assert!(items[2].is_pinned);
+        assert_eq!(items[2].hwnd, None);
+        assert_eq!(items[2].title, "Notepad");
+        clear_stable_order();
+    }
+
+    #[test]
+    fn test_stable_order_and_reorder_unpinned() {
+        clear_stable_order();
+        let initial = vec![
+            (fake_hwnd(1), "Z".to_string(), r"C:\z.exe".to_string(), false),
+            (fake_hwnd(2), "A".to_string(), r"C:\a.exe".to_string(), true),
+            (fake_hwnd(3), "M".to_string(), r"C:\m.exe".to_string(), false),
+        ];
+        let first = build_app_items(initial, &[]);
+        let keys_first: Vec<&str> = first.iter().map(|i| i.title.as_str()).collect();
+        assert_eq!(keys_first, vec!["A", "M", "Z"]);
+
+        // Reorder Z before A using "path:" prefix (mixed case)
+        reorder_unpinned(r"path:C:\Z.EXE", r"path:c:\a.exe");
+        // Focus switches to Z and window list arrives in reversed Z-order: order must stay Z, A, M
+        let updated = vec![
+            (fake_hwnd(3), "M".to_string(), r"C:\m.exe".to_string(), false),
+            (fake_hwnd(2), "A".to_string(), r"C:\a.exe".to_string(), false),
+            (fake_hwnd(1), "Z".to_string(), r"C:\z.exe".to_string(), true),
+        ];
+        let second = build_app_items(updated, &[]);
+        let keys_second: Vec<&str> = second.iter().map(|i| i.title.as_str()).collect();
+        assert_eq!(keys_second, vec!["Z", "A", "M"]);
+        clear_stable_order();
+    }
+
+    #[test]
+    fn test_get_or_extract_icon_returns_cached_entry_without_shell_lookup() {
+        let mut cache: HashMap<String, Option<IconRgba>> = HashMap::new();
+        cache.insert(
+            "path:cached_app".to_string(),
+            Some(IconRgba {
+                width: 2,
+                height: 2,
+                bgra: vec![255; 16],
+            }),
+        );
+        cache.insert("path:cached_none".to_string(), None);
+
+        let item_some = AppItem {
+            hwnd: None,
+            all_hwnds: Vec::new(),
+            title: "Cached".to_string(),
+            exe_path: String::new(),
+            is_active: false,
+            is_pinned: true,
+            icon_key: "path:cached_app".to_string(),
+        };
+        let icon = get_or_extract_icon(&mut cache, &item_some).unwrap();
+        assert_eq!(icon.width, 2);
+        assert_eq!(icon.bgra.len(), 16);
+
+        let item_none = AppItem {
+            icon_key: "path:cached_none".to_string(),
+            ..item_some
+        };
+        assert!(get_or_extract_icon(&mut cache, &item_none).is_none());
+    }
 }

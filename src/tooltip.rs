@@ -41,6 +41,44 @@ const TIP_HIDE_GRACE_MS: u32 = 140;
 /// While the pointer rests on the pill itself, re-check instead of hiding.
 const TIP_HIDE_POLL_MS: u32 = 80;
 
+fn point_in_rect(pt: POINT, rc: RECT) -> bool {
+    pt.x >= rc.left && pt.x <= rc.right && pt.y >= rc.top && pt.y <= rc.bottom
+}
+
+fn sanitize_tooltip_text(text: &str) -> Option<String> {
+    let clean = text.trim();
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean.to_string())
+    }
+}
+
+fn compute_tooltip_size_px(measured_w_dip: f32, dpi: f32) -> (f32, i32, i32) {
+    let scale = (dpi / 96.0).max(1.0);
+    let dip_w = (measured_w_dip.ceil() + 20.0).clamp(52.0, 260.0);
+    let px_w = (dip_w * scale).round() as i32;
+    let px_h = (TIP_H_DIP * scale).round() as i32;
+    (dip_w, px_w, px_h)
+}
+
+fn compute_tooltip_origin(
+    anchor_x_px: i32,
+    bar_top_y_px: i32,
+    px_w: i32,
+    px_h: i32,
+    dpi: f32,
+    mon_rc: RECT,
+) -> (i32, i32) {
+    let scale = (dpi / 96.0).max(1.0);
+    let gap = (8.0 * scale).round() as i32;
+    let margin = (8.0 * scale).round() as i32;
+    let (ml, mt, mr, mb) = (mon_rc.left, mon_rc.top, mon_rc.right, mon_rc.bottom);
+    let x = (anchor_x_px - px_w / 2).clamp(ml + margin, (mr - px_w - margin).max(ml + margin));
+    let y = (bar_top_y_px - px_h - gap).clamp(mt + margin, (mb - px_h - margin).max(mt + margin));
+    (x, y)
+}
+
 fn cursor_inside_tooltip(hwnd: HWND) -> bool {
     unsafe {
         let mut pt = POINT::default();
@@ -51,7 +89,7 @@ fn cursor_inside_tooltip(hwnd: HWND) -> bool {
         if GetWindowRect(hwnd, &mut rc).is_err() {
             return false;
         }
-        pt.x >= rc.left && pt.x <= rc.right && pt.y >= rc.top && pt.y <= rc.bottom
+        point_in_rect(pt, rc)
     }
 }
 
@@ -346,10 +384,10 @@ pub fn show(
     glass_opacity: u8,
     dark: bool,
 ) {
-    if text.trim().is_empty() {
+    let Some(clean) = sanitize_tooltip_text(text) else {
         hide();
         return;
-    }
+    };
     ensure_init(material, glass_opacity, dark);
 
     let show_params: Option<(HWND, i32, i32, i32, i32)> = TIP_STATE.with(|cell| {
@@ -359,9 +397,7 @@ pub fn show(
         let st = b.as_mut()?;
         unsafe {
             let dpi = crate::taskbar_native::monitor_dpi_at(anchor_x_px, bar_top_y_px);
-            let scale = dpi / 96.0;
 
-            let clean = text.trim().to_string();
             let wide: Vec<u16> = clean.encode_utf16().collect();
             let measured_w = st
                 .dwrite
@@ -372,9 +408,7 @@ pub fn show(
                     layout.GetMetrics(&mut m).ok().map(|_| m.widthIncludingTrailingWhitespace)
                 })
                 .unwrap_or_else(|| clean.chars().count() as f32 * 6.8);
-            let dip_w = (measured_w.ceil() + 20.0).clamp(52.0, 260.0);
-            let px_w = (dip_w * scale).round() as i32;
-            let px_h = (TIP_H_DIP * scale).round() as i32;
+            let (dip_w, px_w, px_h) = compute_tooltip_size_px(measured_w, dpi);
 
             let new_px_w = px_w.max(1) as u32;
             let new_px_h = px_h.max(1) as u32;
@@ -411,11 +445,7 @@ pub fn show(
             }
 
             let mon_rc = crate::taskbar_native::monitor_rect_at(anchor_x_px, bar_top_y_px);
-            let (ml, mt, mr, mb) = (mon_rc.left, mon_rc.top, mon_rc.right, mon_rc.bottom);
-            let gap = (8.0 * scale).round() as i32;
-            let margin = (8.0 * scale).round() as i32;
-            let x = (anchor_x_px - px_w / 2).clamp(ml + margin, (mr - px_w - margin).max(ml + margin));
-            let y = (bar_top_y_px - px_h - gap).clamp(mt + margin, (mb - px_h - margin).max(mt + margin));
+            let (x, y) = compute_tooltip_origin(anchor_x_px, bar_top_y_px, px_w, px_h, dpi, mon_rc);
 
             Some((st.hwnd, x, y, px_w, px_h))
         }
@@ -479,5 +509,83 @@ pub fn hide() {
                 let _ = ShowWindow(h, SW_HIDE);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_tooltip_size_clamps_width_and_scales_dpi() {
+        // Very short label clamps up to 52 DIP
+        assert_eq!(compute_tooltip_size_px(10.0, 96.0), (52.0, 52, 25));
+        // Very long label clamps down to 260 DIP
+        assert_eq!(compute_tooltip_size_px(500.0, 96.0), (260.0, 260, 25));
+        // Fractional text width ceils + 20 DIP padding and scales by 1.5x at 144 DPI
+        assert_eq!(compute_tooltip_size_px(60.2, 144.0), (81.0, 122, 38));
+    }
+
+    #[test]
+    fn test_tooltip_origin_centers_and_clamps_to_monitor() {
+        let mon = RECT {
+            left: 1920,
+            top: 0,
+            right: 3840,
+            bottom: 1080,
+        };
+        // Centered above taskbar on secondary monitor at 96 DPI (gap=8, margin=8)
+        assert_eq!(
+            compute_tooltip_origin(2500, 1020, 100, 25, 96.0, mon),
+            (2450, 987)
+        );
+        // Near left edge clamps to mon.left + margin
+        assert_eq!(
+            compute_tooltip_origin(1925, 1020, 100, 25, 96.0, mon),
+            (1928, 987)
+        );
+        // Near right edge clamps to mon.right - px_w - margin
+        assert_eq!(
+            compute_tooltip_origin(3838, 1020, 100, 25, 96.0, mon),
+            (3732, 987)
+        );
+        // Near top edge clamps to mon.top + margin
+        assert_eq!(
+            compute_tooltip_origin(2500, 10, 100, 25, 96.0, mon),
+            (2450, 8)
+        );
+    }
+
+    #[test]
+    fn test_tooltip_origin_tiny_monitor_does_not_panic() {
+        let tiny = RECT {
+            left: 0,
+            top: 0,
+            right: 40,
+            bottom: 30,
+        };
+        // Width 200 > monitor width 40 must safely clamp to margin (8, 8) without panicking
+        assert_eq!(compute_tooltip_origin(20, 20, 200, 25, 96.0, tiny), (8, 8));
+    }
+
+    #[test]
+    fn test_sanitize_tooltip_text_and_point_in_rect() {
+        assert_eq!(sanitize_tooltip_text(""), None);
+        assert_eq!(sanitize_tooltip_text("   \t\n "), None);
+        assert_eq!(
+            sanitize_tooltip_text("  Google Chrome  ").as_deref(),
+            Some("Google Chrome")
+        );
+
+        let rc = RECT {
+            left: 10,
+            top: 20,
+            right: 110,
+            bottom: 45,
+        };
+        assert!(point_in_rect(POINT { x: 10, y: 20 }, rc));
+        assert!(point_in_rect(POINT { x: 110, y: 45 }, rc));
+        assert!(!point_in_rect(POINT { x: 9, y: 20 }, rc));
+        assert!(!point_in_rect(POINT { x: 50, y: 46 }, rc));
     }
 }

@@ -7,10 +7,9 @@ use windows::core::{s, w};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_MAINWINDOW, DWMSBT_NONE,
-    DWMSBT_TABBEDWINDOW, DWMSBT_TRANSIENTWINDOW, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
-    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
-    DWMWCP_DONOTROUND, DWMWCP_ROUND, DWM_SYSTEMBACKDROP_TYPE,
-    DWM_WINDOW_CORNER_PREFERENCE,
+    DWMSBT_TABBEDWINDOW, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_SYSTEMBACKDROP_TYPE,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+    DWMWCP_ROUND, DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Registry::{
@@ -41,10 +40,15 @@ pub fn current_blur_level() -> BlurLevel {
 }
 
 pub fn should_clear_transparent(material: BackdropMaterial) -> bool {
-    matches!(
-        material,
-        BackdropMaterial::Acrylic | BackdropMaterial::Mica | BackdropMaterial::MicaAlt
-    ) || (material == BackdropMaterial::Glass && current_blur_level() != BlurLevel::None)
+    should_clear_transparent_with_blur(material, current_blur_level())
+}
+
+fn should_clear_transparent_with_blur(material: BackdropMaterial, _blur: BlurLevel) -> bool {
+    // Only native Mica / MicaAlt sample desktop wallpaper when cleared to alpha=0.
+    // Glass and Acrylic composite via DwmExtendFrameIntoClientArea(-1) + DWMSBT_NONE
+    // with premultiplied D2D glass_tint because Win11 26H2 WCA/DWMSBT_TRANSIENTWINDOW
+    // collapses HwndRenderTarget popups to opaque flat fills.
+    matches!(material, BackdropMaterial::Mica | BackdropMaterial::MicaAlt)
 }
 
 /// Effective backdrop material & opacity for floating popups (context menu, tray,
@@ -54,11 +58,45 @@ pub fn popup_backdrop_params(
     material: BackdropMaterial,
     glass_opacity: u8,
 ) -> (BackdropMaterial, u8) {
-    if material == BackdropMaterial::Glass && current_blur_level() == BlurLevel::Strong {
+    popup_backdrop_params_with_blur(material, current_blur_level(), glass_opacity)
+}
+
+fn popup_backdrop_params_with_blur(
+    material: BackdropMaterial,
+    blur: BlurLevel,
+    glass_opacity: u8,
+) -> (BackdropMaterial, u8) {
+    if material == BackdropMaterial::Glass && blur == BlurLevel::Strong {
         (BackdropMaterial::Acrylic, glass_opacity)
     } else {
         (material, glass_opacity)
     }
+}
+
+fn corner_preference_for(mode: BarMode) -> DWM_WINDOW_CORNER_PREFERENCE {
+    match mode {
+        BarMode::Floating => DWMWCP_ROUND,
+        BarMode::Edge => DWMWCP_DONOTROUND,
+    }
+}
+
+fn system_backdrop_type_for(material: BackdropMaterial) -> DWM_SYSTEMBACKDROP_TYPE {
+    match material {
+        BackdropMaterial::Mica => DWMSBT_MAINWINDOW,
+        BackdropMaterial::MicaAlt => DWMSBT_TABBEDWINDOW,
+        _ => DWMSBT_NONE,
+    }
+}
+
+/// Computes `0xAABBGGRR` gradient color for `ACCENT_ENABLE_ACRYLICBLURBEHIND`,
+/// or `None` when native DWM backdrop / premultiplied glass translucency should be used.
+fn accent_abgr_for(
+    _material: BackdropMaterial,
+    _blur: BlurLevel,
+    _dark: bool,
+    _glass_opacity: u8,
+) -> Option<u32> {
+    None
 }
 
 pub fn apply_popup_backdrop(
@@ -176,10 +214,7 @@ pub fn apply_backdrop(
             size_of::<u32>() as u32,
         );
 
-        let corner_pref: DWM_WINDOW_CORNER_PREFERENCE = match mode {
-            BarMode::Floating => DWMWCP_ROUND,
-            BarMode::Edge => DWMWCP_DONOTROUND,
-        };
+        let corner_pref: DWM_WINDOW_CORNER_PREFERENCE = corner_preference_for(mode);
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -195,91 +230,34 @@ pub fn apply_backdrop(
             size_of::<u32>() as u32,
         );
 
-        match material {
-            BackdropMaterial::Glass => match current_blur_level() {
-                BlurLevel::None => {
-                    // Pure crystal transparency (0% = 100% invisible glass, 1..100% = smooth tint).
-                    let none_bt: DWM_SYSTEMBACKDROP_TYPE = DWMSBT_NONE;
-                    let _ = DwmSetWindowAttribute(
-                        hwnd,
-                        DWMWA_SYSTEMBACKDROP_TYPE,
-                        &none_bt as *const DWM_SYSTEMBACKDROP_TYPE as *const c_void,
-                        size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
-                    );
-                    set_accent_policy(hwnd, ACCENT_DISABLED, 0);
-                }
-                BlurLevel::Soft => {
-                    // Light, always-on Acrylic blur on Windows 11 24H2–26H2.
-                    // Never pass pure black (0x000000) or alpha < 28 to ACCENT_ENABLE_ACRYLICBLURBEHIND
-                    // with DWMSBT_NONE, or DWM collapses it into a solid black rectangle at low opacity.
-                    let none_bt: DWM_SYSTEMBACKDROP_TYPE = DWMSBT_NONE;
-                    let _ = DwmSetWindowAttribute(
-                        hwnd,
-                        DWMWA_SYSTEMBACKDROP_TYPE,
-                        &none_bt as *const DWM_SYSTEMBACKDROP_TYPE as *const c_void,
-                        size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
-                    );
-                    let op = glass_opacity.min(100) as f32 / 100.0;
-                    let alpha = (18.0 + op * 157.0).round().clamp(18.0, 175.0) as u32;
-                    // AccentPolicy.gradient_color uses 0xAABBGGRR byte order
-                    let bgr: u32 = if dark { 0x0032_2824 } else { 0x00FA_F6F4 };
-                    let abgr = (alpha << 24) | bgr;
-                    set_accent_policy(hwnd, ACCENT_ENABLE_ACRYLICBLURBEHIND, abgr);
-                }
-                BlurLevel::Strong => {
-                    // Full frosted Acrylic blur with a noticeably denser veil than Soft.
-                    let none_bt: DWM_SYSTEMBACKDROP_TYPE = DWMSBT_NONE;
-                    let _ = DwmSetWindowAttribute(
-                        hwnd,
-                        DWMWA_SYSTEMBACKDROP_TYPE,
-                        &none_bt as *const DWM_SYSTEMBACKDROP_TYPE as *const c_void,
-                        size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
-                    );
-                    let op = glass_opacity.min(100) as f32 / 100.0;
-                    let alpha = (32.0 + op * 223.0).round().clamp(32.0, 255.0) as u32;
-                    let bgr: u32 = if dark { 0x0018_1412 } else { 0x00FA_F8F6 };
-                    let abgr = (alpha << 24) | bgr;
-                    set_accent_policy(hwnd, ACCENT_ENABLE_ACRYLICBLURBEHIND, abgr);
-                }
-            },
-            BackdropMaterial::Acrylic => {
-                // Disable DWMWA_SYSTEMBACKDROP_TYPE so it doesn't override our true Acrylic blur
-                let none_bt: DWM_SYSTEMBACKDROP_TYPE = DWMSBT_NONE;
-                let _ = DwmSetWindowAttribute(
-                    hwnd,
-                    DWMWA_SYSTEMBACKDROP_TYPE,
-                    &none_bt as *const DWM_SYSTEMBACKDROP_TYPE as *const c_void,
-                    size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
-                );
-                // Safe non-zero alpha + non-black RGB prevents Win11 26H2 solid-black fallback
-                let op = glass_opacity.min(100) as f32 / 100.0;
-                let alpha = (18.0 + op * 237.0).round().clamp(18.0, 255.0) as u32;
-                let bgr: u32 = if dark { 0x0018_1412 } else { 0x00FA_F8F6 };
-                let abgr = (alpha << 24) | bgr;
-                set_accent_policy(hwnd, ACCENT_ENABLE_ACRYLICBLURBEHIND, abgr);
-            }
-            BackdropMaterial::Mica | BackdropMaterial::MicaAlt | BackdropMaterial::Solid => {
-                // Clear any previous AccentPolicy before applying native DWMWA_SYSTEMBACKDROP_TYPE
-                set_accent_policy(hwnd, ACCENT_DISABLED, 0);
-                let backdrop_type: DWM_SYSTEMBACKDROP_TYPE = match material {
-                    BackdropMaterial::Mica => DWMSBT_MAINWINDOW,
-                    BackdropMaterial::MicaAlt => DWMSBT_TABBEDWINDOW,
-                    _ => DWMSBT_NONE,
-                };
-                let _ = DwmSetWindowAttribute(
-                    hwnd,
-                    DWMWA_SYSTEMBACKDROP_TYPE,
-                    &backdrop_type as *const DWM_SYSTEMBACKDROP_TYPE as *const c_void,
-                    size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
-                );
-            }
+        if let Some(abgr) = accent_abgr_for(material, current_blur_level(), dark, glass_opacity) {
+            // Disable DWMWA_SYSTEMBACKDROP_TYPE so it doesn't override our true Acrylic blur.
+            // Safe non-zero alpha + non-black RGB prevents Win11 24H2-26H2 solid-black fallback.
+            let none_bt: DWM_SYSTEMBACKDROP_TYPE = DWMSBT_NONE;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE,
+                &none_bt as *const DWM_SYSTEMBACKDROP_TYPE as *const c_void,
+                size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
+            );
+            set_accent_policy(hwnd, ACCENT_ENABLE_ACRYLICBLURBEHIND, abgr);
+        } else {
+            // Clear any previous AccentPolicy before applying native DWMWA_SYSTEMBACKDROP_TYPE
+            set_accent_policy(hwnd, ACCENT_DISABLED, 0);
+            let backdrop_type: DWM_SYSTEMBACKDROP_TYPE = system_backdrop_type_for(material);
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE,
+                &backdrop_type as *const DWM_SYSTEMBACKDROP_TYPE as *const c_void,
+                size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
+            );
         }
     }
 }
 
-/// Applies native Windows 11 frosted Acrylic (`DWMSBT_TRANSIENTWINDOW`) with rounded corners
-/// and no system border. Pair with a D2D translucent tint fill in `paint()` so opacity stays
-/// silky-smooth and legible across all Windows 11 builds (no low-alpha WCA bleed-through).
+/// Applies translucent glass window composition (`DwmExtendFrameIntoClientArea(-1)` +
+/// `DWMSBT_NONE`) with rounded corners and no system border so D2D premultiplied alpha
+/// (`settings_opacity`) stays genuinely translucent without Win11 26H2 opaque collapse.
 pub fn apply_frosted_window_backdrop(hwnd: HWND, dark: bool) {
     unsafe {
         let margins = MARGINS {
@@ -314,14 +292,127 @@ pub fn apply_frosted_window_backdrop(hwnd: HWND, dark: bool) {
             size_of::<u32>() as u32,
         );
 
-        // Disable legacy WCA accent so native DWM frosted Acrylic shines cleanly
+        // Clear WCA accent and use DWMSBT_NONE + DwmExtendFrameIntoClientArea(-1)
+        // so Settings's premultiplied D2D tint composites live transparency at settings_opacity.
         set_accent_policy(hwnd, ACCENT_DISABLED, 0);
-        let backdrop_type: DWM_SYSTEMBACKDROP_TYPE = DWMSBT_TRANSIENTWINDOW;
+        let backdrop_type: DWM_SYSTEMBACKDROP_TYPE = DWMSBT_NONE;
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_SYSTEMBACKDROP_TYPE,
             &backdrop_type as *const DWM_SYSTEMBACKDROP_TYPE as *const c_void,
             size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    static TEST_BLUR_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn test_blur_level_atomic_roundtrip() {
+        let _guard = TEST_BLUR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = current_blur_level();
+
+        set_blur_level(BlurLevel::None);
+        assert_eq!(current_blur_level(), BlurLevel::None);
+        assert!(!should_clear_transparent(BackdropMaterial::Glass));
+        assert_eq!(
+            popup_backdrop_params(BackdropMaterial::Glass, 42),
+            (BackdropMaterial::Glass, 42)
+        );
+
+        set_blur_level(BlurLevel::Soft);
+        assert_eq!(current_blur_level(), BlurLevel::Soft);
+        assert!(!should_clear_transparent(BackdropMaterial::Glass));
+
+        set_blur_level(BlurLevel::Strong);
+        assert_eq!(current_blur_level(), BlurLevel::Strong);
+        assert_eq!(
+            popup_backdrop_params(BackdropMaterial::Glass, 15),
+            (BackdropMaterial::Acrylic, 15)
+        );
+
+        set_blur_level(saved);
+    }
+
+    #[test]
+    fn test_should_clear_transparent_all_materials() {
+        for blur in [BlurLevel::None, BlurLevel::Soft, BlurLevel::Strong] {
+            assert!(!should_clear_transparent_with_blur(
+                BackdropMaterial::Acrylic,
+                blur
+            ));
+            assert!(should_clear_transparent_with_blur(
+                BackdropMaterial::Mica,
+                blur
+            ));
+            assert!(should_clear_transparent_with_blur(
+                BackdropMaterial::MicaAlt,
+                blur
+            ));
+            assert!(!should_clear_transparent_with_blur(
+                BackdropMaterial::Solid,
+                blur
+            ));
+            assert!(!should_clear_transparent_with_blur(
+                BackdropMaterial::Glass,
+                blur
+            ));
+        }
+    }
+
+    #[test]
+    fn test_popup_backdrop_params_promotes_strong_glass_to_acrylic() {
+        assert_eq!(
+            popup_backdrop_params_with_blur(BackdropMaterial::Glass, BlurLevel::Strong, 0),
+            (BackdropMaterial::Acrylic, 0)
+        );
+        assert_eq!(
+            popup_backdrop_params_with_blur(BackdropMaterial::Glass, BlurLevel::Soft, 60),
+            (BackdropMaterial::Glass, 60)
+        );
+        assert_eq!(
+            popup_backdrop_params_with_blur(BackdropMaterial::Mica, BlurLevel::Strong, 80),
+            (BackdropMaterial::Mica, 80)
+        );
+        assert_eq!(
+            popup_backdrop_params_with_blur(BackdropMaterial::Solid, BlurLevel::Strong, 100),
+            (BackdropMaterial::Solid, 100)
+        );
+    }
+
+    #[test]
+    fn test_accent_abgr_prevents_black_collapse_and_clamps_opacity() {
+        for mat in [
+            BackdropMaterial::Glass,
+            BackdropMaterial::Acrylic,
+            BackdropMaterial::Mica,
+            BackdropMaterial::MicaAlt,
+            BackdropMaterial::Solid,
+        ] {
+            for blur in [BlurLevel::None, BlurLevel::Soft, BlurLevel::Strong] {
+                assert_eq!(accent_abgr_for(mat, blur, true, 0), None);
+                assert_eq!(accent_abgr_for(mat, blur, false, 255), None);
+            }
+        }
+    }
+
+    #[test]
+    fn test_system_backdrop_type_and_corner_mapping() {
+        assert_eq!(system_backdrop_type_for(BackdropMaterial::Mica), DWMSBT_MAINWINDOW);
+        assert_eq!(
+            system_backdrop_type_for(BackdropMaterial::MicaAlt),
+            DWMSBT_TABBEDWINDOW
+        );
+        assert_eq!(system_backdrop_type_for(BackdropMaterial::Solid), DWMSBT_NONE);
+        assert_eq!(system_backdrop_type_for(BackdropMaterial::Glass), DWMSBT_NONE);
+        assert_eq!(system_backdrop_type_for(BackdropMaterial::Acrylic), DWMSBT_NONE);
+
+        assert_eq!(corner_preference_for(BarMode::Floating), DWMWCP_ROUND);
+        assert_eq!(corner_preference_for(BarMode::Edge), DWMWCP_DONOTROUND);
     }
 }

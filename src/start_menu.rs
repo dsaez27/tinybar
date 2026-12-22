@@ -29,7 +29,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_MEDIUM,
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
-    DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_TEXT_METRICS, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
@@ -46,8 +46,9 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, ReleaseCapture, SendInput, SetCapture, SetFocus, TrackMouseEvent, INPUT,
     INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK,
-    VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LBUTTON, VK_LWIN, VK_MBUTTON, VK_MENU,
-    VK_NEXT, VK_PRIOR, VK_RBUTTON, VK_RETURN, VK_RWIN, VK_TAB, VK_UP,
+    VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LBUTTON, VK_LEFT, VK_LWIN,
+    VK_MBUTTON, VK_MENU, VK_NEXT, VK_PRIOR, VK_RBUTTON, VK_RETURN, VK_RIGHT, VK_RWIN, VK_TAB,
+    VK_UP,
 };
 use windows::Win32::UI::Shell::{
     BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, IShellLinkW,
@@ -62,8 +63,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetForegroundWindow, SetTimer, SetWindowPos, SetWindowsHookExW, ShowWindow,
     SystemParametersInfoW, UnhookWindowsHookEx, CS_HREDRAW, CS_VREDRAW, HHOOK, HWND_TOPMOST,
     IDC_ARROW, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, MSLLHOOKSTRUCT,
-    SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SPI_GETACTIVEWINDOWTRACKING, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_XVIRTUALSCREEN,
+    SPI_GETACTIVEWINDOWTRACKING, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
     SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, WA_INACTIVE,
     WH_MOUSE_LL, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
     WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL,
@@ -90,8 +91,9 @@ const MENU_H: f32 = 560.0;
 const MIN_MENU_W: f32 = 540.0;
 const MIN_MENU_H: f32 = 380.0;
 const MIN_AUTO_MENU_H: f32 = SEARCH_TOP + SEARCH_H + crate::theme::SPACE_MD + FOOTER_H;
-const RESIZE_BORDER_DIP: f32 = 8.0;
+const RESIZE_BORDER_DIP: f32 = 5.0;
 const RESIZE_CORNER_DIP: f32 = 16.0;
+const DRAG_THRESHOLD_PX: i32 = 4;
 // 2026/27 visual guide tokens (theme.rs): 20px page margin, 4px spacing grid,
 // squircle icon tiles, grouped radii. Keep hit-tests in sync with paint().
 const MARGIN: f32 = crate::theme::PAGE_MARGIN;
@@ -115,6 +117,7 @@ const WM_SYSCHAR: u32 = 0x0106;
 const WM_MOUSEACTIVATE: u32 = 0x0021;
 const WM_ICONS_READY: u32 = 0x8000 + 77;
 const WM_APPS_READY: u32 = 0x8000 + 42;
+const WM_FILES_READY: u32 = 0x8000 + 43;
 const MA_ACTIVATE: isize = 1;
 const TIMER_START_ANIM: usize = 10;
 const PIN_BTN_SIZE: f32 = 28.0;
@@ -213,6 +216,7 @@ fn bg_icon_cache() -> &'static std::sync::Mutex<HashMap<String, Option<crate::ic
 type PendingAppsSlot = std::sync::Mutex<Option<(Vec<StartEntry>, usize)>>;
 
 static PENDING_APPS: PendingAppsSlot = std::sync::Mutex::new(None);
+static PENDING_FILES: std::sync::Mutex<Option<Vec<FileEntry>>> = std::sync::Mutex::new(None);
 
 fn spawn_apps_scan(hwnd: HWND, pinned: Vec<PinnedApp>) {
     let hwnd_raw = hwnd.0 as isize;
@@ -232,6 +236,24 @@ fn spawn_apps_scan(hwnd: HWND, pinned: Vec<PinnedApp>) {
             LPARAM(0),
         );
         windows::Win32::System::Com::CoUninitialize();
+    });
+}
+
+fn spawn_files_scan(hwnd: HWND) {
+    let hwnd_raw = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        let files = scan_user_files();
+        if let Ok(mut g) = PENDING_FILES.lock() {
+            *g = Some(files);
+        }
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                HWND(hwnd_raw as *mut std::ffi::c_void),
+                WM_FILES_READY,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
     });
 }
 
@@ -280,9 +302,19 @@ fn spawn_icon_warmer(hwnd: HWND, paths: Vec<String>) {
 struct StartEntry {
     name: String,
     name_lower: String,
+    keywords_lower: String,
     path: String,
     is_uwp: bool,
     is_pinned: bool,
+}
+
+#[derive(Clone)]
+struct FileEntry {
+    name: String,
+    name_lower: String,
+    path: String,
+    parent_label: String,
+    is_dir: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -453,6 +485,7 @@ enum QuickActionKind {
 #[derive(Clone, PartialEq)]
 enum ItemKind {
     App(usize),
+    File(usize),
     Calc(String),
     Command(FooterBtn),
     Quick(QuickActionKind, &'static str),
@@ -491,6 +524,8 @@ enum DeferredStartOp {
     None,
     LaunchApp(StartEntry, bool),
     OpenFolder(StartEntry),
+    OpenFile(String),
+    RevealFile(String),
     OpenUri(String),
     OpenAi(AiProvider, String),
     CopyText(String),
@@ -511,6 +546,8 @@ fn execute_deferred_op(op: DeferredStartOp) {
             }
         }
         DeferredStartOp::OpenFolder(app) => open_containing_folder(&app),
+        DeferredStartOp::OpenFile(path) => open_file_path(&path),
+        DeferredStartOp::RevealFile(path) => reveal_path_in_explorer(&path),
         DeferredStartOp::OpenUri(uri) => open_uri(&uri),
         DeferredStartOp::OpenAi(provider, prompt) => provider.open(&prompt),
         DeferredStartOp::CopyText(text) => copy_to_clipboard(&text),
@@ -583,7 +620,7 @@ unsafe fn sync_auto_height_if_visible(hwnd: HWND) {
     START_STATE.with(|cell| {
         if let Ok(mut b) = cell.try_borrow_mut() {
             if let Some(st) = b.as_mut() {
-                if !IsWindowVisible(hwnd).as_bool() || st.resizing.is_some() {
+                if !IsWindowVisible(hwnd).as_bool() || st.resizing.is_some() || st.dragging {
                     return;
                 }
                 let sc = st.scale();
@@ -784,6 +821,58 @@ fn compute_resized_rect(
     (nx, ny, nw, nh)
 }
 
+/// Clamps a resized rectangle `(nx, ny, nw, nh)` to `mon_bounds` `(left, top, right, bottom)`
+/// without shifting the opposite anchor edge when pulling `Top` or `Left` hits the monitor edge.
+fn clamp_resized_rect_to_monitor(
+    edge: ResizeEdge,
+    rect: (i32, i32, i32, i32),
+    min_w: i32,
+    min_h: i32,
+    mon_bounds: (i32, i32, i32, i32),
+) -> (i32, i32, i32, i32) {
+    let (mut nx, mut ny, mut nw, mut nh) = rect;
+    let (ml, mt, mr, mb) = mon_bounds;
+    if edge.moves_left() && nx < ml {
+        let right = nx + nw;
+        nx = ml;
+        nw = (right - ml).max(min_w);
+    }
+    if edge.moves_right() && nx + nw > mr {
+        nw = (mr - nx).max(min_w);
+    }
+    if edge.moves_top() && ny < mt {
+        let bottom = ny + nh;
+        ny = mt;
+        nh = (bottom - mt).max(min_h);
+    }
+    if edge.moves_bottom() && ny + nh > mb {
+        nh = (mb - ny).max(min_h);
+    }
+    (nx, ny, nw, nh)
+}
+
+/// Clamps a dragged or restored TinyStart window origin `(x, y)` so `x` keeps at least
+/// `min_keep_x_px` inside `virt_x_bounds` `(left, right)` and `y` never leaves `mon_bounds`
+/// `(left, top, right, bottom)` off the top or bottom of the monitor.
+fn clamp_drag_position(
+    x: i32,
+    y: i32,
+    w_px: i32,
+    h_px: i32,
+    mon_bounds: (i32, i32, i32, i32),
+    virt_x_bounds: (i32, i32),
+    min_keep_x_px: i32,
+) -> (i32, i32) {
+    let (_ml, mt, _mr, mb) = mon_bounds;
+    let (v_left, v_right) = virt_x_bounds;
+    let keep_x = min_keep_x_px.clamp(1, w_px.max(1));
+    let min_x = v_left - (w_px - keep_x);
+    let max_x = (v_right - keep_x).max(min_x);
+    let min_y = mt;
+    let max_y = (mb - h_px).max(min_y);
+    (x.clamp(min_x, max_x), y.clamp(min_y, max_y))
+}
+
 struct StartMenuState {
     hwnd: HWND,
     dpi: f32,
@@ -807,6 +896,7 @@ struct StartMenuState {
     icon_fmt: IDWriteTextFormat,
     avatar_fmt: IDWriteTextFormat,
     all_apps: Vec<StartEntry>,
+    files: Vec<FileEntry>,
     pinned: Vec<PinnedApp>,
     pinned_count: usize,
     usage: HashMap<String, u32>,
@@ -816,6 +906,7 @@ struct StartMenuState {
     rows: Vec<Row>,
     selected_idx: usize,
     query: String,
+    query_all_selected: bool,
     scroll_row: usize,
     keyboard_nav: bool,
     status: Option<String>,
@@ -845,6 +936,7 @@ struct StartMenuState {
     drag_off_x: i32,
     drag_off_y: i32,
     resizing: Option<ResizeEdge>,
+    hovered_resize: Option<ResizeEdge>,
     resize_moved: bool,
     resize_start_cur: (i32, i32),
     resize_start_rect: (i32, i32, i32, i32),
@@ -855,6 +947,187 @@ struct StartMenuState {
 
 thread_local! {
     static START_STATE: RefCell<Option<StartMenuState>> = const { RefCell::new(None) };
+}
+
+/// Extracts folded searchable keywords (executable/target file stem, filename, and UWP AUMID
+/// tokens) so queries like `"notepad"` match localized display names such as `"Bloc de notas"`.
+fn extract_app_keywords(path: &str, resolved_exe: Option<&str>) -> String {
+    let mut tokens: Vec<String> = Vec::new();
+    let push_tok = |tok: &str, out: &mut Vec<String>| {
+        let folded = fold_diacritics(tok.trim());
+        if !folded.is_empty() && !out.iter().any(|x| x == &folded) {
+            out.push(folded);
+        }
+    };
+    let push_path_tokens = |p: &str, out: &mut Vec<String>| {
+        let path_obj = Path::new(p);
+        if let Some(stem) = path_obj.file_stem().and_then(|s| s.to_str()) {
+            push_tok(stem, out);
+        }
+        if let Some(fname) = path_obj.file_name().and_then(|s| s.to_str()) {
+            push_tok(fname, out);
+        }
+    };
+
+    let lower = path.to_lowercase();
+    if let Some(rest) = lower.strip_prefix("shell:appsfolder\\") {
+        let (pkg, app_id) = rest.split_once('!').unwrap_or((rest, ""));
+        let pkg_clean = pkg.rsplit_once('_').map(|(head, _)| head).unwrap_or(pkg);
+        for part in pkg_clean
+            .split(['.', '_', '-'])
+            .chain(app_id.split(['.', '_', '-']))
+        {
+            if !matches!(part, "" | "microsoft" | "app") {
+                push_tok(part, &mut tokens);
+            }
+        }
+    } else {
+        if let Some(exe) = resolved_exe {
+            push_path_tokens(exe, &mut tokens);
+        }
+        if !lower.ends_with(".lnk") && !lower.ends_with(".url") {
+            push_path_tokens(path, &mut tokens);
+        }
+    }
+    tokens.join(" ")
+}
+
+/// Ranks matching app indices for `q_folded` across display name, executable/target keywords,
+/// multi-word queries, and word-initial acronyms.
+fn match_apps(apps: &[StartEntry], q_folded: &str) -> Vec<usize> {
+    let mut matched: Vec<usize> = Vec::new();
+    let mut matched_set: HashSet<usize> = HashSet::new();
+    if q_folded.is_empty() {
+        return matched;
+    }
+    let q_len = q_folded.chars().count();
+    for (i, app) in apps.iter().enumerate() {
+        if app.name_lower.starts_with(q_folded) && matched_set.insert(i) {
+            matched.push(i);
+        }
+    }
+    for (i, app) in apps.iter().enumerate() {
+        if app.name_lower.contains(q_folded) && matched_set.insert(i) {
+            matched.push(i);
+        }
+    }
+    if q_len >= 2 {
+        for (i, app) in apps.iter().enumerate() {
+            if app
+                .keywords_lower
+                .split_whitespace()
+                .any(|kw| kw.starts_with(q_folded))
+                && matched_set.insert(i)
+            {
+                matched.push(i);
+            }
+        }
+        for (i, app) in apps.iter().enumerate() {
+            if app.keywords_lower.contains(q_folded) && matched_set.insert(i) {
+                matched.push(i);
+            }
+        }
+    }
+    let words: Vec<&str> = q_folded.split_whitespace().collect();
+    if words.len() > 1 {
+        for (i, app) in apps.iter().enumerate() {
+            if words
+                .iter()
+                .all(|w| app.name_lower.contains(w) || app.keywords_lower.contains(w))
+                && matched_set.insert(i)
+            {
+                matched.push(i);
+            }
+        }
+    } else if q_len >= 2 {
+        // Acronym / initials tier (e.g. "vsc" -> "Visual Studio Code", "wt" -> "Windows Terminal")
+        for (i, app) in apps.iter().enumerate() {
+            if word_initials(&app.name_lower).starts_with(q_folded) && matched_set.insert(i) {
+                matched.push(i);
+            }
+        }
+    }
+    matched
+}
+
+fn query_select_all(query: &str, all_selected: &mut bool) -> bool {
+    if !query.is_empty() && !*all_selected {
+        *all_selected = true;
+        true
+    } else {
+        false
+    }
+}
+
+fn query_clear_all(query: &mut String, all_selected: &mut bool) -> bool {
+    let changed = !query.is_empty() || *all_selected;
+    query.clear();
+    *all_selected = false;
+    changed
+}
+
+fn query_push_char(query: &mut String, all_selected: &mut bool, c: char, max_chars: usize) -> bool {
+    if *all_selected {
+        query.clear();
+        *all_selected = false;
+    }
+    if query.chars().count() < max_chars {
+        query.push(c);
+        true
+    } else {
+        false
+    }
+}
+
+fn query_paste(query: &mut String, all_selected: &mut bool, clip: &str, max_chars: usize) -> bool {
+    if clip.is_empty() {
+        return false;
+    }
+    let was_selected = *all_selected;
+    if *all_selected {
+        query.clear();
+        *all_selected = false;
+    }
+    let avail = max_chars.saturating_sub(query.chars().count());
+    let before = query.len();
+    query.extend(clip.chars().take(avail));
+    was_selected || query.len() != before
+}
+
+fn query_backspace(query: &mut String, all_selected: &mut bool, ctrl_down: bool) -> bool {
+    if query.is_empty() {
+        *all_selected = false;
+        return false;
+    }
+    if *all_selected {
+        query.clear();
+        *all_selected = false;
+        return true;
+    }
+    if ctrl_down {
+        while query.ends_with(char::is_whitespace) {
+            query.pop();
+        }
+        while let Some(last) = query.chars().last() {
+            if last.is_whitespace() {
+                break;
+            }
+            query.pop();
+        }
+    } else {
+        query.pop();
+    }
+    true
+}
+
+fn query_delete(query: &mut String, all_selected: &mut bool) -> bool {
+    if *all_selected && !query.is_empty() {
+        query.clear();
+        *all_selected = false;
+        true
+    } else {
+        false
+    }
 }
 
 fn fold_diacritics(s: &str) -> String {
@@ -872,6 +1145,191 @@ fn fold_diacritics(s: &str) -> String {
         });
     }
     out
+}
+
+fn should_skip_scan_dir(name_lower: &str) -> bool {
+    name_lower.starts_with('.')
+        || matches!(
+            name_lower,
+            "node_modules" | "target" | "appdata" | "__pycache__" | "$recycle.bin" | "venv"
+        )
+}
+
+fn file_entry_glyph(is_dir: bool, name: &str) -> &'static str {
+    if is_dir {
+        return "\u{E8B7}"; // Folder
+    }
+    let ext = Path::new(name)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "ico" | "svg" => "\u{EB9F}",
+        "rs" | "py" | "js" | "ts" | "tsx" | "jsx" | "json" | "toml" | "yaml" | "yml" | "md"
+        | "txt" | "html" | "css" | "c" | "cpp" | "h" | "ps1" | "bat" | "sh" => "\u{E943}",
+        _ => "\u{E8A5}",
+    }
+}
+
+fn scan_user_files() -> Vec<FileEntry> {
+    const MAX_FILE_DEPTH: usize = 3;
+    const MAX_FILES: usize = 4000;
+
+    let Some(user_profile) = std::env::var_os("USERPROFILE") else {
+        return Vec::new();
+    };
+    let home = std::path::PathBuf::from(user_profile);
+    let candidates = [
+        (home.join("Desktop"), "Escritorio"),
+        (home.join("Documents"), "Documentos"),
+        (home.join("Downloads"), "Descargas"),
+        (home.join("Pictures"), "Imágenes"),
+        (home.join("Music"), "Música"),
+        (home.join("Videos"), "Vídeos"),
+        (home.join("OneDrive").join("Desktop"), "Escritorio"),
+        (home.join("OneDrive").join("Escritorio"), "Escritorio"),
+        (home.join("OneDrive").join("Documents"), "Documentos"),
+        (home.join("OneDrive").join("Documentos"), "Documentos"),
+    ];
+
+    let mut out = Vec::new();
+    let mut visited_roots: HashSet<String> = HashSet::new();
+    let mut queue: std::collections::VecDeque<(std::path::PathBuf, String, usize)> =
+        std::collections::VecDeque::new();
+
+    for (root, label) in candidates {
+        if root.is_dir() {
+            let key = root.to_string_lossy().to_lowercase();
+            if visited_roots.insert(key) {
+                queue.push_back((root, label.to_string(), 0));
+            }
+        }
+    }
+
+    while let Some((dir, root_label, depth)) = queue.pop_front() {
+        if out.len() >= MAX_FILES {
+            break;
+        }
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let parent_hint = if depth == 0 {
+            root_label.clone()
+        } else {
+            dir.file_name()
+                .and_then(|s| s.to_str())
+                .map(|sub| format!("{root_label} › {sub}"))
+                .unwrap_or_else(|| root_label.clone())
+        };
+
+        for entry in rd.flatten() {
+            if out.len() >= MAX_FILES {
+                break;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            let Some(name_os) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let name = name_os.trim().to_string();
+            if name.is_empty() || name.starts_with('.') {
+                continue;
+            }
+            let name_lower = fold_diacritics(&name);
+            let is_dir = ft.is_dir();
+
+            if is_dir {
+                if should_skip_scan_dir(&name_lower) {
+                    continue;
+                }
+                if depth < MAX_FILE_DEPTH {
+                    queue.push_back((path.clone(), root_label.clone(), depth + 1));
+                }
+            } else {
+                if name_lower == "desktop.ini" || name_lower == "thumbs.db" {
+                    continue;
+                }
+                let ext = path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_default();
+                if matches!(ext.as_str(), "lnk" | "url" | "tmp") {
+                    continue;
+                }
+            }
+
+            out.push(FileEntry {
+                name,
+                name_lower,
+                path: path.to_string_lossy().to_string(),
+                parent_label: parent_hint.clone(),
+                is_dir,
+            });
+        }
+    }
+
+    out
+}
+
+/// Ranks matching user file/folder indices for `q_folded`, capped at `max_results`.
+fn match_files(files: &[FileEntry], q_folded: &str, max_results: usize) -> Vec<usize> {
+    let mut matched = Vec::new();
+    let mut matched_set: HashSet<usize> = HashSet::new();
+    if q_folded.chars().count() < 2 || max_results == 0 {
+        return matched;
+    }
+    for (i, f) in files.iter().enumerate() {
+        if f.name_lower.starts_with(q_folded) && matched_set.insert(i) {
+            matched.push(i);
+            if matched.len() >= max_results {
+                return matched;
+            }
+        }
+    }
+    for (i, f) in files.iter().enumerate() {
+        let word_hit = f
+            .name_lower
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|w| w.starts_with(q_folded));
+        if word_hit && matched_set.insert(i) {
+            matched.push(i);
+            if matched.len() >= max_results {
+                return matched;
+            }
+        }
+    }
+    for (i, f) in files.iter().enumerate() {
+        if f.name_lower.contains(q_folded) && matched_set.insert(i) {
+            matched.push(i);
+            if matched.len() >= max_results {
+                return matched;
+            }
+        }
+    }
+    let words: Vec<&str> = q_folded.split_whitespace().collect();
+    if words.len() > 1 {
+        for (i, f) in files.iter().enumerate() {
+            let parent_lower = fold_diacritics(&f.parent_label);
+            if words
+                .iter()
+                .all(|w| f.name_lower.contains(w) || parent_lower.contains(w))
+                && matched_set.insert(i)
+            {
+                matched.push(i);
+                if matched.len() >= max_results {
+                    return matched;
+                }
+            }
+        }
+    }
+    matched
 }
 
 fn word_initials(norm: &str) -> String {
@@ -929,10 +1387,18 @@ fn scan_dir_recursive(
             continue;
         }
         if seen.insert(lower.clone()) {
+            let path_str = path.to_string_lossy().to_string();
+            let resolved_exe = if ext == "lnk" {
+                resolve_shortcut_exe(&path_str)
+            } else {
+                None
+            };
+            let keywords_lower = extract_app_keywords(&path_str, resolved_exe.as_deref());
             out.push(StartEntry {
                 name,
                 name_lower: lower,
-                path: path.to_string_lossy().to_string(),
+                keywords_lower,
+                path: path_str,
                 is_uwp: false,
                 is_pinned: false,
             });
@@ -991,10 +1457,13 @@ fn scan_uwp_apps(out: &mut Vec<StartEntry>, seen: &mut HashSet<String>) {
                     continue;
                 }
                 if seen.insert(lower.clone()) {
+                    let full_path = format!("shell:AppsFolder\\{}", aumid);
+                    let keywords_lower = extract_app_keywords(&full_path, None);
                     out.push(StartEntry {
                         name,
                         name_lower: lower,
-                        path: format!("shell:AppsFolder\\{}", aumid),
+                        keywords_lower,
+                        path: full_path,
                         is_uwp: true,
                         is_pinned: false,
                     });
@@ -1347,9 +1816,11 @@ fn pinned_seed_entries(pinned: &[PinnedApp]) -> (Vec<StartEntry>, usize) {
             let lower = fold_diacritics(&name);
             let path_lower = p.exe_path.to_lowercase();
             if seen.insert(lower.clone()) {
+                let keywords_lower = extract_app_keywords(&p.exe_path, None);
                 apps.push(StartEntry {
                     name,
                     name_lower: lower,
+                    keywords_lower,
                     path: p.exe_path.clone(),
                     is_uwp: path_lower.starts_with("shell:appsfolder\\"),
                     is_pinned: true,
@@ -1381,12 +1852,15 @@ fn scan_start_apps(pinned: &[PinnedApp]) -> (Vec<StartEntry>, usize) {
             let lower = fold_diacritics(&name);
             let path_lower = p.exe_path.to_lowercase();
             if seen.insert(lower.clone()) && seen_pinned_paths.insert(path_lower.clone()) {
-                if let Some(res_exe) = resolve_shortcut_exe(&p.exe_path) {
-                    seen_pinned_paths.insert(res_exe.to_lowercase());
+                let res_exe = resolve_shortcut_exe(&p.exe_path);
+                if let Some(ref exe) = res_exe {
+                    seen_pinned_paths.insert(exe.to_lowercase());
                 }
+                let keywords_lower = extract_app_keywords(&p.exe_path, res_exe.as_deref());
                 apps.push(StartEntry {
                     name,
                     name_lower: lower,
+                    keywords_lower,
                     path: p.exe_path.clone(),
                     is_uwp: path_lower.starts_with("shell:appsfolder\\"),
                     is_pinned: true,
@@ -1652,12 +2126,27 @@ fn launch_entry_admin(entry: &StartEntry) {
     }
 }
 
-fn open_containing_folder(entry: &StartEntry) {
-    if entry.is_uwp {
-        return;
+fn open_file_path(path: &str) {
+    let wide: Vec<u16> = Path::new(path)
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        ShellExecuteW(
+            HWND::default(),
+            PCWSTR::null(),
+            PCWSTR(wide.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOW,
+        );
     }
+}
+
+fn reveal_path_in_explorer(path: &str) {
     let exe: Vec<u16> = "explorer.exe\0".encode_utf16().collect();
-    let arg: Vec<u16> = format!("/select,\"{}\"", entry.path)
+    let arg: Vec<u16> = format!("/select,\"{}\"", path)
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
@@ -1673,6 +2162,13 @@ fn open_containing_folder(entry: &StartEntry) {
     }
 }
 
+fn open_containing_folder(entry: &StartEntry) {
+    if entry.is_uwp {
+        return;
+    }
+    reveal_path_in_explorer(&entry.path);
+}
+
 fn run_power_action(btn: FooterBtn) {
     match btn {
         FooterBtn::Settings => crate::request_open_settings(),
@@ -1681,6 +2177,60 @@ fn run_power_action(btn: FooterBtn) {
         FooterBtn::Restart => crate::system_info::restart_system(),
         FooterBtn::Shutdown => crate::system_info::shutdown_system(),
     }
+}
+
+fn empty_search_placeholder_left(text_left: f32, actions_open: bool) -> f32 {
+    if actions_open {
+        text_left
+    } else {
+        text_left + 4.0
+    }
+}
+
+fn resize_grip_color(dark: bool, hot: bool) -> D2D1_COLOR_F {
+    if crate::system_info::is_high_contrast() {
+        let pal = palette(AccentPreset::Monochrome, dark, 100);
+        return if hot { pal.accent } else { pal.fg };
+    }
+    if dark {
+        crate::theme::rgba(1.0, 1.0, 1.0, if hot { 0.78 } else { 0.44 })
+    } else {
+        crate::theme::rgba(0.0, 0.0, 0.0, if hot { 0.78 } else { 0.46 })
+    }
+}
+
+fn scrollbar_thumb_color(dark: bool) -> D2D1_COLOR_F {
+    if crate::system_info::is_high_contrast() {
+        let pal = palette(AccentPreset::Monochrome, dark, 100);
+        return pal.muted;
+    }
+    if dark {
+        crate::theme::rgba(1.0, 1.0, 1.0, 0.42)
+    } else {
+        crate::theme::rgba(0.0, 0.0, 0.0, 0.45)
+    }
+}
+
+fn scrollbar_thumb_rect(
+    list_right: f32,
+    list_top: f32,
+    view_h: f32,
+    total_h: f32,
+    scrolled: f32,
+) -> Option<D2D_RECT_F> {
+    let max_scroll = total_h - view_h;
+    if max_scroll <= 0.5 {
+        return None;
+    }
+    let thumb_h = (view_h * (view_h / total_h)).clamp(28.0, view_h);
+    let ratio = (scrolled / max_scroll).clamp(0.0, 1.0);
+    let ty = list_top + ratio * (view_h - thumb_h);
+    Some(D2D_RECT_F {
+        left: list_right + 3.0,
+        top: ty,
+        right: list_right + 7.0,
+        bottom: ty + thumb_h,
+    })
 }
 
 impl StartMenuState {
@@ -2124,36 +2674,29 @@ impl StartMenuState {
                 self.push_section("Comando", &items, &mut seen);
             }
 
-            // Aplicaciones coincidentes (prefijo, luego subcadena, luego multi-palabra)
-            let mut matched: Vec<usize> = Vec::new();
-            let mut matched_set: HashSet<usize> = HashSet::new();
-            for (i, app) in self.all_apps.iter().enumerate() {
-                if app.name_lower.starts_with(&q) && matched_set.insert(i) {
-                    matched.push(i);
-                }
-            }
-            for (i, app) in self.all_apps.iter().enumerate() {
-                if app.name_lower.contains(&q) && matched_set.insert(i) {
-                    matched.push(i);
-                }
-            }
-            let words: Vec<&str> = q.split_whitespace().collect();
-            if words.len() > 1 {
-                for (i, app) in self.all_apps.iter().enumerate() {
-                    if words.iter().all(|w| app.name_lower.contains(w)) && matched_set.insert(i) {
-                        matched.push(i);
-                    }
-                }
-            } else if q.len() >= 2 {
-                // Acronym / initials tier (e.g. "vsc" -> "Visual Studio Code", "wt" -> "Windows Terminal")
-                for (i, app) in self.all_apps.iter().enumerate() {
-                    if word_initials(&app.name_lower).starts_with(&q) && matched_set.insert(i) {
-                        matched.push(i);
-                    }
-                }
-            }
+            // Aplicaciones coincidentes (nombre, palabra clave/exe stem, multi-palabra, siglas)
+            let matched = match_apps(&self.all_apps, &q);
             let app_items: Vec<PaletteItem> = matched.iter().map(|&i| self.app_item(i)).collect();
             self.push_section("Aplicaciones", &app_items, &mut seen);
+
+            // Archivos y carpetas locales (Desktop, Documentos, Descargas, Imágenes, Música, Vídeos)
+            let file_matches = match_files(&self.files, &q, 5);
+            let file_items: Vec<PaletteItem> = file_matches
+                .into_iter()
+                .map(|idx| {
+                    let f = &self.files[idx];
+                    PaletteItem {
+                        kind: ItemKind::File(idx),
+                        title: f.name.clone(),
+                        subtitle: if f.is_dir {
+                            format!("Carpeta · {}", f.parent_label)
+                        } else {
+                            f.parent_label.clone()
+                        },
+                    }
+                })
+                .collect();
+            self.push_section("Archivos y carpetas", &file_items, &mut seen);
 
             // IA con la pregunta actual
             let prompt = self.query.trim().to_string();
@@ -2227,6 +2770,12 @@ impl StartMenuState {
                     self.actions.push("Abrir carpeta contenedora".to_string());
                     self.actions.push("Copiar ruta".to_string());
                 }
+                self.actions.push("Copiar nombre".to_string());
+            }
+            ItemKind::File(_) => {
+                self.actions.push("Abrir".to_string());
+                self.actions.push("Abrir ubicación del archivo".to_string());
+                self.actions.push("Copiar ruta".to_string());
                 self.actions.push("Copiar nombre".to_string());
             }
             ItemKind::Calc(_) => self.actions.push("Copiar resultado".to_string()),
@@ -2490,6 +3039,7 @@ impl StartMenuState {
                     if !missing.is_empty() {
                         spawn_icon_warmer(self.hwnd, missing);
                     }
+                    spawn_files_scan(self.hwnd);
                     self.query.clear();
                     self.rebuild_items();
                     self.status = Some(format!("{} aplicaciones actualizadas", self.all_apps.len()));
@@ -2560,6 +3110,12 @@ impl StartMenuState {
                 self.note_usage(&app.path);
                 (true, DeferredStartOp::LaunchApp(app, as_admin))
             }
+            ItemKind::File(file_idx) => {
+                let Some(file) = self.files.get(file_idx) else {
+                    return (false, DeferredStartOp::None);
+                };
+                (true, DeferredStartOp::OpenFile(file.path.clone()))
+            }
         }
     }
 
@@ -2596,6 +3152,24 @@ impl StartMenuState {
                     "Copiar nombre" => {
                         self.status = Some("Nombre copiado al portapapeles".to_string());
                         (false, DeferredStartOp::CopyText(app.name))
+                    }
+                    _ => (false, DeferredStartOp::None),
+                }
+            }
+            ItemKind::File(file_idx) => {
+                let Some(file) = self.files.get(file_idx).cloned() else {
+                    return (false, DeferredStartOp::None);
+                };
+                match action.as_str() {
+                    "Abrir" => (true, DeferredStartOp::OpenFile(file.path)),
+                    "Abrir ubicación del archivo" => (true, DeferredStartOp::RevealFile(file.path)),
+                    "Copiar ruta" => {
+                        self.status = Some("Ruta copiada al portapapeles".to_string());
+                        (false, DeferredStartOp::CopyText(file.path))
+                    }
+                    "Copiar nombre" => {
+                        self.status = Some("Nombre copiado al portapapeles".to_string());
+                        (false, DeferredStartOp::CopyText(file.name))
                     }
                     _ => (false, DeferredStartOp::None),
                 }
@@ -2804,23 +3378,6 @@ impl StartMenuState {
                     None,
                 );
             }
-            // Subtle bottom-right resize grip indicator so users know the menu is resizable
-            for i in 0..3 {
-                let d = 5.0 + i as f32 * 4.0;
-                self.rt.DrawLine(
-                    D2D_POINT_2F {
-                        x: w - d - 3.0,
-                        y: h - 4.0,
-                    },
-                    D2D_POINT_2F {
-                        x: w - 4.0,
-                        y: h - d - 3.0,
-                    },
-                    &border_brush,
-                    1.2,
-                    None,
-                );
-            }
 
             // 1. Search bar pill (2026/27: page margin, 48px tall, RADIUS_LG)
             let search_rect = D2D_RECT_F {
@@ -2880,14 +3437,66 @@ impl StartMenuState {
                 bottom: SEARCH_TOP + SEARCH_H,
             };
             if self.query.is_empty() {
+                if !self.actions_open {
+                    self.rt.DrawLine(
+                        D2D_POINT_2F {
+                            x: text_rect.left,
+                            y: SEARCH_TOP + 10.0,
+                        },
+                        D2D_POINT_2F {
+                            x: text_rect.left,
+                            y: SEARCH_TOP + SEARCH_H - 10.0,
+                        },
+                        &accent_brush,
+                        1.5,
+                        None,
+                    );
+                }
+                let placeholder_rect = D2D_RECT_F {
+                    left: empty_search_placeholder_left(text_rect.left, self.actions_open),
+                    ..text_rect
+                };
                 draw_text(
                     &self.rt,
                     &self.search_fmt,
                     "Buscar apps, comandos o IA…",
-                    text_rect,
+                    placeholder_rect,
                     &muted_brush,
                     true,
                 );
+            } else if self.query_all_selected {
+                let avail_w = (text_rect.right - text_rect.left).max(1.0);
+                let wide: Vec<u16> = self.query.encode_utf16().collect();
+                let measured_w = self
+                    ._dwrite
+                    .CreateTextLayout(&wide, &self.search_fmt, avail_w, SEARCH_H)
+                    .ok()
+                    .and_then(|layout| {
+                        let mut m = DWRITE_TEXT_METRICS::default();
+                        layout
+                            .GetMetrics(&mut m)
+                            .ok()
+                            .map(|_| m.widthIncludingTrailingWhitespace)
+                    })
+                    .unwrap_or_else(|| self.query.chars().count() as f32 * 8.0)
+                    .min(avail_w);
+                let sel_rr = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: (text_rect.left - 2.0).max(search_rect.left + 4.0),
+                        top: SEARCH_TOP + (SEARCH_H - 26.0) * 0.5,
+                        right: (text_rect.left + measured_w + 3.0).min(text_rect.right),
+                        bottom: SEARCH_TOP + (SEARCH_H + 26.0) * 0.5,
+                    },
+                    radiusX: 4.0,
+                    radiusY: 4.0,
+                };
+                if let Ok(sel_brush) = self.rt.CreateSolidColorBrush(
+                    &crate::theme::rgba(pal.accent.r, pal.accent.g, pal.accent.b, 0.35),
+                    None,
+                ) {
+                    self.rt.FillRoundedRectangle(&sel_rr, &sel_brush);
+                }
+                draw_text(&self.rt, &self.search_fmt, &self.query, text_rect, &fg_brush, true);
             } else {
                 let shown = format!("{}|", self.query);
                 draw_text(&self.rt, &self.search_fmt, &shown, text_rect, &fg_brush, true);
@@ -3185,6 +3794,22 @@ impl StartMenuState {
                                         false,
                                     );
                                 }
+                                ItemKind::File(file_idx) => {
+                                    self.rt.FillRoundedRectangle(&tile, &surface_brush);
+                                    let glyph = self
+                                        .files
+                                        .get(*file_idx)
+                                        .map(|f| file_entry_glyph(f.is_dir, &f.name))
+                                        .unwrap_or("\u{E8A5}");
+                                    draw_text(
+                                        &self.rt,
+                                        &self.icon_fmt,
+                                        glyph,
+                                        tile_rect,
+                                        &accent_brush,
+                                        false,
+                                    );
+                                }
                             }
 
                             // Title + subtitle (12px tile gap, 8px text inset; reserve room for pin button on apps)
@@ -3285,45 +3910,25 @@ impl StartMenuState {
                     }
                 }
 
-                // Subtle scrollbar indicator (3px slim, soft alpha so it never fights the Actions divider)
+                // Vertical scrollbar rendered along the list right edge / left of Actions divider
+                // whenever the list overflows, regardless of whether Actions is open.
                 let total_h: f32 = self.rows.iter().map(Self::row_height).sum();
                 let view_h = self.list_height();
-                if total_h > view_h {
-                    let scrolled: f32 = self
-                        .rows
-                        .iter()
-                        .take(self.scroll_row)
-                        .map(Self::row_height)
-                        .sum();
-                    let thumb_h = (view_h * (view_h / total_h)).clamp(28.0, view_h);
-                    let max_scroll = (total_h - view_h).max(1.0);
-                    let ratio = (scrolled / max_scroll).clamp(0.0, 1.0);
-                    let ty = lr.top + ratio * (view_h - thumb_h);
-                    let sb_col = if self.dark {
-                        D2D1_COLOR_F {
-                            r: 1.0,
-                            g: 1.0,
-                            b: 1.0,
-                            a: 0.22,
-                        }
-                    } else {
-                        D2D1_COLOR_F {
-                            r: 0.0,
-                            g: 0.0,
-                            b: 0.0,
-                            a: 0.20,
-                        }
-                    };
+                let scrolled: f32 = self
+                    .rows
+                    .iter()
+                    .take(self.scroll_row)
+                    .map(Self::row_height)
+                    .sum();
+                if let Some(sb_rect) =
+                    scrollbar_thumb_rect(lr.right, lr.top, view_h, total_h, scrolled)
+                {
+                    let sb_col = scrollbar_thumb_color(self.dark);
                     if let Ok(sb_brush) = self.rt.CreateSolidColorBrush(&sb_col, None) {
                         let sb_rr = D2D1_ROUNDED_RECT {
-                            rect: D2D_RECT_F {
-                                left: lr.right + 4.0,
-                                top: ty,
-                                right: lr.right + 7.0,
-                                bottom: ty + thumb_h,
-                            },
-                            radiusX: 1.5,
-                            radiusY: 1.5,
+                            rect: sb_rect,
+                            radiusX: 2.0,
+                            radiusY: 2.0,
                         };
                         self.rt.FillRoundedRectangle(&sb_rr, &sb_brush);
                     }
@@ -3564,6 +4169,29 @@ impl StartMenuState {
                     self.rt.FillRoundedRectangle(&rr, b);
                 }
                 draw_text(&self.rt, &self.icon_fmt, btn.glyph(), r, &fg_brush, false);
+            }
+
+            // Bottom-right diagonal resize grip (drawn over footer surface for >= 3:1 contrast)
+            let grip_hot = self.resizing == Some(ResizeEdge::BottomRight)
+                || self.hovered_resize == Some(ResizeEdge::BottomRight);
+            let grip_col = resize_grip_color(self.dark, grip_hot);
+            if let Ok(grip_brush) = self.rt.CreateSolidColorBrush(&grip_col, None) {
+                for i in 0..3 {
+                    let d = 5.0 + i as f32 * 4.0;
+                    self.rt.DrawLine(
+                        D2D_POINT_2F {
+                            x: w - d - 3.0,
+                            y: h - 4.0,
+                        },
+                        D2D_POINT_2F {
+                            x: w - 4.0,
+                            y: h - d - 3.0,
+                        },
+                        &grip_brush,
+                        1.3,
+                        None,
+                    );
+                }
             }
 
             let res = self.rt.EndDraw(None, None);
@@ -3816,6 +4444,25 @@ unsafe extern "system" fn start_wndproc(
             }
             return LRESULT(0);
         }
+        WM_FILES_READY => {
+            if let Ok(mut g) = PENDING_FILES.lock() {
+                if let Some(files) = g.take() {
+                    START_STATE.with(|cell| {
+                        if let Ok(mut b) = cell.try_borrow_mut() {
+                            if let Some(st) = b.as_mut() {
+                                st.files = files;
+                                if !st.query.trim().is_empty() {
+                                    st.rebuild_items();
+                                    st.request_paint();
+                                }
+                            }
+                        }
+                    });
+                    sync_auto_height_if_visible(hwnd);
+                }
+            }
+            return LRESULT(0);
+        }
         WM_TIMER => {
             if wparam.0 == TIMER_START_ANIM {
                 struct StartAnimStep {
@@ -3983,7 +4630,12 @@ unsafe extern "system" fn start_wndproc(
                 START_STATE.with(|cell| {
                     if let Ok(mut b) = cell.try_borrow_mut() {
                         if let Some(st) = b.as_mut() {
-                            if st.px_w != nw || st.px_h != nh {
+                            let rt_sz = st.rt.GetPixelSize();
+                            if st.px_w != nw
+                                || st.px_h != nh
+                                || rt_sz.width != nw
+                                || rt_sz.height != nh
+                            {
                                 st.px_w = nw;
                                 st.px_h = nh;
                                 let _ = st.rt.Resize(&D2D_SIZE_U {
@@ -4068,6 +4720,7 @@ unsafe extern "system" fn start_wndproc(
             let mut pending_move: Option<(i32, i32)> = None;
             let mut pending_resize: Option<(i32, i32, i32, i32)> = None;
             let mut began_drag = false;
+            let mut need_release_capture = false;
             START_STATE.with(|cell| {
                 if let Ok(mut b) = cell.try_borrow_mut() {
                     if let Some(st) = b.as_mut() {
@@ -4087,8 +4740,7 @@ unsafe extern "system" fn start_wndproc(
                             st.drag_armed = false;
                             if release {
                                 st.finish_resize_or_drag();
-                                // Drop borrow before ReleaseCapture below
-                                began_drag = false;
+                                need_release_capture = true;
                             }
                         }
                         if let Some(edge) = st.resizing {
@@ -4107,7 +4759,7 @@ unsafe extern "system" fn start_wndproc(
                             let margin_px = (24.0 * sc).round() as i32;
                             let max_w = ((mon.right - mon.left) - margin_px).max(min_w);
                             let max_h = ((mon.bottom - mon.top) - margin_px).max(min_h);
-                            let (nx, ny, nw, nh) = compute_resized_rect(
+                            let raw_rect = compute_resized_rect(
                                 edge,
                                 st.resize_start_rect,
                                 dx,
@@ -4116,6 +4768,13 @@ unsafe extern "system" fn start_wndproc(
                                 min_h,
                                 max_w,
                                 max_h,
+                            );
+                            let (nx, ny, nw, nh) = clamp_resized_rect_to_monitor(
+                                edge,
+                                raw_rect,
+                                min_w,
+                                min_h,
+                                (mon.left, mon.top, mon.right, mon.bottom),
                             );
                             if nx != st.target_x
                                 || ny != st.target_y
@@ -4131,6 +4790,10 @@ unsafe extern "system" fn start_wndproc(
                                 st.dip_h = nh as f32 / sc;
                                 st.target_dip_h = st.dip_h;
                                 st.preferred_dip_h = st.dip_h.max(MIN_MENU_H);
+                                let _ = st.rt.Resize(&D2D_SIZE_U {
+                                    width: st.px_w,
+                                    height: st.px_h,
+                                });
                                 st.clamp_scroll();
                                 pending_resize = Some((nx, ny, nw, nh));
                             }
@@ -4139,11 +4802,14 @@ unsafe extern "system" fn start_wndproc(
                         if st.drag_armed && !st.dragging {
                             let mut cur = POINT::default();
                             let _ = GetCursorPos(&mut cur);
-                            if (cur.x - st.drag_start_x).abs() >= 5
-                                || (cur.y - st.drag_start_y).abs() >= 5
+                            if (cur.x - st.drag_start_x).abs() > DRAG_THRESHOLD_PX
+                                || (cur.y - st.drag_start_y).abs() > DRAG_THRESHOLD_PX
                             {
                                 st.dragging = true;
                                 st.anim_running = false;
+                                st.slide_px = 0;
+                                st.close_actions();
+                                st.status = None;
                                 began_drag = true;
                             }
                         }
@@ -4151,21 +4817,35 @@ unsafe extern "system" fn start_wndproc(
                             let mut cur = POINT::default();
                             let _ = GetCursorPos(&mut cur);
                             let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-                            let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
                             let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-                            let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+                            let mon = crate::taskbar_native::monitor_rect_at(cur.x, cur.y);
                             let sc = st.scale();
-                            let w_px = (st.dip_w * sc).round() as i32;
+                            let w_px = st.px_w as i32;
+                            let h_px = st.px_h as i32;
                             let keep_px = (160.0 * sc).round() as i32;
-                            let nx = (cur.x - st.drag_off_x)
-                                .clamp(vx - (w_px - keep_px), vx + vw - keep_px);
-                            let ny = (cur.y - st.drag_off_y).clamp(vy - 20, vy + vh - 60);
+                            let (nx, ny) = clamp_drag_position(
+                                cur.x - st.drag_off_x,
+                                cur.y - st.drag_off_y,
+                                w_px,
+                                h_px,
+                                (mon.left, mon.top, mon.right, mon.bottom),
+                                (vx, vx + vw),
+                                keep_px,
+                            );
                             st.target_x = nx;
                             st.target_y = ny;
                             pending_move = Some((nx, ny));
                         } else {
                             let sc = st.scale();
-                            let next = st.hit_test(px / sc, py / sc);
+                            let dip_x = px / sc;
+                            let dip_y = py / sc;
+                            let next = st.hit_test(dip_x, dip_y);
+                            let next_resize =
+                                hit_test_resize_edge(dip_x, dip_y, st.dip_w, st.dip_h);
+                            let resize_changed = next_resize != st.hovered_resize;
+                            if resize_changed {
+                                st.hovered_resize = next_resize;
+                            }
                             if next != st.hovered {
                                 st.hovered = next;
                                 st.keyboard_nav = false;
@@ -4181,11 +4861,17 @@ unsafe extern "system" fn start_wndproc(
                                     }
                                 }
                                 st.request_paint();
+                            } else if resize_changed {
+                                st.request_paint();
                             }
                         }
                     }
                 }
             });
+            if need_release_capture {
+                let _ = ReleaseCapture();
+                let _ = SetCursor(LoadCursorW(None, IDC_ARROW).unwrap_or_default());
+            }
             if began_drag {
                 let _ = SetCapture(hwnd);
                 let _ = KillTimer(hwnd, TIMER_START_ANIM);
@@ -4210,7 +4896,7 @@ unsafe extern "system" fn start_wndproc(
                     ny,
                     0,
                     0,
-                    SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
             return LRESULT(0);
@@ -4220,8 +4906,9 @@ unsafe extern "system" fn start_wndproc(
                 if let Ok(mut b) = cell.try_borrow_mut() {
                     if let Some(st) = b.as_mut() {
                         st.tracking_mouse = false;
-                        if st.hovered.is_some() {
+                        if st.hovered.is_some() || st.hovered_resize.is_some() {
                             st.hovered = None;
+                            st.hovered_resize = None;
                             st.request_paint();
                         }
                     }
@@ -4319,27 +5006,28 @@ unsafe extern "system" fn start_wndproc(
                             return;
                         }
                         st.pressed = st.hit_test(dip_x, dip_y);
-                        // Arm drag from top chrome strip, outer margins, or empty footer space
-                        // so normal clicks inside the search input never trigger accidental drags.
-                        let in_top_chrome = (0.0..SEARCH_TOP).contains(&dip_y);
-                        let in_search_margins =
-                            (SEARCH_TOP..=SEARCH_TOP + SEARCH_H).contains(&dip_y)
-                                && (dip_x < MARGIN || dip_x > st.dip_w - MARGIN);
+                        // Arm drag from top chrome strip, search bar, search margins, or empty
+                        // footer space once pointer moves > 4 px. Clicks <= 4 px in search bar
+                        // preserve normal focus/cursor behavior without moving the window.
+                        let in_search_band = (0.0..=SEARCH_TOP + SEARCH_H).contains(&dip_y);
                         let in_empty_footer =
                             st.pressed.is_none() && dip_y >= st.dip_h - FOOTER_H;
-                        if in_top_chrome || in_search_margins || in_empty_footer {
+                        if in_search_band || in_empty_footer {
                             st.pressed = None;
-                            st.close_actions();
-                            st.status = None;
                             let mut cur = POINT::default();
                             let _ = GetCursorPos(&mut cur);
+                            let mut rc = RECT::default();
+                            let (win_x, win_y) = if GetWindowRect(hwnd, &mut rc).is_ok() {
+                                (rc.left, rc.top)
+                            } else {
+                                (st.target_x, st.target_y)
+                            };
                             st.drag_start_x = cur.x;
                             st.drag_start_y = cur.y;
-                            st.drag_off_x = cur.x - st.target_x;
-                            st.drag_off_y = cur.y - st.target_y;
+                            st.drag_off_x = cur.x - win_x;
+                            st.drag_off_y = cur.y - win_y;
                             st.drag_armed = true;
                             st.dragging = false;
-                            st.request_paint();
                         }
                     }
                 }
@@ -4368,7 +5056,15 @@ unsafe extern "system" fn start_wndproc(
                             st.finish_resize_or_drag();
                             was_dragging_or_resizing = true;
                         } else {
-                            let released = st.hit_test(px / sc, py / sc);
+                            let dip_x = px / sc;
+                            let dip_y = py / sc;
+                            let in_search_box = (MARGIN..=st.dip_w - MARGIN).contains(&dip_x)
+                                && (SEARCH_TOP..=SEARCH_TOP + SEARCH_H).contains(&dip_y);
+                            if st.query_all_selected || in_search_box {
+                                st.query_all_selected = false;
+                                st.request_paint();
+                            }
+                            let released = st.hit_test(dip_x, dip_y);
                             if released.is_some() && pressed != released {
                                 return;
                             }
@@ -4517,8 +5213,8 @@ unsafe extern "system" fn start_wndproc(
                             if st.actions_open {
                                 st.close_actions();
                                 st.request_paint();
-                            } else if !st.query.is_empty() {
-                                st.query.clear();
+                            } else if !st.query.is_empty() || st.query_all_selected {
+                                query_clear_all(&mut st.query, &mut st.query_all_selected);
                                 st.rebuild_items();
                                 st.request_paint();
                             } else {
@@ -4582,45 +5278,64 @@ unsafe extern "system" fn start_wndproc(
                             if st.actions_open {
                                 st.close_actions();
                                 st.request_paint();
-                            } else if !st.query.is_empty() {
+                            } else {
                                 let ctrl_down =
                                     unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) < 0 };
-                                if ctrl_down {
-                                    // Ctrl+Backspace: delete trailing spaces then last word
-                                    while st.query.ends_with(char::is_whitespace) {
-                                        st.query.pop();
-                                    }
-                                    while let Some(last) = st.query.chars().last() {
-                                        if last.is_whitespace() {
-                                            break;
-                                        }
-                                        st.query.pop();
-                                    }
-                                } else {
-                                    st.query.pop();
+                                if query_backspace(
+                                    &mut st.query,
+                                    &mut st.query_all_selected,
+                                    ctrl_down,
+                                ) {
+                                    st.rebuild_items();
+                                    st.request_paint();
                                 }
+                            }
+                        } else if vk == VK_DELETE.0 {
+                            if !st.actions_open
+                                && query_delete(&mut st.query, &mut st.query_all_selected)
+                            {
+                                st.status = None;
                                 st.rebuild_items();
+                                st.request_paint();
+                            }
+                        } else if vk == 0x41 && unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) < 0 }
+                        {
+                            // Ctrl+A: select all text in the search box
+                            if !st.actions_open
+                                && query_select_all(&st.query, &mut st.query_all_selected)
+                            {
                                 st.request_paint();
                             }
                         } else if vk == 0x56 && unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) < 0 }
                         {
-                            // Ctrl+V: paste clipboard text into search bar
+                            // Ctrl+V: paste clipboard text into search bar (replaces if all selected)
                             if !st.actions_open {
                                 if let Some(clip) = read_from_clipboard() {
                                     st.status = None;
-                                    let avail = 120usize.saturating_sub(st.query.chars().count());
-                                    st.query.extend(clip.chars().take(avail));
-                                    st.rebuild_items();
-                                    st.request_paint();
+                                    if query_paste(
+                                        &mut st.query,
+                                        &mut st.query_all_selected,
+                                        &clip,
+                                        120,
+                                    ) {
+                                        st.rebuild_items();
+                                        st.request_paint();
+                                    }
                                 }
                             }
                         } else if vk == 0x55 && unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) < 0 }
                         {
                             // Ctrl+U: clear search bar
-                            if !st.actions_open && !st.query.is_empty() {
+                            if !st.actions_open
+                                && query_clear_all(&mut st.query, &mut st.query_all_selected)
+                            {
                                 st.status = None;
-                                st.query.clear();
                                 st.rebuild_items();
+                                st.request_paint();
+                            }
+                        } else if vk == VK_LEFT.0 || vk == VK_RIGHT.0 {
+                            if !st.actions_open && st.query_all_selected {
+                                st.query_all_selected = false;
                                 st.request_paint();
                             }
                         } else if vk == VK_DOWN.0 {
@@ -4730,9 +5445,15 @@ unsafe extern "system" fn start_wndproc(
                     START_STATE.with(|cell| {
                         if let Ok(mut b) = cell.try_borrow_mut() {
                             if let Some(st) = b.as_mut() {
-                                if !st.actions_open && st.query.chars().count() < 120 {
+                                if !st.actions_open
+                                    && query_push_char(
+                                        &mut st.query,
+                                        &mut st.query_all_selected,
+                                        c,
+                                        120,
+                                    )
+                                {
                                     st.status = None;
-                                    st.query.push(c);
                                     st.rebuild_items();
                                     st.request_paint();
                                 }
@@ -4959,6 +5680,7 @@ fn ensure_initialized(
                 icon_fmt,
                 avatar_fmt,
                 all_apps,
+                files: Vec::new(),
                 pinned: pinned.to_vec(),
                 pinned_count,
                 usage,
@@ -4968,6 +5690,7 @@ fn ensure_initialized(
                 rows: Vec::new(),
                 selected_idx: 0,
                 query: String::new(),
+                query_all_selected: false,
                 scroll_row: 0,
                 keyboard_nav: false,
                 status: None,
@@ -4997,6 +5720,7 @@ fn ensure_initialized(
                 drag_off_x: 0,
                 drag_off_y: 0,
                 resizing: None,
+                hovered_resize: None,
                 resize_moved: false,
                 resize_start_cur: (0, 0),
                 resize_start_rect: (0, 0, px_w as i32, px_h as i32),
@@ -5009,6 +5733,7 @@ fn ensure_initialized(
             spawn_icon_warmer(hwnd, warmup_paths);
         }
         spawn_apps_scan(hwnd, pinned.to_vec());
+        spawn_files_scan(hwnd);
     }
 }
 
@@ -5188,6 +5913,7 @@ pub fn toggle(
             }
 
             st.query.clear();
+            st.query_all_selected = false;
             st.hovered = None;
             st.pressed = None;
             st.tracking_mouse = false;
@@ -5250,15 +5976,19 @@ pub fn toggle(
             let lift = (24.0 * scale).round() as i32;
             let margin = (36.0 * scale).round() as i32;
             let (x, y) = if let Some((cx0, cy0)) = st.custom_pos {
-                // Where the user last dropped the palette (clamped to virtual screen, DPI-scaled)
+                // Where the user last dropped the palette (clamped to monitor/virtual screen)
                 let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-                let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
                 let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-                let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+                let saved_mon = crate::taskbar_native::monitor_rect_at(cx0 + px_w / 2, cy0 + px_h / 2);
                 let keep_px = (160.0 * scale).round() as i32;
-                (
-                    cx0.clamp(vx - (px_w - keep_px), vx + vw - keep_px),
-                    cy0.clamp(vy - 20, vy + vh - 60),
+                clamp_drag_position(
+                    cx0,
+                    cy0,
+                    px_w,
+                    px_h,
+                    (saved_mon.left, saved_mon.top, saved_mon.right, saved_mon.bottom),
+                    (vx, vx + vw),
+                    keep_px,
                 )
             } else {
                 let cx_center = mx + (mw - px_w) / 2;
@@ -5492,5 +6222,218 @@ mod tests {
         assert_eq!((x2, y2, w2, h2), (160, 140, 540, 380));
         assert_eq!(x2 + w2, 700);
         assert_eq!(y2 + h2, 520);
+    }
+
+    #[test]
+    fn test_exe_stem_and_uwp_keyword_matching() {
+        let bloc_lnk = StartEntry {
+            name: "Bloc de notas".to_string(),
+            name_lower: fold_diacritics("Bloc de notas"),
+            keywords_lower: extract_app_keywords(
+                r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Accessories\Bloc de notas.lnk",
+                Some(r"C:\Windows\System32\notepad.exe"),
+            ),
+            path: r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Accessories\Bloc de notas.lnk".to_string(),
+            is_uwp: false,
+            is_pinned: false,
+        };
+        let bloc_uwp = StartEntry {
+            name: "Bloc de notas UWP".to_string(),
+            name_lower: fold_diacritics("Bloc de notas UWP"),
+            keywords_lower: extract_app_keywords(
+                r"shell:AppsFolder\Microsoft.WindowsNotepad_8wekyb3d8bbwe!App",
+                None,
+            ),
+            path: r"shell:AppsFolder\Microsoft.WindowsNotepad_8wekyb3d8bbwe!App".to_string(),
+            is_uwp: true,
+            is_pinned: false,
+        };
+        let chrome = StartEntry {
+            name: "Google Chrome".to_string(),
+            name_lower: fold_diacritics("Google Chrome"),
+            keywords_lower: extract_app_keywords(
+                r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+                None,
+            ),
+            path: r"C:\Program Files\Google\Chrome\Application\chrome.exe".to_string(),
+            is_uwp: false,
+            is_pinned: true,
+        };
+
+        let apps = vec![chrome, bloc_lnk, bloc_uwp];
+        assert_eq!(match_apps(&apps, "notepad"), vec![1, 2]);
+        assert_eq!(match_apps(&apps, "notep"), vec![1, 2]);
+        assert_eq!(match_apps(&apps, "notepad.exe"), vec![1]);
+        assert_eq!(match_apps(&apps, "bloc"), vec![1, 2]);
+        assert_eq!(match_apps(&apps, "chrome"), vec![0]);
+    }
+
+    #[test]
+    fn test_query_ctrl_a_select_all_replace_and_clear() {
+        let mut query = "terminal".to_string();
+        let mut all_selected = false;
+
+        // Ctrl+A on empty does nothing; on non-empty selects all
+        let mut empty = String::new();
+        assert!(!query_select_all(&empty, &mut all_selected));
+        assert!(!all_selected);
+
+        assert!(query_select_all(&query, &mut all_selected));
+        assert!(all_selected);
+
+        // Next printable char replaces entire query and clears selection
+        assert!(query_push_char(&mut query, &mut all_selected, 'n', 120));
+        assert_eq!(query, "n");
+        assert!(!all_selected);
+
+        // Select all + paste replaces entire query
+        query = "old query".to_string();
+        assert!(query_select_all(&query, &mut all_selected));
+        assert!(query_paste(&mut query, &mut all_selected, "notepad", 120));
+        assert_eq!(query, "notepad");
+        assert!(!all_selected);
+
+        // Select all + Delete clears query
+        assert!(query_select_all(&query, &mut all_selected));
+        assert!(query_delete(&mut query, &mut all_selected));
+        assert!(query.is_empty());
+        assert!(!all_selected);
+
+        // Select all + Backspace clears query
+        query = "chrome".to_string();
+        assert!(query_select_all(&query, &mut all_selected));
+        assert!(query_backspace(&mut query, &mut all_selected, false));
+        assert!(query.is_empty());
+        assert!(!all_selected);
+        assert!(!query_backspace(&mut empty, &mut all_selected, false));
+    }
+
+    #[test]
+    fn test_drag_and_resize_monitor_clamping() {
+        let mon = (0, 0, 1920, 1080);
+        let virt_x = (0, 1920);
+        // Dragging above top of monitor clamps y to 0 (never -61 or -20)
+        assert_eq!(
+            clamp_drag_position(664, -61, 756, 230, mon, virt_x, 160),
+            (664, 0)
+        );
+        // Dragging past bottom keeps entire palette visible above monitor bottom
+        assert_eq!(
+            clamp_drag_position(664, 1020, 756, 230, mon, virt_x, 160),
+            (664, 850)
+        );
+        // Horizontal drag keeps at least min_keep_x_px on-screen
+        assert_eq!(
+            clamp_drag_position(-700, 100, 756, 230, mon, virt_x, 160),
+            (-596, 100)
+        );
+        assert_eq!(
+            clamp_drag_position(1900, 100, 756, 230, mon, virt_x, 160),
+            (1760, 100)
+        );
+
+        // Top-edge resize clamped to monitor top never pulls y to -61 while keeping bottom anchored at 659
+        assert_eq!(
+            clamp_resized_rect_to_monitor(
+                ResizeEdge::Top,
+                (664, -61, 756, 720),
+                540,
+                380,
+                mon,
+            ),
+            (664, 0, 756, 659)
+        );
+    }
+
+    #[test]
+    fn test_resize_grip_contrast_and_scrollbar_with_actions_open() {
+        fn blend_over(fg: D2D1_COLOR_F, bg: D2D1_COLOR_F) -> D2D1_COLOR_F {
+            let a = fg.a.clamp(0.0, 1.0);
+            crate::theme::rgba(
+                fg.r * a + bg.r * (1.0 - a),
+                fg.g * a + bg.g * (1.0 - a),
+                fg.b * a + bg.b * (1.0 - a),
+                1.0,
+            )
+        }
+
+        for dark in [true, false] {
+            let pal = palette(AccentPreset::Emerald, dark, 100);
+            let footer_surface = blend_over(pal.footer_bg, pal.solid_bg);
+
+            let grip_rest = blend_over(resize_grip_color(dark, false), footer_surface);
+            let grip_hot = blend_over(resize_grip_color(dark, true), footer_surface);
+            assert!(
+                crate::theme::contrast_ratio(grip_rest, footer_surface) >= 3.0,
+                "dark={dark}: resize grip rest contrast < 3.0"
+            );
+            assert!(
+                crate::theme::contrast_ratio(grip_hot, footer_surface)
+                    > crate::theme::contrast_ratio(grip_rest, footer_surface),
+                "dark={dark}: resize grip hover should increase contrast"
+            );
+
+            let sb_surface = blend_over(scrollbar_thumb_color(dark), pal.solid_bg);
+            assert!(
+                crate::theme::contrast_ratio(sb_surface, pal.solid_bg) >= 3.0,
+                "dark={dark}: scrollbar contrast < 3.0"
+            );
+        }
+
+        // Scrollbar stays visible along the left edge of the Actions divider when max_scroll > 0
+        let dip_w = 760.0;
+        let actions_w = 280.0 + crate::theme::SPACE_MD;
+        let list_right_open = dip_w - MARGIN - actions_w;
+        let actions_left = dip_w - MARGIN - 280.0;
+        let sb = scrollbar_thumb_rect(list_right_open, LIST_TOP, 380.0, 760.0, 120.0)
+            .expect("scrollbar must render when total_h > view_h even with Actions open");
+        assert!(sb.left > list_right_open && sb.right < actions_left);
+        assert!(scrollbar_thumb_rect(list_right_open, LIST_TOP, 380.0, 380.0, 0.0).is_none());
+
+        // Empty search placeholder shifts +4 DIP for the caret when search has focus
+        assert!((empty_search_placeholder_left(64.0, false) - 68.0).abs() < 0.01);
+        assert!((empty_search_placeholder_left(64.0, true) - 64.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_file_search_helpers_and_matching() {
+        assert!(should_skip_scan_dir(".git"));
+        assert!(should_skip_scan_dir("node_modules"));
+        assert!(should_skip_scan_dir("target"));
+        assert!(!should_skip_scan_dir("proyectos"));
+
+        assert_eq!(file_entry_glyph(true, "Documentos"), "\u{E8B7}");
+        assert_eq!(file_entry_glyph(false, "captura.png"), "\u{EB9F}");
+        assert_eq!(file_entry_glyph(false, "main.rs"), "\u{E943}");
+        assert_eq!(file_entry_glyph(false, "contrato.pdf"), "\u{E8A5}");
+
+        let files = vec![
+            FileEntry {
+                name: "Presupuesto_2026.xlsx".to_string(),
+                name_lower: fold_diacritics("Presupuesto_2026.xlsx"),
+                path: r"C:\Users\Dany\Documents\Presupuesto_2026.xlsx".to_string(),
+                parent_label: "Documentos".to_string(),
+                is_dir: false,
+            },
+            FileEntry {
+                name: "tinybar-main".to_string(),
+                name_lower: fold_diacritics("tinybar-main"),
+                path: r"C:\Users\Dany\Documents\tinybar-main".to_string(),
+                parent_label: "Documentos".to_string(),
+                is_dir: true,
+            },
+            FileEntry {
+                name: "factura_luz.pdf".to_string(),
+                name_lower: fold_diacritics("factura_luz.pdf"),
+                path: r"C:\Users\Dany\Downloads\factura_luz.pdf".to_string(),
+                parent_label: "Descargas".to_string(),
+                is_dir: false,
+            },
+        ];
+
+        assert!(match_files(&files, "p", 5).is_empty());
+        assert_eq!(match_files(&files, "presu", 5), vec![0]);
+        assert_eq!(match_files(&files, "main", 5), vec![1]);
+        assert_eq!(match_files(&files, "luz descargas", 5), vec![2]);
     }
 }

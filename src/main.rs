@@ -27,16 +27,22 @@ use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::time::Instant;
 
-use windows::core::w;
+use windows::core::{w, PWSTR};
 use windows::Win32::Foundation::{
-    GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    CloseHandle, GetLastError, BOOL, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, POINT,
+    RECT, WAIT_OBJECT_0, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::ProcessStatus::EnumProcesses;
+use windows::Win32::System::Threading::{
+    CreateMutexW, GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
+    WaitForMultipleObjects, WaitForSingleObject, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -47,18 +53,19 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_RWIN, VK_SHIFT, VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
-    GetMessageW, GetSystemMetrics, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SetTimer, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
-    UnhookWindowsHookEx, CS_HREDRAW, CS_VREDRAW, EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY,
-    EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, HHOOK, HWND_TOPMOST,
-    IDC_ARROW, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG, SHOW_WINDOW_CMD, SM_CXSCREEN, SM_CYSCREEN,
-    SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WH_KEYBOARD_LL,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CAPTURECHANGED, WM_CLOSE,
-    WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE,
-    WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows,
+    GetClassNameW, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowThreadProcessId,
+    KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW, SetTimer,
+    SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx,
+    CS_HREDRAW, CS_VREDRAW, EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_NAMECHANGE,
+    EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, HHOOK, HWND_TOPMOST, IDC_ARROW, KBDLLHOOKSTRUCT,
+    LLKHF_INJECTED, MSG, SHOW_WINDOW_CMD, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOSIZE,
+    SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WH_KEYBOARD_LL, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE,
+    WM_ENDSESSION, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_PAINT, WM_RBUTTONUP,
+    WM_SETTINGCHANGE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
 use config::{Config, PinnedApp};
@@ -66,7 +73,7 @@ use layout::{compute_layout, hit_test, ComputedLayout, ElementKind};
 use menu::{show_context_menu, MenuAction};
 use renderer::{BarAnimState, Renderer};
 use system_info::{
-    adjust_volume, open_uri, poll_system_snapshot, show_desktop, SystemSnapshot,
+    adjust_volume, poll_system_snapshot, show_desktop, SystemSnapshot,
 };
 use taskbar_native::{
     hide_native_taskbar, restore_native_taskbar, AppBarGuard, PendingBarPosition,
@@ -235,7 +242,7 @@ fn apply_hover_ui_cmd(hwnd: HWND, cmd: HoverUiCmd) {
 
 enum DeferredMenuOp {
     OpenSettings(Config, bool),
-    OpenUri(String),
+    OpenTaskManager,
     LaunchExe(String),
     RunAsAdmin(String),
     OpenFileLocation(String),
@@ -904,7 +911,7 @@ impl AppState {
                 return Some(DeferredMenuOp::CloseWindows(hwnds));
             }
             MenuAction::OpenTaskManager => {
-                return Some(DeferredMenuOp::OpenUri("taskmgr.exe".to_string()));
+                return Some(DeferredMenuOp::OpenTaskManager);
             }
             MenuAction::ShowDesktop => {
                 return Some(DeferredMenuOp::ShowDesktop);
@@ -930,6 +937,10 @@ impl AppState {
             let _ = KillTimer(self.hwnd, TIMER_REFRESH_ID);
             let _ = KillTimer(self.hwnd, TIMER_PREVIEW_ID);
             let _ = KillTimer(self.hwnd, TIMER_PEEK_ID);
+            start_menu::hide();
+            tray::hide();
+            calendar::hide();
+            quick_settings::hide();
             peek::cancel_immediate();
             preview::hide();
             tooltip::hide();
@@ -940,12 +951,15 @@ impl AppState {
             if let Some(kb) = self.kb_hook.take() {
                 let _ = UnhookWindowsHookEx(kb);
             }
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
-        self.appbar.unregister();
+        // Shut down the "Shell_TrayWnd" proxy BEFORE restoring Explorer / workarea so
+        // SPIF_SENDCHANGE broadcasts never deadlock querying our own blocked proxy window.
         tray::shutdown_tray_proxy();
         if taskbar_native::is_native_hidden() {
             restore_native_taskbar();
         }
+        self.appbar.unregister();
     }
 }
 
@@ -1427,6 +1441,7 @@ unsafe extern "system" fn wndproc(
                 }
             });
             flush_bar_win32();
+            tray::prewarm();
             return LRESULT(0);
         }
         WM_STATUS_CHANGED | WM_POWERBROADCAST => {
@@ -2106,8 +2121,8 @@ unsafe extern "system" fn wndproc(
                         DeferredMenuOp::OpenSettings(cfg_snap, dark) => {
                             settings_ui::open(hwnd, WM_CONFIG_UPDATED, &cfg_snap, dark);
                         }
-                        DeferredMenuOp::OpenUri(uri) => {
-                            open_uri(&uri);
+                        DeferredMenuOp::OpenTaskManager => {
+                            system_info::open_task_manager();
                         }
                         DeferredMenuOp::LaunchExe(path) => {
                             launch_exe(&path);
@@ -2168,13 +2183,14 @@ unsafe extern "system" fn wndproc(
             if msg == WM_ENDSESSION && wparam.0 == 0 {
                 return LRESULT(0);
             }
-            STATE.with(|cell| {
-                if let Ok(mut b) = cell.try_borrow_mut() {
-                    if let Some(st) = b.as_mut() {
-                        st.cleanup();
-                    }
-                }
+            let taken = STATE.with(|cell| {
+                cell.try_borrow_mut()
+                    .ok()
+                    .and_then(|mut b| b.take())
             });
+            if let Some(mut st) = taken {
+                st.cleanup();
+            }
             if msg == WM_CLOSE {
                 let _ = DestroyWindow(hwnd);
                 return LRESULT(0);
@@ -2196,9 +2212,139 @@ unsafe extern "system" fn wndproc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
+fn is_tinybar_exe_path(path: &str) -> bool {
+    let lower = path.trim().to_ascii_lowercase();
+    lower == "tinybar.exe" || lower.ends_with("\\tinybar.exe") || lower.ends_with("/tinybar.exe")
+}
+
+fn is_tinybar_window_class(class_name: &str) -> bool {
+    class_name == "TinyBarWindowClass"
+}
+
+struct TinyBarEnumCtx {
+    self_pid: u32,
+    hwnds: Vec<HWND>,
+    pids: Vec<u32>,
+}
+
+unsafe extern "system" fn enum_tinybar_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let ctx = &mut *(lparam.0 as *mut TinyBarEnumCtx);
+    let mut cls_buf = [0u16; 64];
+    let len = GetClassNameW(hwnd, &mut cls_buf);
+    if len > 0 {
+        let cls = String::from_utf16_lossy(&cls_buf[..(len as usize).min(cls_buf.len())]);
+        if is_tinybar_window_class(&cls) {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid != 0 && pid != ctx.self_pid {
+                ctx.hwnds.push(hwnd);
+                if !ctx.pids.contains(&pid) {
+                    ctx.pids.push(pid);
+                }
+            }
+        }
+    }
+    BOOL(1)
+}
+
+fn collect_other_tinybar_pids(self_pid: u32, pids: &mut Vec<u32>) {
+    let mut raw_pids = vec![0u32; 2048];
+    let mut bytes_returned: u32 = 0;
+    loop {
+        let buf_bytes = (raw_pids.len() * size_of::<u32>()) as u32;
+        if unsafe { EnumProcesses(raw_pids.as_mut_ptr(), buf_bytes, &mut bytes_returned).is_err() } {
+            return;
+        }
+        if (bytes_returned as usize) < raw_pids.len() * size_of::<u32>()
+            || raw_pids.len() >= 16384
+        {
+            break;
+        }
+        raw_pids.resize(raw_pids.len() * 2, 0);
+    }
+    let count = (bytes_returned as usize) / size_of::<u32>();
+    for &pid in &raw_pids[..count] {
+        if pid == 0 || pid == self_pid || pids.contains(&pid) {
+            continue;
+        }
+        unsafe {
+            let Ok(proc_h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+                continue;
+            };
+            let mut buf = [0u16; 1024];
+            let mut size = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(
+                proc_h,
+                PROCESS_NAME_WIN32,
+                PWSTR(buf.as_mut_ptr()),
+                &mut size,
+            )
+            .is_ok();
+            let _ = CloseHandle(proc_h);
+            if ok && size > 0 {
+                let exe = String::from_utf16_lossy(&buf[..size as usize]);
+                if is_tinybar_exe_path(&exe) {
+                    pids.push(pid);
+                }
+            }
+        }
+    }
+}
+
+/// Gracefully shuts down any other running TinyBar instance (`WM_CLOSE`, waiting up to 2 s
+/// before force-terminating if hung) so `--restore` can reliably restore the native taskbar.
+fn shutdown_other_tinybar_instances() {
+    unsafe {
+        let self_pid = GetCurrentProcessId();
+        let mut ctx = TinyBarEnumCtx {
+            self_pid,
+            hwnds: Vec::new(),
+            pids: Vec::new(),
+        };
+        let _ = EnumWindows(
+            Some(enum_tinybar_windows_proc),
+            LPARAM(&mut ctx as *mut TinyBarEnumCtx as isize),
+        );
+        collect_other_tinybar_pids(self_pid, &mut ctx.pids);
+        if ctx.hwnds.is_empty() && ctx.pids.is_empty() {
+            return;
+        }
+
+        // Open process handles before posting WM_CLOSE to avoid PID reuse races while waiting.
+        let mut handles: Vec<HANDLE> = Vec::with_capacity(ctx.pids.len());
+        for pid in &ctx.pids {
+            if let Ok(h) = OpenProcess(
+                PROCESS_SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+                false,
+                *pid,
+            ) {
+                handles.push(h);
+            }
+        }
+
+        for hwnd in &ctx.hwnds {
+            let _ = PostMessageW(*hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+
+        if !handles.is_empty() {
+            let wait_slice = &handles[..handles.len().min(64)];
+            let _ = WaitForMultipleObjects(wait_slice, true, 2000);
+            for &h in &handles {
+                if WaitForSingleObject(h, 0) != WAIT_OBJECT_0 {
+                    let _ = TerminateProcess(h, 1);
+                    let _ = WaitForSingleObject(h, 500);
+                }
+                let _ = CloseHandle(h);
+            }
+        }
+    }
+}
+
 fn main() {
-    // CLI escape hatch: `tinybar.exe --restore` immediately restores native Windows taskbar
+    // CLI escape hatch: `tinybar.exe --restore` shuts down any running TinyBar first,
+    // then immediately restores the native Windows taskbar.
     if std::env::args().any(|a| a == "--restore") {
+        shutdown_other_tinybar_instances();
         restore_native_taskbar();
         return;
     }
@@ -2354,6 +2500,7 @@ fn main() {
             *cell.borrow_mut() = Some(state);
         });
         init_win32.apply();
+        tray::prewarm();
 
         system_info::set_status_notify(hwnd, WM_STATUS_CHANGED);
         // Align clock updates to the wall-clock minute rollover (~0% idle CPU)
@@ -2404,5 +2551,17 @@ mod tests {
             ..item
         };
         assert_eq!(clean_app_display_name(&uwp), "Calculadora");
+    }
+
+    #[test]
+    fn test_is_tinybar_exe_path_and_class() {
+        assert!(is_tinybar_exe_path(r"C:\Users\Dany\.cargo\bin\tinybar.exe"));
+        assert!(is_tinybar_exe_path(r"C:\Builds\TinyBar.EXE"));
+        assert!(is_tinybar_exe_path("tinybar.exe"));
+        assert!(!is_tinybar_exe_path(r"C:\Windows\explorer.exe"));
+        assert!(!is_tinybar_exe_path(r"C:\Apps\nottinybar.exe"));
+
+        assert!(is_tinybar_window_class("TinyBarWindowClass"));
+        assert!(!is_tinybar_window_class("Shell_TrayWnd"));
     }
 }
