@@ -47,9 +47,10 @@ pub fn compute_layout(
     let mut tree: TaffyTree<ElementKind> = TaffyTree::new();
     let pad_x = 12.0_f32;
     let pad_y = 4.0_f32;
-    let item_h = (container_height - pad_y * 2.0).max(26.0);
-    let base_icon_w = (item_h + 4.0).clamp(32.0, 38.0);
-    // Estimate right-side status width so we can tighten app icons cleanly before overflow
+    let pad_right = if cfg.modules.show_desktop { 0.0_f32 } else { pad_x };
+    let item_h = (container_height - pad_y * 2.0).clamp(20.0, (container_height - 6.0).max(20.0));
+    let base_icon_w = (item_h + 2.0).clamp(26.0, 36.0);
+    // Estimate right-side status width (including middle separator & right padding) so apps never overflow bar bounds
     let right_est = (if cfg.modules.system_tray && sys.tray_count > 0 { 28.0 } else { 0.0 })
         + pinned_tray_count as f32 * 28.0
         + if cfg.modules.volume && sys.volume.available { 32.0 } else { 0.0 }
@@ -58,12 +59,16 @@ pub fn compute_layout(
         + if cfg.modules.clock { if cfg.clock_24h { 54.0 } else { 76.0 } } else { 0.0 }
         + if cfg.modules.show_desktop { 18.0 } else { 0.0 };
     let start_est = if cfg.modules.start { base_icon_w + 16.0 } else { 0.0 };
-    let avail_for_apps = (container_width - pad_x * 2.0 - right_est - start_est - 20.0).max(60.0);
+    let mid_sep_est = 12.0_f32;
+    let avail_for_apps =
+        (container_width - pad_x - pad_right - right_est - start_est - mid_sep_est - 8.0).max(48.0);
     let (icon_btn_w, gap) = if !apps.is_empty()
         && apps.len() as f32 * (base_icon_w + 4.0) > avail_for_apps
     {
-        let per = (avail_for_apps / apps.len() as f32).floor();
-        ((per - 2.0).clamp(24.0, base_icon_w), 2.0_f32)
+        let g = if apps.len() > 16 { 1.0_f32 } else { 2.0_f32 };
+        let gaps_total = (apps.len().saturating_sub(1)) as f32 * g;
+        let per = ((avail_for_apps - gaps_total) / apps.len() as f32).floor();
+        (per.clamp(16.0, base_icon_w), g)
     } else {
         (base_icon_w, 4.0_f32)
     };
@@ -297,8 +302,6 @@ pub fn compute_layout(
         JustifyContent::SpaceBetween
     };
 
-    let pad_right = if cfg.modules.show_desktop { 0.0_f32 } else { pad_x };
-
     // First pass: measure natural compact content width
     let Ok(measure_root) = tree.new_with_children(
         Style {
@@ -511,7 +514,34 @@ mod tests {
             .map(|i| i.width)
             .collect();
         assert_eq!(app_widths.len(), 30);
-        assert!(app_widths.iter().all(|&w| (24.0..=38.0).contains(&w)));
+        assert!(app_widths.iter().all(|&w| (16.0..=36.0).contains(&w)));
+    }
+
+    #[test]
+    fn test_layout_many_apps_stay_within_bar_bounds() {
+        let cfg = Config::default();
+        let apps = sample_apps(35);
+        let cw = 1200.0;
+        let ch = 36.0;
+        let lay = compute_layout(&cfg, &apps, 0, &sample_sys(true, 4), cw, ch);
+        for item in &lay.items {
+            assert!(
+                item.x >= 0.0 && item.x + item.width <= cw + 0.5,
+                "item {:?} overflowed horizontally: x={} w={} (bar_w={})",
+                item.kind,
+                item.x,
+                item.width,
+                cw
+            );
+            assert!(
+                item.y >= 0.0 && item.y + item.height <= ch + 0.5,
+                "item {:?} overflowed vertically: y={} h={} (bar_h={})",
+                item.kind,
+                item.y,
+                item.height,
+                ch
+            );
+        }
     }
 
     #[test]

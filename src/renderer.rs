@@ -579,11 +579,16 @@ impl Renderer {
                                 self.rt.FillRoundedRectangle(&rr, &active_brush);
                             }
 
-                            // Crisp high-res downsampled app icon clamped to item.width so icons never overlap
-                            let base_sz = (item.height - 11.0).clamp(18.0, 23.0).min((item.width - 4.0).max(14.0));
-                            let icon_sz = base_sz * (1.0 + lift * 0.06);
+                            // Crisp high-res downsampled app icon clamped to item bounds so icons never protrude
+                            let base_sz = (item.height - 12.0)
+                                .clamp(14.0, 22.0)
+                                .min((item.width - 6.0).max(12.0));
+                            let icon_sz = (base_sz * (1.0 + lift * 0.05))
+                                .min((item.height - 8.0).max(12.0))
+                                .min((item.width - 4.0).max(12.0));
                             let ix = item.x + (item.width - icon_sz) * 0.5;
-                            let iy = item.y + (item.height - icon_sz) * 0.5 - 1.2 - lift * 0.8;
+                            let iy = (item.y + (item.height - icon_sz) * 0.5 - 1.2 - lift * 0.8)
+                                .max(item.y + 1.5);
 
                             let bmp = self.get_or_create_bitmap(app);
                             if let Some(bitmap) = bmp {
