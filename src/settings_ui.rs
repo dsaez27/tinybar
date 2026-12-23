@@ -43,8 +43,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::backdrop;
 use crate::config::{
-    is_startup_enabled, set_startup_enabled, AccentPreset, BackdropMaterial, BarMode, BlurLevel,
-    Config, PalettePosition,
+    blur_level_from_strength, is_startup_enabled, set_startup_enabled, AccentPreset,
+    BackdropMaterial, BarMode, Config, PalettePosition,
 };
 use crate::system_info::open_uri;
 use crate::taskbar_native;
@@ -91,7 +91,6 @@ impl Tab {
 enum DropdownId {
     PalettePosition,
     Material,
-    Blur,
     Height,
 }
 
@@ -109,7 +108,6 @@ enum Action {
     QuitApp,
     ToggleDropdown(DropdownId),
     SetMaterial(BackdropMaterial),
-    SetBlur(BlurLevel),
     SetAccent(AccentPreset),
     SetPalettePosition(PalettePosition),
     SetMode(BarMode),
@@ -152,6 +150,8 @@ struct SettingsState {
     dragging_opacity: bool,
     settings_slider_rect: Option<D2D_RECT_F>,
     dragging_settings_opacity: bool,
+    blur_slider_rect: Option<D2D_RECT_F>,
+    dragging_blur: bool,
     confirm_reset: bool,
     confirm_quit: bool,
     open_dropdown: Option<DropdownId>,
@@ -288,9 +288,6 @@ impl SettingsState {
         }
         match action {
             Action::ToggleDropdown(id) => {
-                if id == DropdownId::Blur && self.cfg.material != BackdropMaterial::Glass {
-                    return None;
-                }
                 self.open_dropdown = if self.open_dropdown == Some(id) {
                     None
                 } else {
@@ -376,12 +373,6 @@ impl SettingsState {
             Action::SetMaterial(m) => {
                 self.cfg.material = m;
             }
-            Action::SetBlur(b) => {
-                if self.cfg.material != BackdropMaterial::Glass {
-                    return None;
-                }
-                self.cfg.blur_level = b;
-            }
             Action::SetAccent(a) => {
                 self.cfg.accent = a;
             }
@@ -465,6 +456,7 @@ impl SettingsState {
         self.zones.clear();
         self.opacity_slider_rect = None;
         self.settings_slider_rect = None;
+        self.blur_slider_rect = None;
         self.open_dropdown_rect = None;
         let mut pending_dropdown: Option<OpenDropdownMenu> = None;
         let dark = self.dark;
@@ -1137,263 +1129,92 @@ impl SettingsState {
                         "Transparencia de la barra ({}% opacidad)",
                         self.cfg.glass_opacity
                     );
-                    draw_text(
+                    let op_frac = (self.cfg.glass_opacity.min(100) as f32) / 100.0;
+                    self.opacity_slider_rect = Some(draw_slider_card(
                         &self.rt,
-                        &self.section_fmt,
+                        cx,
+                        &mut y,
+                        cw,
                         &op_title,
-                        D2D_RECT_F {
-                            left: cx + 2.0,
-                            top: y,
-                            right: cx + cw,
-                            bottom: y + 20.0,
-                        },
-                        &muted_b,
-                    );
-                    y += 22.0;
-                    draw_card(&self.rt, cx, y, cw, 54.0, &card_b, &border_b);
-
-                    let label_w = 34.0_f32;
-                    let track_left = cx + 14.0 + label_w + 8.0;
-                    let track_right = cx + cw - 14.0 - label_w - 8.0;
-                    let track_cy = y + 27.0;
-                    let track_h = 5.0_f32;
-
-                    self.opacity_slider_rect = Some(D2D_RECT_F {
-                        left: track_left,
-                        top: y + 8.0,
-                        right: track_right,
-                        bottom: y + 46.0,
-                    });
-
-                    // Left "0%" and right "100%" labels
-                    draw_text(
-                        &self.rt,
-                        &self.pill_fmt,
                         "0%",
-                        D2D_RECT_F {
-                            left: cx + 10.0,
-                            top: y + 12.0,
-                            right: cx + 10.0 + label_w,
-                            bottom: y + 42.0,
-                        },
-                        &muted_b,
-                    );
-                    draw_text(
-                        &self.rt,
-                        &self.pill_fmt,
                         "100%",
-                        D2D_RECT_F {
-                            left: track_right + 8.0,
-                            top: y + 12.0,
-                            right: cx + cw - 10.0,
-                            bottom: y + 42.0,
-                        },
+                        34.0,
+                        op_frac,
+                        self.dragging_opacity,
+                        true,
+                        &self.section_fmt,
+                        &self.pill_fmt,
+                        &card_b,
+                        &border_b,
+                        &sw_off_b,
+                        &green_b,
+                        &white_b,
                         &muted_b,
-                    );
+                    ));
 
-                    // Unfilled track
-                    let track_bg_rr = D2D1_ROUNDED_RECT {
-                        rect: D2D_RECT_F {
-                            left: track_left,
-                            top: track_cy - track_h * 0.5,
-                            right: track_right,
-                            bottom: track_cy + track_h * 0.5,
-                        },
-                        radiusX: 2.5,
-                        radiusY: 2.5,
-                    };
-                    self.rt.FillRoundedRectangle(&track_bg_rr, &sw_off_b);
-
-                    // Filled progress + draggable thumb
-                    let frac = (self.cfg.glass_opacity.min(100) as f32) / 100.0;
-                    let thumb_x = track_left + frac * (track_right - track_left);
-                    if thumb_x > track_left + 1.0 {
-                        let fill_rr = D2D1_ROUNDED_RECT {
-                            rect: D2D_RECT_F {
-                                left: track_left,
-                                top: track_cy - track_h * 0.5,
-                                right: thumb_x,
-                                bottom: track_cy + track_h * 0.5,
-                            },
-                            radiusX: 2.5,
-                            radiusY: 2.5,
-                        };
-                        self.rt.FillRoundedRectangle(&fill_rr, &green_b);
-                    }
-
-                    let thumb_r = if self.dragging_opacity { 8.5_f32 } else { 7.5_f32 };
-                    let thumb_outer = D2D1_ELLIPSE {
-                        point: D2D_POINT_2F {
-                            x: thumb_x,
-                            y: track_cy,
-                        },
-                        radiusX: thumb_r,
-                        radiusY: thumb_r,
-                    };
-                    self.rt.FillEllipse(&thumb_outer, &green_b);
-                    let thumb_inner = D2D1_ELLIPSE {
-                        point: D2D_POINT_2F {
-                            x: thumb_x,
-                            y: track_cy,
-                        },
-                        radiusX: thumb_r - 2.5,
-                        radiusY: thumb_r - 2.5,
-                    };
-                    self.rt.FillEllipse(&thumb_inner, &white_b);
-                    y += 68.0;
-
-                    // Independent Settings window opacity slider (0% -> 100%)
+                    // Independent Settings window opacity slider (20% -> 100%)
                     let set_op_title = format!(
                         "Transparencia de Configuración ({}% opacidad)",
                         self.cfg.settings_opacity
                     );
-                    draw_text(
-                        &self.rt,
-                        &self.section_fmt,
-                        &set_op_title,
-                        D2D_RECT_F {
-                            left: cx + 2.0,
-                            top: y,
-                            right: cx + cw,
-                            bottom: y + 20.0,
-                        },
-                        &muted_b,
-                    );
-                    y += 22.0;
-                    draw_card(&self.rt, cx, y, cw, 54.0, &card_b, &border_b);
-
-                    let s_label_w = 56.0_f32;
-                    let s_track_left = cx + 14.0 + s_label_w + 8.0;
-                    let s_track_cy = y + 27.0;
-                    self.settings_slider_rect = Some(D2D_RECT_F {
-                        left: s_track_left,
-                        top: y + 8.0,
-                        right: track_right,
-                        bottom: y + 46.0,
-                    });
-                    draw_text(
-                        &self.rt,
-                        &self.pill_fmt,
-                        "Mín 20%",
-                        D2D_RECT_F {
-                            left: cx + 10.0,
-                            top: y + 12.0,
-                            right: cx + 10.0 + s_label_w,
-                            bottom: y + 42.0,
-                        },
-                        &muted_b,
-                    );
-                    draw_text(
-                        &self.rt,
-                        &self.pill_fmt,
-                        "100%",
-                        D2D_RECT_F {
-                            left: track_right + 8.0,
-                            top: y + 12.0,
-                            right: cx + cw - 10.0,
-                            bottom: y + 42.0,
-                        },
-                        &muted_b,
-                    );
-                    let s_track_bg = D2D1_ROUNDED_RECT {
-                        rect: D2D_RECT_F {
-                            left: s_track_left,
-                            top: s_track_cy - track_h * 0.5,
-                            right: track_right,
-                            bottom: s_track_cy + track_h * 0.5,
-                        },
-                        radiusX: 2.5,
-                        radiusY: 2.5,
-                    };
-                    self.rt.FillRoundedRectangle(&s_track_bg, &sw_off_b);
                     let s_frac = settings_opacity_fraction(self.cfg.settings_opacity);
-                    let s_thumb_x = s_track_left + s_frac * (track_right - s_track_left);
-                    if s_thumb_x > s_track_left + 1.0 {
-                        let s_fill = D2D1_ROUNDED_RECT {
-                            rect: D2D_RECT_F {
-                                left: s_track_left,
-                                top: s_track_cy - track_h * 0.5,
-                                right: s_thumb_x,
-                                bottom: s_track_cy + track_h * 0.5,
-                            },
-                            radiusX: 2.5,
-                            radiusY: 2.5,
-                        };
-                        self.rt.FillRoundedRectangle(&s_fill, &green_b);
-                    }
-                    let s_thumb_r = if self.dragging_settings_opacity {
-                        8.5_f32
-                    } else {
-                        7.5_f32
-                    };
-                    let s_outer = D2D1_ELLIPSE {
-                        point: D2D_POINT_2F {
-                            x: s_thumb_x,
-                            y: s_track_cy,
-                        },
-                        radiusX: s_thumb_r,
-                        radiusY: s_thumb_r,
-                    };
-                    self.rt.FillEllipse(&s_outer, &green_b);
-                    let s_inner = D2D1_ELLIPSE {
-                        point: D2D_POINT_2F {
-                            x: s_thumb_x,
-                            y: s_track_cy,
-                        },
-                        radiusX: s_thumb_r - 2.5,
-                        radiusY: s_thumb_r - 2.5,
-                    };
-                    self.rt.FillEllipse(&s_inner, &white_b);
-                    y += 68.0;
-
-                    // Blur level selector (Sin blur / Suave / Fuerte)
-                    draw_text(
-                        &self.rt,
-                        &self.section_fmt,
-                        "Desenfoque (Blur)",
-                        D2D_RECT_F {
-                            left: cx + 2.0,
-                            top: y,
-                            right: cx + cw,
-                            bottom: y + 20.0,
-                        },
-                        &muted_b,
-                    );
-                    y += 22.0;
-                    let is_glass = self.cfg.material == BackdropMaterial::Glass;
-                    let blurs = [BlurLevel::None, BlurLevel::Soft, BlurLevel::Strong];
-                    let blur_items: Vec<(&'static str, Action, bool)> = blurs
-                        .iter()
-                        .map(|bl| (bl.label(), Action::SetBlur(*bl), is_glass && self.cfg.blur_level == *bl))
-                        .collect();
-                    let blur_label = if is_glass {
-                        self.cfg.blur_level.label()
-                    } else {
-                        "Solo disponible en Glass"
-                    };
-                    let blur_h = draw_dropdown_field(
+                    self.settings_slider_rect = Some(draw_slider_card(
                         &self.rt,
                         cx,
-                        y,
+                        &mut y,
                         cw,
-                        DropdownId::Blur,
-                        blur_label,
-                        &blur_items,
-                        self.open_dropdown,
-                        self.hovered,
-                        is_glass,
-                        &mut self.zones,
-                        &mut pending_dropdown,
-                        &self.row_title_fmt,
-                        &self.icon_fmt,
+                        &set_op_title,
+                        "Mín 20%",
+                        "100%",
+                        56.0,
+                        s_frac,
+                        self.dragging_settings_opacity,
+                        true,
+                        &self.section_fmt,
+                        &self.pill_fmt,
                         &card_b,
-                        &hover_b,
                         &border_b,
+                        &sw_off_b,
                         &green_b,
-                        &fg_b,
+                        &white_b,
+                        &muted_b,
+                    ));
+
+                    // Continuous Frosted Mist / Blur slider (0% -> 100%) replacing the discrete Blur dropdown
+                    let blur_enabled = matches!(
+                        self.cfg.material,
+                        BackdropMaterial::Glass | BackdropMaterial::Acrylic
+                    );
+                    let blur_title = if blur_enabled {
+                        format!("Desenfoque / Esmerilado ({}%)", self.cfg.blur_strength)
+                    } else {
+                        "Desenfoque / Esmerilado (solo Glass o Acrylic)".to_string()
+                    };
+                    let blur_frac = (self.cfg.blur_strength.min(100) as f32) / 100.0;
+                    let blur_rect = draw_slider_card(
+                        &self.rt,
+                        cx,
+                        &mut y,
+                        cw,
+                        &blur_title,
+                        "0%",
+                        "100%",
+                        34.0,
+                        blur_frac,
+                        self.dragging_blur,
+                        blur_enabled,
+                        &self.section_fmt,
+                        &self.pill_fmt,
+                        &card_b,
+                        &border_b,
+                        &sw_off_b,
+                        &green_b,
+                        &white_b,
                         &muted_b,
                     );
-                    y += blur_h + 16.0;
+                    if blur_enabled {
+                        self.blur_slider_rect = Some(blur_rect);
+                    }
 
                     // Accent color selector (Arke-style: compact row of pure color circles, ring on selected)
                     let preview_accent = match self.hovered {
@@ -2239,6 +2060,132 @@ unsafe fn draw_dropdown_field(
     field_h
 }
 
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_slider_card(
+    rt: &ID2D1HwndRenderTarget,
+    cx: f32,
+    y: &mut f32,
+    cw: f32,
+    title: &str,
+    min_label: &str,
+    max_label: &str,
+    left_label_w: f32,
+    frac: f32,
+    dragging: bool,
+    enabled: bool,
+    section_fmt: &IDWriteTextFormat,
+    pill_fmt: &IDWriteTextFormat,
+    card_b: &ID2D1SolidColorBrush,
+    border_b: &ID2D1SolidColorBrush,
+    sw_off_b: &ID2D1SolidColorBrush,
+    accent_b: &ID2D1SolidColorBrush,
+    thumb_b: &ID2D1SolidColorBrush,
+    muted_b: &ID2D1SolidColorBrush,
+) -> D2D_RECT_F {
+    draw_text(
+        rt,
+        section_fmt,
+        title,
+        D2D_RECT_F {
+            left: cx + 2.0,
+            top: *y,
+            right: cx + cw,
+            bottom: *y + 20.0,
+        },
+        muted_b,
+    );
+    *y += 22.0;
+    draw_card(rt, cx, *y, cw, 54.0, card_b, border_b);
+
+    let right_label_w = 34.0_f32;
+    let track_left = cx + 14.0 + left_label_w + 8.0;
+    let track_right = cx + cw - 14.0 - right_label_w - 8.0;
+    let track_cy = *y + 27.0;
+    let track_h = 5.0_f32;
+
+    let hit_rect = D2D_RECT_F {
+        left: track_left,
+        top: *y + 8.0,
+        right: track_right,
+        bottom: *y + 46.0,
+    };
+
+    draw_text(
+        rt,
+        pill_fmt,
+        min_label,
+        D2D_RECT_F {
+            left: cx + 10.0,
+            top: *y + 12.0,
+            right: cx + 10.0 + left_label_w,
+            bottom: *y + 42.0,
+        },
+        muted_b,
+    );
+    draw_text(
+        rt,
+        pill_fmt,
+        max_label,
+        D2D_RECT_F {
+            left: track_right + 8.0,
+            top: *y + 12.0,
+            right: cx + cw - 10.0,
+            bottom: *y + 42.0,
+        },
+        muted_b,
+    );
+
+    let track_bg_rr = D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F {
+            left: track_left,
+            top: track_cy - track_h * 0.5,
+            right: track_right,
+            bottom: track_cy + track_h * 0.5,
+        },
+        radiusX: 2.5,
+        radiusY: 2.5,
+    };
+    rt.FillRoundedRectangle(&track_bg_rr, sw_off_b);
+
+    let active_b = if enabled { accent_b } else { muted_b };
+    let thumb_x = track_left + frac.clamp(0.0, 1.0) * (track_right - track_left);
+    if thumb_x > track_left + 1.0 {
+        let fill_rr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: track_left,
+                top: track_cy - track_h * 0.5,
+                right: thumb_x,
+                bottom: track_cy + track_h * 0.5,
+            },
+            radiusX: 2.5,
+            radiusY: 2.5,
+        };
+        rt.FillRoundedRectangle(&fill_rr, active_b);
+    }
+
+    let thumb_r = if dragging && enabled { 8.5_f32 } else { 7.5_f32 };
+    let thumb_outer = D2D1_ELLIPSE {
+        point: D2D_POINT_2F {
+            x: thumb_x,
+            y: track_cy,
+        },
+        radiusX: thumb_r,
+        radiusY: thumb_r,
+    };
+    rt.FillEllipse(&thumb_outer, active_b);
+    let thumb_inner = D2D1_ELLIPSE {
+        point: D2D_POINT_2F {
+            x: thumb_x,
+            y: track_cy,
+        },
+        radiusX: thumb_r - 2.5,
+        radiusY: thumb_r - 2.5,
+    };
+    rt.FillEllipse(&thumb_inner, thumb_b);
+    *y += 68.0;
+    hit_rect
+}
+
 unsafe fn draw_card(
     rt: &ID2D1HwndRenderTarget,
     x: f32,
@@ -2697,6 +2644,25 @@ unsafe extern "system" fn settings_wndproc(
                                     }
                                 }
                             }
+                            if !captured {
+                                if let Some(r) = st.blur_slider_rect {
+                                    if r.bottom > clip_top
+                                        && r.top < clip_bot
+                                        && dx >= r.left - 12.0
+                                        && dx <= r.right + 12.0
+                                        && dy >= (r.top - 8.0).max(clip_top)
+                                        && dy <= (r.bottom + 8.0).min(clip_bot)
+                                    {
+                                        st.dragging_blur = true;
+                                        captured = true;
+                                        let bval = slider_value_u8(dx, r.left, r.right, 0, 100);
+                                        st.cfg.blur_strength = bval;
+                                        st.cfg.blur_level = blur_level_from_strength(bval);
+                                        st.notify_owner();
+                                        st.request_paint();
+                                    }
+                                }
+                            }
                         }
                         if !captured {
                             let hit = st.hit_test(dx, dy);
@@ -2727,9 +2693,10 @@ unsafe extern "system" fn settings_wndproc(
             SETTINGS_STATE.with(|cell| {
                 if let Ok(mut b) = cell.try_borrow_mut() {
                     if let Some(st) = b.as_mut() {
-                        if st.dragging_opacity || st.dragging_settings_opacity {
+                        if st.dragging_opacity || st.dragging_settings_opacity || st.dragging_blur {
                             st.dragging_opacity = false;
                             st.dragging_settings_opacity = false;
+                            st.dragging_blur = false;
                             st.notify_owner();
                             st.request_paint();
                         }
@@ -2779,6 +2746,18 @@ unsafe extern "system" fn settings_wndproc(
                             }
                             return;
                         }
+                        if st.dragging_blur {
+                            if let Some(r) = st.blur_slider_rect {
+                                let bval = slider_value_u8(dx, r.left, r.right, 0, 100);
+                                if bval != st.cfg.blur_strength {
+                                    st.cfg.blur_strength = bval;
+                                    st.cfg.blur_level = blur_level_from_strength(bval);
+                                    st.notify_owner();
+                                    st.request_paint();
+                                }
+                            }
+                            return;
+                        }
                         let next = st.hit_test(dx, dy);
                         if next != st.hovered {
                             st.hovered = next;
@@ -2811,9 +2790,10 @@ unsafe extern "system" fn settings_wndproc(
             SETTINGS_STATE.with(|cell| {
                 if let Ok(mut b) = cell.try_borrow_mut() {
                     if let Some(st) = b.as_mut() {
-                        if st.dragging_opacity || st.dragging_settings_opacity {
+                        if st.dragging_opacity || st.dragging_settings_opacity || st.dragging_blur {
                             st.dragging_opacity = false;
                             st.dragging_settings_opacity = false;
+                            st.dragging_blur = false;
                             was_dragging = true;
                             st.notify_owner();
                             st.request_paint();
@@ -3072,6 +3052,8 @@ fn ensure_init(owner_hwnd: HWND, notify_msg: u32, cfg: &Config, dark: bool) {
                 dragging_opacity: false,
                 settings_slider_rect: None,
                 dragging_settings_opacity: false,
+                blur_slider_rect: None,
+                dragging_blur: false,
                 confirm_reset: false,
                 confirm_quit: false,
                 open_dropdown: None,
@@ -3110,6 +3092,7 @@ pub fn open(owner_hwnd: HWND, notify_msg: u32, cfg: &Config, dark: bool) {
         st.pressed = None;
         st.dragging_opacity = false;
         st.dragging_settings_opacity = false;
+        st.dragging_blur = false;
         st.stop_scroll_anim();
         st.startup = is_startup_enabled();
         unsafe {

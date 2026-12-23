@@ -422,7 +422,25 @@ impl Renderer {
         anim: &BarAnimState,
         hovered: Option<ElementKind>,
     ) {
-        let pal = palette(cfg.accent, dark, cfg.glass_opacity);
+        let mut pal = palette(cfg.accent, dark, cfg.glass_opacity);
+        if matches!(
+            cfg.material,
+            BackdropMaterial::Glass | BackdropMaterial::Acrylic
+        ) && cfg.blur_strength > 0
+        {
+            let frost = (cfg.blur_strength.min(100) as f32) / 100.0;
+            let base = pal.glass_tint;
+            // Frosted mist veil: lifts base translucency and adds soft milky diffusion when blur_strength > 0
+            let mist = if dark { 0.14 + 0.08 * frost } else { 0.94 };
+            let target_a = base.a + (1.0 - base.a) * (frost * 0.42);
+            pal.glass_tint = rgba(
+                base.r * (1.0 - frost * 0.35) + mist * (frost * 0.35),
+                base.g * (1.0 - frost * 0.35) + mist * (frost * 0.35),
+                base.b * (1.0 - frost * 0.35) + mist * (frost * 0.35),
+                target_a,
+            );
+            pal.specular_top.a = (pal.specular_top.a + frost * 0.12).min(0.65);
+        }
         unsafe {
             self.rt.BeginDraw();
 

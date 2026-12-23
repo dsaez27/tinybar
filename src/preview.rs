@@ -30,13 +30,13 @@ use windows::Win32::Graphics::Gdi::{InvalidateRect, ValidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowRect, IsWindow,
-    IsWindowVisible, KillTimer, LoadCursorW, PostMessageW, RegisterClassExW, SetTimer,
-    SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, SWP_NOACTIVATE,
-    SWP_SHOWWINDOW, SW_HIDE, WM_CLOSE, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP,
+    IsWindowVisible, KillTimer, LoadCursorW, RegisterClassExW, SetTimer, SetWindowPos,
+    ShowWindow, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+    SW_HIDE, WM_CAPTURECHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP,
     WM_MOUSEMOVE, WM_NCACTIVATE, WM_PAINT, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
@@ -55,6 +55,13 @@ const CARD_GAP: f32 = 8.0;
 const MAX_CARDS: usize = 4;
 const MAX_THUMB_W: f32 = 216.0;
 const MAX_THUMB_H: f32 = 126.0;
+
+fn hit_close_forgiving(rect: D2D_RECT_F, dx: f32, dy: f32, pad: f32) -> bool {
+    dx >= rect.left - pad
+        && dx <= rect.right + pad
+        && dy >= rect.top - pad
+        && dy <= rect.bottom + pad
+}
 
 struct PreviewCard {
     target_hwnd: HWND,
@@ -350,6 +357,7 @@ unsafe extern "system" fn preview_wndproc(
         WM_LBUTTONDOWN => {
             let px = loword(lparam.0 as usize) as f32;
             let py = hiword(lparam.0 as usize) as f32;
+            let mut should_capture = false;
             PREVIEW_STATE.with(|cell| {
                 if let Ok(mut b) = cell.try_borrow_mut() {
                     if let Some(st) = b.as_mut() {
@@ -357,12 +365,16 @@ unsafe extern "system" fn preview_wndproc(
                         let (hc, hcl) = st.hit_test(px / sc, py / sc);
                         st.pressed_card = hc;
                         st.pressed_close = hcl;
+                        should_capture = hc.is_some() || hcl.is_some();
                         if hcl.is_some() {
                             let _ = InvalidateRect(hwnd, None, false);
                         }
                     }
                 }
             });
+            if should_capture {
+                let _ = SetCapture(hwnd);
+            }
             return LRESULT(0);
         }
         WM_MOUSEMOVE => {
@@ -395,19 +407,32 @@ unsafe extern "system" fn preview_wndproc(
             return LRESULT(0);
         }
         WM_MOUSELEAVE => {
+            let mut has_press = false;
             PREVIEW_STATE.with(|cell| {
                 if let Ok(mut b) = cell.try_borrow_mut() {
                     if let Some(st) = b.as_mut() {
                         st.tracking_mouse = false;
                         st.hovered_card = None;
                         st.hovered_close = None;
+                        has_press = st.pressed_card.is_some() || st.pressed_close.is_some();
+                    }
+                }
+            });
+            if !has_press {
+                // 140ms grace period so crossing the 8px gap back to the bar never flickers
+                SetTimer(hwnd, TIMER_PREVIEW_LEAVE, 140, None);
+            }
+            return LRESULT(0);
+        }
+        WM_CAPTURECHANGED => {
+            PREVIEW_STATE.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(st) = b.as_mut() {
                         st.pressed_card = None;
                         st.pressed_close = None;
                     }
                 }
             });
-            // 140ms grace period so crossing the 8px gap back to the bar never flickers
-            SetTimer(hwnd, TIMER_PREVIEW_LEAVE, 140, None);
             return LRESULT(0);
         }
         WM_MBUTTONUP => {
@@ -428,7 +453,7 @@ unsafe extern "system" fn preview_wndproc(
             hide();
             if let Some(target) = to_close {
                 if IsWindow(target).as_bool() {
-                    let _ = PostMessageW(target, WM_CLOSE, WPARAM(0), LPARAM(0));
+                    crate::windows_track::close_window(target);
                 }
             }
             return LRESULT(0);
@@ -436,29 +461,42 @@ unsafe extern "system" fn preview_wndproc(
         WM_LBUTTONUP => {
             let px = loword(lparam.0 as usize) as f32;
             let py = hiword(lparam.0 as usize) as f32;
+            let mut had_press = false;
             let mut action: Option<(HWND, bool)> = None;
             PREVIEW_STATE.with(|cell| {
                 if let Ok(mut b) = cell.try_borrow_mut() {
                     if let Some(st) = b.as_mut() {
-                        let pressed = st.pressed_card.take();
-                        st.pressed_close = None;
+                        let pressed_card = st.pressed_card.take();
+                        let pressed_close = st.pressed_close.take();
+                        had_press = pressed_card.is_some() || pressed_close.is_some();
                         let sc = st.scale();
-                        let (hc, hcl) = st.hit_test(px / sc, py / sc);
-                        if let Some(idx) = hc {
-                            if pressed == Some(idx) {
+                        let dx = px / sc;
+                        let dy = py / sc;
+                        let (hc, _) = st.hit_test(dx, dy);
+                        if let Some(idx) = pressed_close {
+                            if let Some(card) = st.cards.get(idx) {
+                                if hit_close_forgiving(card.close_rect, dx, dy, 4.0) {
+                                    action = Some((card.target_hwnd, true));
+                                }
+                            }
+                        } else if let Some(idx) = pressed_card {
+                            if hc == Some(idx) {
                                 if let Some(card) = st.cards.get(idx) {
-                                    action = Some((card.target_hwnd, hcl == Some(idx)));
+                                    action = Some((card.target_hwnd, false));
                                 }
                             }
                         }
                     }
                 }
             });
+            if had_press {
+                let _ = ReleaseCapture();
+            }
             hide();
             if let Some((target, is_close)) = action {
                 if IsWindow(target).as_bool() {
                     if is_close {
-                        let _ = PostMessageW(target, WM_CLOSE, WPARAM(0), LPARAM(0));
+                        crate::windows_track::close_window(target);
                     } else {
                         crate::windows_track::restore_and_focus_window(target);
                     }

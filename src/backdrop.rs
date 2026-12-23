@@ -21,6 +21,7 @@ use windows::Win32::UI::Controls::MARGINS;
 use crate::config::{BackdropMaterial, BarMode, BlurLevel};
 
 static GLOBAL_BLUR_LEVEL: AtomicU8 = AtomicU8::new(0);
+static GLOBAL_BLUR_STRENGTH: AtomicU8 = AtomicU8::new(0);
 
 pub fn set_blur_level(level: BlurLevel) {
     let v = match level {
@@ -39,16 +40,24 @@ pub fn current_blur_level() -> BlurLevel {
     }
 }
 
-pub fn should_clear_transparent(material: BackdropMaterial) -> bool {
-    should_clear_transparent_with_blur(material, current_blur_level())
+pub fn set_blur_strength(strength: u8) {
+    GLOBAL_BLUR_STRENGTH.store(strength.min(100), Ordering::Relaxed);
 }
 
-fn should_clear_transparent_with_blur(material: BackdropMaterial, _blur: BlurLevel) -> bool {
-    // Only native Mica / MicaAlt sample desktop wallpaper when cleared to alpha=0.
-    // Glass and Acrylic composite via DwmExtendFrameIntoClientArea(-1) + DWMSBT_NONE
-    // with premultiplied D2D glass_tint because Win11 26H2 WCA/DWMSBT_TRANSIENTWINDOW
-    // collapses HwndRenderTarget popups to opaque flat fills.
+pub fn current_blur_strength() -> u8 {
+    GLOBAL_BLUR_STRENGTH.load(Ordering::Relaxed).min(100)
+}
+
+pub fn should_clear_transparent(material: BackdropMaterial) -> bool {
+    should_clear_transparent_with_blur(material, current_blur_strength())
+}
+
+fn should_clear_transparent_with_blur(material: BackdropMaterial, blur_strength: u8) -> bool {
+    // Native Mica / MicaAlt and DWM ACCENT_ENABLE_ACRYLICBLURBEHIND supply their own
+    // backdrop/tint layer when cleared to alpha=0, preventing double-tinting.
     matches!(material, BackdropMaterial::Mica | BackdropMaterial::MicaAlt)
+        || (material == BackdropMaterial::Acrylic && blur_strength > 0)
+        || (material == BackdropMaterial::Glass && blur_strength >= 50)
 }
 
 /// Effective backdrop material & opacity for floating popups (context menu, tray,
@@ -88,15 +97,43 @@ fn system_backdrop_type_for(material: BackdropMaterial) -> DWM_SYSTEMBACKDROP_TY
     }
 }
 
-/// Computes `0xAABBGGRR` gradient color for `ACCENT_ENABLE_ACRYLICBLURBEHIND`,
-/// or `None` when native DWM backdrop / premultiplied glass translucency should be used.
-fn accent_abgr_for(
-    _material: BackdropMaterial,
-    _blur: BlurLevel,
-    _dark: bool,
-    _glass_opacity: u8,
-) -> Option<u32> {
-    None
+fn build_acrylic_abgr(dark: bool, blur_strength: u8, glass_opacity: u8) -> u32 {
+    let rgb: u32 = if dark { 0x0018_1818 } else { 0x00F2_F2F2 };
+    let base_a = (glass_opacity.min(90) as f32 / 100.0) * 180.0;
+    let frost_a = (blur_strength.min(100) as f32 / 100.0) * 65.0;
+    let a = (base_a + frost_a).round().clamp(1.0, 204.0) as u32;
+    (a << 24) | rgb
+}
+
+/// Computes `(accent_state, gradient_abgr)` for `SetWindowCompositionAttribute`,
+/// or `None` when native DWM backdrop / pure crystal glass should be used.
+fn accent_policy_for(
+    material: BackdropMaterial,
+    blur_strength: u8,
+    dark: bool,
+    glass_opacity: u8,
+) -> Option<(u32, u32)> {
+    match material {
+        BackdropMaterial::Mica | BackdropMaterial::MicaAlt | BackdropMaterial::Solid => None,
+        BackdropMaterial::Glass => match blur_strength.min(100) {
+            0 => None,
+            1..=49 => Some((ACCENT_ENABLE_BLURBEHIND, 0)),
+            _ => Some((
+                ACCENT_ENABLE_ACRYLICBLURBEHIND,
+                build_acrylic_abgr(dark, blur_strength, glass_opacity),
+            )),
+        },
+        BackdropMaterial::Acrylic => {
+            if blur_strength == 0 {
+                Some((ACCENT_ENABLE_BLURBEHIND, 0))
+            } else {
+                Some((
+                    ACCENT_ENABLE_ACRYLICBLURBEHIND,
+                    build_acrylic_abgr(dark, blur_strength, glass_opacity),
+                ))
+            }
+        }
+    }
 }
 
 pub fn apply_popup_backdrop(
@@ -127,6 +164,7 @@ struct WindowCompositionAttribData {
 
 const WCA_ACCENT_POLICY: u32 = 19;
 const ACCENT_DISABLED: u32 = 0;
+const ACCENT_ENABLE_BLURBEHIND: u32 = 3;
 const ACCENT_ENABLE_ACRYLICBLURBEHIND: u32 = 4;
 
 type SetWindowCompositionAttributeFn =
@@ -230,8 +268,10 @@ pub fn apply_backdrop(
             size_of::<u32>() as u32,
         );
 
-        if let Some(abgr) = accent_abgr_for(material, current_blur_level(), dark, glass_opacity) {
-            // Disable DWMWA_SYSTEMBACKDROP_TYPE so it doesn't override our true Acrylic blur.
+        if let Some((state, abgr)) =
+            accent_policy_for(material, current_blur_strength(), dark, glass_opacity)
+        {
+            // Disable DWMWA_SYSTEMBACKDROP_TYPE so it doesn't override our DWM blur / Acrylic.
             // Safe non-zero alpha + non-black RGB prevents Win11 24H2-26H2 solid-black fallback.
             let none_bt: DWM_SYSTEMBACKDROP_TYPE = DWMSBT_NONE;
             let _ = DwmSetWindowAttribute(
@@ -240,7 +280,7 @@ pub fn apply_backdrop(
                 &none_bt as *const DWM_SYSTEMBACKDROP_TYPE as *const c_void,
                 size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
             );
-            set_accent_policy(hwnd, ACCENT_ENABLE_ACRYLICBLURBEHIND, abgr);
+            set_accent_policy(hwnd, state, abgr);
         } else {
             // Clear any previous AccentPolicy before applying native DWMWA_SYSTEMBACKDROP_TYPE
             set_accent_policy(hwnd, ACCENT_DISABLED, 0);
@@ -315,53 +355,64 @@ mod tests {
     #[test]
     fn test_blur_level_atomic_roundtrip() {
         let _guard = TEST_BLUR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let saved = current_blur_level();
+        let saved_level = current_blur_level();
+        let saved_strength = current_blur_strength();
 
         set_blur_level(BlurLevel::None);
+        set_blur_strength(0);
         assert_eq!(current_blur_level(), BlurLevel::None);
+        assert_eq!(current_blur_strength(), 0);
         assert!(!should_clear_transparent(BackdropMaterial::Glass));
+        assert!(!should_clear_transparent(BackdropMaterial::Acrylic));
         assert_eq!(
             popup_backdrop_params(BackdropMaterial::Glass, 42),
             (BackdropMaterial::Glass, 42)
         );
 
         set_blur_level(BlurLevel::Soft);
+        set_blur_strength(35);
         assert_eq!(current_blur_level(), BlurLevel::Soft);
+        assert_eq!(current_blur_strength(), 35);
         assert!(!should_clear_transparent(BackdropMaterial::Glass));
+        assert!(should_clear_transparent(BackdropMaterial::Acrylic));
 
         set_blur_level(BlurLevel::Strong);
+        set_blur_strength(150);
         assert_eq!(current_blur_level(), BlurLevel::Strong);
+        assert_eq!(current_blur_strength(), 100);
+        assert!(should_clear_transparent(BackdropMaterial::Glass));
         assert_eq!(
             popup_backdrop_params(BackdropMaterial::Glass, 15),
             (BackdropMaterial::Acrylic, 15)
         );
 
-        set_blur_level(saved);
+        set_blur_level(saved_level);
+        set_blur_strength(saved_strength);
     }
 
     #[test]
     fn test_should_clear_transparent_all_materials() {
-        for blur in [BlurLevel::None, BlurLevel::Soft, BlurLevel::Strong] {
-            assert!(!should_clear_transparent_with_blur(
-                BackdropMaterial::Acrylic,
-                blur
-            ));
+        for strength in [0_u8, 25, 50, 100] {
+            assert_eq!(
+                should_clear_transparent_with_blur(BackdropMaterial::Acrylic, strength),
+                strength > 0
+            );
             assert!(should_clear_transparent_with_blur(
                 BackdropMaterial::Mica,
-                blur
+                strength
             ));
             assert!(should_clear_transparent_with_blur(
                 BackdropMaterial::MicaAlt,
-                blur
+                strength
             ));
             assert!(!should_clear_transparent_with_blur(
                 BackdropMaterial::Solid,
-                blur
+                strength
             ));
-            assert!(!should_clear_transparent_with_blur(
-                BackdropMaterial::Glass,
-                blur
-            ));
+            assert_eq!(
+                should_clear_transparent_with_blur(BackdropMaterial::Glass, strength),
+                strength >= 50
+            );
         }
     }
 
@@ -388,15 +439,42 @@ mod tests {
     #[test]
     fn test_accent_abgr_prevents_black_collapse_and_clamps_opacity() {
         for mat in [
-            BackdropMaterial::Glass,
-            BackdropMaterial::Acrylic,
             BackdropMaterial::Mica,
             BackdropMaterial::MicaAlt,
             BackdropMaterial::Solid,
         ] {
-            for blur in [BlurLevel::None, BlurLevel::Soft, BlurLevel::Strong] {
-                assert_eq!(accent_abgr_for(mat, blur, true, 0), None);
-                assert_eq!(accent_abgr_for(mat, blur, false, 255), None);
+            for strength in [0_u8, 30, 80, 100] {
+                assert_eq!(accent_policy_for(mat, strength, true, 0), None);
+                assert_eq!(accent_policy_for(mat, strength, false, 255), None);
+            }
+        }
+
+        assert_eq!(accent_policy_for(BackdropMaterial::Glass, 0, true, 20), None);
+        assert_eq!(
+            accent_policy_for(BackdropMaterial::Glass, 25, true, 20),
+            Some((ACCENT_ENABLE_BLURBEHIND, 0))
+        );
+        assert_eq!(
+            accent_policy_for(BackdropMaterial::Acrylic, 0, false, 20),
+            Some((ACCENT_ENABLE_BLURBEHIND, 0))
+        );
+
+        for (mat, strength) in [
+            (BackdropMaterial::Glass, 50_u8),
+            (BackdropMaterial::Glass, 100_u8),
+            (BackdropMaterial::Acrylic, 1_u8),
+            (BackdropMaterial::Acrylic, 100_u8),
+        ] {
+            for dark in [true, false] {
+                for opacity in [0_u8, 45, 90, 255] {
+                    let (state, abgr) =
+                        accent_policy_for(mat, strength, dark, opacity).expect("acrylic active");
+                    assert_eq!(state, ACCENT_ENABLE_ACRYLICBLURBEHIND);
+                    let a = (abgr >> 24) & 0xFF;
+                    let rgb = abgr & 0x00FF_FFFF;
+                    assert!((1..=204).contains(&a), "alpha out of bounds: {a}");
+                    assert_ne!(rgb, 0, "non-black RGB prevents Win11 collapse");
+                }
             }
         }
     }

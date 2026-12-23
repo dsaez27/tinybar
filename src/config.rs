@@ -39,13 +39,11 @@ pub enum BlurLevel {
     Strong,
 }
 
-impl BlurLevel {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::None => "Sin blur",
-            Self::Soft => "Suave",
-            Self::Strong => "Fuerte",
-        }
+pub fn blur_level_from_strength(strength: u8) -> BlurLevel {
+    match strength {
+        0 => BlurLevel::None,
+        1..=50 => BlurLevel::Soft,
+        _ => BlurLevel::Strong,
     }
 }
 
@@ -189,8 +187,11 @@ pub struct PinnedApp {
 #[serde(default)]
 pub struct Config {
     pub material: BackdropMaterial,
-    /// Blur intensity for Glass mode (`none` = pure crystal, `soft` = transient blur, `strong` = acrylic blur)
+    /// Legacy discrete blur level kept for config.toml backwards compatibility
     pub blur_level: BlurLevel,
+    /// Continuous frosted-glass blur / mist strength 0..=100 for Glass & Acrylic
+    #[serde(default)]
+    pub blur_strength: u8,
     pub accent: AccentPreset,
     /// Glass tint opacity 0..=100 for the taskbar & popups
     pub glass_opacity: u8,
@@ -232,6 +233,7 @@ impl Default for Config {
         Self {
             material: BackdropMaterial::Acrylic,
             blur_level: BlurLevel::None,
+            blur_strength: 0,
             accent: AccentPreset::Windows,
             glass_opacity: 25,
             settings_opacity: 72,
@@ -409,6 +411,8 @@ mod tests {
     fn test_config_toml_roundtrip() {
         let cfg = Config {
             material: BackdropMaterial::MicaAlt,
+            blur_strength: 65,
+            blur_level: blur_level_from_strength(65),
             accent: AccentPreset::Emerald,
             glass_opacity: 40,
             palette_position: PalettePosition::TopCenter,
@@ -427,6 +431,10 @@ mod tests {
         let parsed: Config = toml::from_str(&serialized).expect("deserialize");
 
         assert_eq!(parsed.material, BackdropMaterial::MicaAlt);
+        assert_eq!(parsed.blur_strength, 65);
+        assert_eq!(parsed.blur_level, BlurLevel::Strong);
+        assert_eq!(blur_level_from_strength(0), BlurLevel::None);
+        assert_eq!(blur_level_from_strength(40), BlurLevel::Soft);
         assert_eq!(parsed.accent, AccentPreset::Emerald);
         assert_eq!(parsed.glass_opacity, 40);
         assert_eq!(parsed.palette_position, PalettePosition::TopCenter);

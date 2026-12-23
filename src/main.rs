@@ -14,6 +14,7 @@ mod qs_backend;
 mod quick_settings;
 mod renderer;
 mod settings_ui;
+mod snap;
 mod start_menu;
 mod system_info;
 mod taskbar_native;
@@ -58,7 +59,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW, SetTimer,
     SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx,
     CS_HREDRAW, CS_VREDRAW, EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_NAMECHANGE,
-    EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, HHOOK, HWND_TOPMOST, IDC_ARROW, KBDLLHOOKSTRUCT,
+    EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MOVESIZEEND,
+    EVENT_SYSTEM_MOVESIZESTART, HHOOK, HWND_TOPMOST, IDC_ARROW, KBDLLHOOKSTRUCT,
     LLKHF_INJECTED, MSG, SHOW_WINDOW_CMD, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOSIZE,
     SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WH_KEYBOARD_LL, WINEVENT_OUTOFCONTEXT,
     WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE,
@@ -580,6 +582,7 @@ impl AppState {
         HIJACK_ALT_SPACE.store(self.cfg.hijack_alt_space, Ordering::Relaxed);
         self.dark = backdrop::is_dark_mode();
         backdrop::set_blur_level(self.cfg.blur_level);
+        backdrop::set_blur_strength(self.cfg.blur_strength);
         backdrop::apply_backdrop(
             self.hwnd,
             self.cfg.material,
@@ -613,6 +616,7 @@ impl AppState {
             self.dark,
         );
         settings_ui::sync_theme(self.dark);
+        snap::sync_theme(self.cfg.accent, self.dark);
         self.request_paint();
     }
 
@@ -942,6 +946,7 @@ impl AppState {
             calendar::hide();
             quick_settings::hide();
             peek::cancel_immediate();
+            snap::cleanup();
             preview::hide();
             tooltip::hide();
             menu::close_if_open();
@@ -974,6 +979,14 @@ unsafe extern "system" fn win_event_proc(
 ) {
     // Only react to top-level window object events (OBJID_WINDOW = 0)
     if id_object != 0 || hwnd.is_invalid() {
+        return;
+    }
+    if event == EVENT_SYSTEM_MOVESIZESTART {
+        snap::on_move_size_start(hwnd);
+        return;
+    }
+    if event == EVENT_SYSTEM_MOVESIZEEND {
+        snap::on_move_size_end(hwnd);
         return;
     }
     // Zero-frame suppression: if Explorer tries to show Shell_TrayWnd, disable & hide immediately!
@@ -1216,6 +1229,7 @@ fn install_win_event_hooks() -> Vec<HWINEVENTHOOK> {
     let mut hooks = Vec::new();
     let ranges = [
         (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+        (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND),
         (EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY),
         (EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW),
         (EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE),
@@ -2412,7 +2426,9 @@ fn main() {
         let dpi = (GetDpiForWindow(hwnd) as f32).max(96.0);
         let dark = backdrop::is_dark_mode();
         backdrop::set_blur_level(cfg.blur_level);
+        backdrop::set_blur_strength(cfg.blur_strength);
         backdrop::apply_backdrop(hwnd, cfg.material, cfg.mode, dark, cfg.glass_opacity);
+        snap::sync_theme(cfg.accent, dark);
 
         if cfg.replace_native_taskbar {
             hide_native_taskbar();

@@ -6,10 +6,11 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 
 use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    AttachThreadInput, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
@@ -17,12 +18,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, EnumWindows, GetAncestor, GetClassNameW, GetForegroundWindow,
-    GetLastActivePopup, GetWindow, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
-    SetForegroundWindow, ShowWindow, ShowWindowAsync, SwitchToThisWindow, ASFW_ANY, GA_ROOTOWNER,
-    GWL_EXSTYLE, GW_HWNDNEXT, GW_OWNER, SC_MINIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WM_CLOSE,
-    WM_SYSCOMMAND, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    AllowSetForegroundWindow, BringWindowToTop, EnumWindows, GetAncestor, GetClassNameW,
+    GetCursorPos, GetForegroundWindow, GetLastActivePopup, GetWindow, GetWindowLongPtrW,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, PostMessageW, SetCursorPos, SetForegroundWindow, ShowWindow, ShowWindowAsync,
+    ASFW_ANY, GA_ROOTOWNER, GWL_EXSTYLE, GW_HWNDNEXT, GW_OWNER, SC_CLOSE, SC_MINIMIZE, SW_MINIMIZE,
+    SW_RESTORE, SW_SHOW, WM_CLOSE, WM_SYSCOMMAND, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW,
 };
 
 use crate::config::PinnedApp;
@@ -407,22 +409,46 @@ unsafe fn unlock_foreground_lock() {
 }
 
 pub unsafe fn restore_and_focus_window(hwnd: HWND) {
+    let mut saved_pt = POINT::default();
+    let has_saved = GetCursorPos(&mut saved_pt).is_ok();
+
     if IsIconic(hwnd).as_bool() {
-        let _ = ShowWindow(hwnd, SW_RESTORE);
+        let _ = ShowWindowAsync(hwnd, SW_RESTORE);
     } else {
         let _ = ShowWindow(hwnd, SW_SHOW);
     }
     let _ = AllowSetForegroundWindow(ASFW_ANY);
     let _ = SetForegroundWindow(hwnd);
-    if IsIconic(hwnd).as_bool() || GetForegroundWindow() != hwnd {
-        unlock_foreground_lock();
-        if IsIconic(hwnd).as_bool() {
-            SwitchToThisWindow(hwnd, true);
-            return;
-        }
+    if GetForegroundWindow() != hwnd {
+        let fg = GetForegroundWindow();
+        let fg_thread = if !fg.is_invalid() {
+            GetWindowThreadProcessId(fg, None)
+        } else {
+            0
+        };
+        let cur_thread = GetCurrentThreadId();
+        let attached = fg_thread != 0
+            && fg_thread != cur_thread
+            && AttachThreadInput(cur_thread, fg_thread, true).as_bool();
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
         let _ = SetForegroundWindow(hwnd);
+        let _ = BringWindowToTop(hwnd);
+        if attached {
+            let _ = AttachThreadInput(cur_thread, fg_thread, false);
+        }
         if GetForegroundWindow() != hwnd {
-            SwitchToThisWindow(hwnd, true);
+            unlock_foreground_lock();
+            let _ = SetForegroundWindow(hwnd);
+            let _ = BringWindowToTop(hwnd);
+        }
+    }
+
+    if has_saved {
+        let mut after_pt = POINT::default();
+        if GetCursorPos(&mut after_pt).is_ok()
+            && ((after_pt.x - saved_pt.x).abs() > 40 || (after_pt.y - saved_pt.y).abs() > 40)
+        {
+            let _ = SetCursorPos(saved_pt.x, saved_pt.y);
         }
     }
 }
@@ -442,7 +468,8 @@ unsafe fn minimize_window(hwnd: HWND) {
         while !cur.is_invalid() {
             if is_taskbar_window(cur, hwnd) && !IsIconic(cur).as_bool() {
                 unlock_foreground_lock();
-                SwitchToThisWindow(cur, true);
+                let _ = SetForegroundWindow(cur);
+                let _ = BringWindowToTop(cur);
                 return;
             }
             cur = GetWindow(cur, GW_HWNDNEXT).unwrap_or_default();
@@ -504,7 +531,9 @@ pub fn activate_app_item(item: &AppItem) {
 
 pub fn close_window(hwnd: HWND) {
     unsafe {
-        let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+        if PostMessageW(hwnd, WM_SYSCOMMAND, WPARAM(SC_CLOSE as usize), LPARAM(0)).is_err() {
+            let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
     }
 }
 
